@@ -1406,6 +1406,242 @@ def modules_metadata_dicts(harness_root: Path) -> list[dict[str, object]]:
     return [spec.to_dict() for spec in specs]
 
 
+_SCAFFOLD_AUDIT_RULE_IMPL = (
+    '"""Deterministic Mode A submission audit rule module."""\n\n\n'
+    "def run(summary, selection, files):\n"
+    '    """Return non-empty warning strings when a structural contract issue is detected."""\n\n'
+    "    del selection, files\n"
+    "    warnings = []\n"
+    "    if isinstance(summary, dict):\n"
+    "        cov = summary.get('coverage')\n"
+    "        if isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 1.0:\n"
+    "            warnings.append(f'incomplete local coverage: {float(cov):.2%}')\n"
+    "    return warnings\n"
+)
+
+_SCAFFOLD_AGENT_TOOL_IMPL = (
+    '"""Deterministic Mode A capability module."""\n\n'
+    "import numpy as np\n\n\n"
+    "def run(values, *, shrink=0.25):\n"
+    '    """Compute a deterministic, schema-agnostic finite summary and damped anchor."""\n\n'
+    "    arr = np.asarray(values, dtype=float).ravel()\n"
+    "    finite = arr[np.isfinite(arr)]\n"
+    "    if finite.size == 0:\n"
+    "        return {'n': 0, 'last': 0.0, 'mean': 0.0, 'anchored': 0.0}\n"
+    "    w = max(0.0, min(1.0, float(shrink)))\n"
+    "    last = float(finite[-1])\n"
+    "    mean = float(np.mean(finite))\n"
+    "    anchored = (1.0 - w) * last + w * mean\n"
+    "    return {'n': int(finite.size), 'last': last, 'mean': mean, 'anchored': float(anchored)}\n"
+)
+
+_SCAFFOLD_PREDICTOR_IMPL = (
+    '"""Deterministic Mode A predictor capability module (fast-track compatible)."""\n\n'
+    "import numpy as np\n\n\n"
+    "def run(values, *, shrink=0.25):\n"
+    '    """Return a deterministic, schema-agnostic mean-reversion anchor over finite observations."""\n\n'
+    "    arr = np.asarray(values, dtype=float).ravel()\n"
+    "    finite = arr[np.isfinite(arr)]\n"
+    "    if finite.size == 0:\n"
+    "        return 0.0\n"
+    "    w = max(0.0, min(1.0, float(shrink)))\n"
+    "    return float((1.0 - w) * float(finite[-1]) + w * float(np.mean(finite)))\n"
+)
+
+_SCAFFOLD_PREDICTOR_IMPL_SPLIT_VARIANT = (
+    "import numpy as np\n\n\n"
+    "def run(values, *, shrink=0.25):\n"
+    "    arr = np.asarray(values, dtype=float).ravel()\n"
+    "    finite = arr[np.isfinite(arr)]\n"
+    "    if finite.size == 0:\n"
+    "        return 0.0\n"
+    "    w = max(0.0, min(1.0, float(shrink)))\n"
+    "    last = float(finite[-1])\n"
+    "    mean = float(np.mean(finite))\n"
+    "    return float((1.0 - w) * last + w * mean)\n"
+)
+
+
+def scaffold_starter_impl(scope: str) -> str:
+    """Return the canonical starter ``impl.py`` source emitted by ``scaffold_module`` for ``scope``."""
+
+    clean = str(scope or "").strip()
+    if clean == "audit_rule":
+        return _SCAFFOLD_AUDIT_RULE_IMPL
+    if clean in ("agent_tool", "shared"):
+        return _SCAFFOLD_AGENT_TOOL_IMPL
+    return _SCAFFOLD_PREDICTOR_IMPL
+
+
+def _strip_leading_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        return body[1:]
+    return body
+
+
+def _canonical_impl_ast_signature(source_text: str) -> str | None:
+    """Produce an alpha-normalized, docstring/comment/alias-invariant AST signature for ``impl.py``."""
+
+    if not isinstance(source_text, str) or not source_text.strip():
+        return None
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+
+    mod_alias_map: dict[str, str] = {}
+    cleaned_top: list[ast.stmt] = []
+    for stmt in _strip_leading_docstring(list(tree.body)):
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            continue
+        if isinstance(stmt, ast.Import):
+            new_aliases: list[ast.alias] = []
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                canon = f"__mod_{alias.name.replace('.', '_')}"
+                mod_alias_map[bound] = canon
+                new_aliases.append(ast.alias(name=alias.name, asname=canon))
+            cleaned_top.append(ast.Import(names=new_aliases))
+            continue
+        cleaned_top.append(stmt)
+
+    fn_counter = 0
+
+    class _AlphaNormalizer(ast.NodeTransformer):
+        def __init__(self, scope_map: dict[str, str], mod_map: dict[str, str]) -> None:
+            self.scope_map = scope_map
+            self.mod_map = mod_map
+            self.var_counter = 0
+
+        def _bind(self, name: str) -> str:
+            if name not in self.scope_map:
+                self.scope_map[name] = f"__v{self.var_counter}"
+                self.var_counter += 1
+            return self.scope_map[name]
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if isinstance(node.ctx, ast.Store):
+                return ast.Name(id=self._bind(node.id), ctx=node.ctx)
+            if node.id in self.scope_map:
+                return ast.Name(id=self.scope_map[node.id], ctx=node.ctx)
+            if node.id in self.mod_map:
+                return ast.Name(id=self.mod_map[node.id], ctx=node.ctx)
+            return node
+
+        def visit_JoinedStr(self, node: ast.JoinedStr) -> ast.AST:
+            norm_vals: list[ast.expr] = []
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    norm_vals.append(ast.Constant(value="__FSTR__"))
+                elif isinstance(part, ast.FormattedValue):
+                    norm_vals.append(
+                        ast.FormattedValue(
+                            value=self.visit(part.value),
+                            conversion=-1,
+                            format_spec=None,
+                        )
+                    )
+                else:
+                    norm_vals.append(self.visit(part))
+            return ast.JoinedStr(values=norm_vals)
+
+        def visit_keyword(self, node: ast.keyword) -> ast.AST:
+            return ast.keyword(arg=node.arg, value=self.visit(node.value))
+
+    norm_top: list[ast.stmt] = []
+    for stmt in cleaned_top:
+        if isinstance(stmt, ast.FunctionDef):
+            fn_name = f"__fn{fn_counter}"
+            fn_counter += 1
+            scope_map: dict[str, str] = {}
+            normalizer = _AlphaNormalizer(scope_map, mod_alias_map)
+            all_args = [
+                *stmt.args.posonlyargs,
+                *stmt.args.args,
+                *stmt.args.kwonlyargs,
+            ]
+            norm_args: list[ast.arg] = []
+            for a in all_args:
+                norm_args.append(ast.arg(arg=normalizer._bind(a.arg), annotation=None))
+            # Collect positional and kwonly default values; normalize numeric defaults.
+            raw_defaults: list[ast.expr | None] = [
+                *([None] * (len(stmt.args.posonlyargs) + len(stmt.args.args) - len(stmt.args.defaults))),
+                *stmt.args.defaults,
+                *stmt.args.kw_defaults,
+            ]
+            norm_defaults: list[ast.expr] = []
+            for d in raw_defaults:
+                if d is None:
+                    continue
+                if isinstance(d, ast.Constant) and isinstance(d.value, (int, float)) and not isinstance(d.value, bool):
+                    norm_defaults.append(ast.Constant(value="__NUM_DEFAULT__"))
+                else:
+                    norm_defaults.append(normalizer.visit(d))
+            raw_body = _strip_leading_docstring(list(stmt.body))
+            norm_body: list[ast.stmt] = []
+            for b_stmt in raw_body:
+                # Ignore no-op `del param1, param2` statements used only to silence unused-arg warnings
+                if isinstance(b_stmt, ast.Delete) and all(
+                    isinstance(t, ast.Name) and t.id in scope_map for t in b_stmt.targets
+                ):
+                    continue
+                visited = normalizer.visit(b_stmt)
+                if isinstance(visited, ast.stmt):
+                    norm_body.append(visited)
+            norm_top.append(
+                ast.FunctionDef(
+                    name=fn_name,
+                    args=ast.arguments(
+                        posonlyargs=[],
+                        args=norm_args,
+                        vararg=stmt.args.vararg,
+                        kwonlyargs=[],
+                        kw_defaults=[],
+                        kwarg=stmt.args.kwarg,
+                        defaults=norm_defaults,
+                    ),
+                    body=norm_body,
+                    decorator_list=[],
+                    returns=None,
+                )
+            )
+        else:
+            norm_top.append(stmt)
+
+    norm_mod = ast.Module(body=norm_top, type_ignores=[])
+    return ast.dump(norm_mod, include_attributes=False)
+
+
+_BOILERPLATE_AST_SIGNATURES: frozenset[str] = frozenset(
+    sig
+    for src in (
+        _SCAFFOLD_AUDIT_RULE_IMPL,
+        _SCAFFOLD_AGENT_TOOL_IMPL,
+        _SCAFFOLD_PREDICTOR_IMPL,
+        _SCAFFOLD_PREDICTOR_IMPL_SPLIT_VARIANT,
+    )
+    if (sig := _canonical_impl_ast_signature(src)) is not None
+)
+
+
+def is_scaffold_boilerplate_impl(source_text: str) -> bool:
+    """Return ``True`` when ``source_text`` structurally matches an unedited ``scaffold_module`` starter.
+
+    Uses AST-normalized structural matching against the canonical starter templates emitted by
+    ``scaffold_module`` (``audit_rule``, ``agent_tool``/``shared``, and ``predictor``
+    ``(1-w)*last + w*mean`` stub), ignoring docstrings, comments, whitespace, import aliases,
+    identifier renaming, and trivial default-parameter numeric tweaks.
+    """
+
+    sig = _canonical_impl_ast_signature(source_text)
+    return bool(sig is not None and sig in _BOILERPLATE_AST_SIGNATURES)
+
+
 __all__ = [
     "ENTRYPOINT_RE",
     "MODE_A_ALLOWED_PACKAGES",
@@ -1422,6 +1658,7 @@ __all__ = [
     "ModuleContract",
     "ModuleSpec",
     "copy_module_python_tree",
+    "is_scaffold_boilerplate_impl",
     "load_module_spec",
     "load_modules",
     "load_modules_from_dir",
@@ -1430,6 +1667,7 @@ __all__ = [
     "module_summary_markdown",
     "modules_dir",
     "modules_metadata_dicts",
+    "scaffold_starter_impl",
     "scan_predictor_module_usage",
     "validate_modules",
 ]
