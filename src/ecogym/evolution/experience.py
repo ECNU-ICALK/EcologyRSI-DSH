@@ -1801,19 +1801,30 @@ def _extract_ast_structural_tags(
             bare_imports = from_diff and _is_bare_import_only_module(cur_tree)
             loaded_names: set[str] = set()
             imported_bindings: list[tuple[str, str]] = []
+            imported_bound_names: set[str] = set()
             for node in live_nodes:
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                    tokens.add(node.id)
-                    loaded_names.add(node.id)
-                elif isinstance(node, ast.Attribute):
-                    tokens.add(node.attr)
-                elif isinstance(node, ast.ImportFrom):
+                if isinstance(node, ast.ImportFrom):
                     for alias in node.names:
                         bound = alias.asname or alias.name
                         if bare_imports:
                             tokens.add(alias.name)
                         else:
                             imported_bindings.append((bound, alias.name))
+                            imported_bound_names.add(bound)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        bound = alias.asname or alias.name.split(".")[0]
+                        if not bare_imports:
+                            imported_bound_names.add(bound)
+            for node in live_nodes:
+                if isinstance(node, ast.Name):
+                    if isinstance(node.ctx, ast.Load):
+                        tokens.add(node.id)
+                        loaded_names.add(node.id)
+                    elif node.id not in imported_bound_names:
+                        tokens.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    tokens.add(node.attr)
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     tokens.add(node.name)
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -2216,14 +2227,18 @@ def _extract_code_model_families(
                                 str_name_vals.setdefault(node.target.id, set()).add(txt)
                             elif isinstance(node.target, ast.Attribute):
                                 str_attr_vals.setdefault(node.target.attr, set()).add(txt)
+                imported_bound_names = {bound for bound, _ in file_imports}
                 for node in live_nodes:
-                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                        tokens.add(node.id)
-                        loaded_names.add(node.id)
-                        if node.id in alias_map:
-                            tokens.add(alias_map[node.id])
-                        if node.id in linalg_direct_names:
-                            has_linalg_solve = True
+                    if isinstance(node, ast.Name):
+                        if isinstance(node.ctx, ast.Load):
+                            tokens.add(node.id)
+                            loaded_names.add(node.id)
+                            if node.id in alias_map:
+                                tokens.add(alias_map[node.id])
+                            if node.id in linalg_direct_names:
+                                has_linalg_solve = True
+                        elif node.id not in imported_bound_names:
+                            tokens.add(node.id)
                     elif isinstance(node, ast.Attribute):
                         tokens.add(node.attr)
                         if node.attr in _LINALG_SOLVERS and (

@@ -351,8 +351,17 @@ class TestV43Fix4CausalFutureImputationAndNanOmission(unittest.TestCase):
             )
 
         self.assertEqual(ginfo["cross_batch_max_diff"], 0.0)
-        batch_items = captured_items[-1]
-        item0, item1 = batch_items[0], batch_items[1]
+        # PF-1: heterogeneous per-origin covariate key sets split cleanly into homogeneous Chronos groups
+        self.assertEqual(ginfo.get("covariate_key_groups"), 2)
+        self.assertEqual(len(captured_items), 2)
+        for grp in captured_items:
+            p_sigs = {tuple(sorted((it.get("past_covariates") or {}).keys())) for it in grp}
+            f_sigs = {tuple(sorted((it.get("future_covariates") or {}).keys())) for it in grp}
+            self.assertEqual(len(p_sigs), 1)
+            self.assertEqual(len(f_sigs), 1)
+        flat_items = [it for grp in captured_items for it in grp]
+        self.assertEqual(len(flat_items), 2)
+        item0, item1 = flat_items[0], flat_items[1]
         # Origin 0: 100%-NaN col_1 cleanly omitted from BOTH past & future!
         self.assertNotIn("col_1", item0["past_covariates"])
         self.assertNotIn("col_1", item0.get("future_covariates") or {})
@@ -745,7 +754,7 @@ class TestV43Fix7CacheVersioning(unittest.TestCase):
                 hist = np.linspace(10.0, 20.0, 30)[:, None]
                 spec = {"targets": ["y"], "horizons": [1, 2]}
                 with mock.patch.object(broker, "_worker_call_with_arrays", side_effect=_fake_worker):
-                    # 1) forecast_tsfm_batch populates per-origin cache with bumped tsfm_prep_version=7
+                    # 1) forecast_tsfm_batch populates per-origin cache with bumped tsfm_prep_version=10
                     b_out, b_hit = broker.forecast_tsfm_batch("chronos3_univar", hist, spec, origins=[15, 29])
                     self.assertFalse(b_hit)
                     self.assertEqual(worker_calls, 1)
@@ -757,9 +766,9 @@ class TestV43Fix7CacheVersioning(unittest.TestCase):
                     self.assertEqual(worker_calls, 1)
                     np.testing.assert_allclose(s_out["y"], b_out[0]["y"])
                     eff_p, _, _ = broker._prepare_tsfm_params("chronos3_univar", 512, None)
-                    self.assertEqual(eff_p.get("tsfm_prep_version"), 7)
+                    self.assertEqual(eff_p.get("tsfm_prep_version"), 10)
 
-                    # 3) warmup_stage_tsfm writes tsfm_prep_version=7 (no fut) and 8 (with fut)
+                    # 3) warmup_stage_tsfm writes tsfm_prep_version=10 (no fut) and 11 (with fut)
                     res_w = broker.warmup_stage_tsfm(
                         "chronos3_univar",
                         stage="model_selection",
@@ -774,7 +783,7 @@ class TestV43Fix7CacheVersioning(unittest.TestCase):
                     )
                     cached_w = cache.get("infer", res_w["stage_key"])
                     assert cached_w is not None
-                    self.assertEqual(cached_w[1].get("tsfm_prep_version"), 7)
+                    self.assertEqual(cached_w[1].get("tsfm_prep_version"), 10)
             finally:
                 broker.close()
 

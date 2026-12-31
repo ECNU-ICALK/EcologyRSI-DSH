@@ -20,6 +20,7 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import io
 import json
@@ -30,12 +31,19 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import numpy as np
-import pandas as pd
-
-import benchmarks.external_baselines.core as core
-import benchmarks.external_baselines.greenhouse_gpu as gh_gpu
 import benchmarks.external_baselines.runner as runner
+import numpy as np
+
+HAS_PANDAS = importlib.util.find_spec("pandas") is not None
+HAS_SKLEARN = importlib.util.find_spec("sklearn") is not None
+HAS_BASELINE_DEPS = HAS_PANDAS and HAS_SKLEARN
+
+if HAS_PANDAS:
+    import benchmarks.external_baselines.core as core
+    import pandas as pd
+
+if HAS_BASELINE_DEPS:
+    import benchmarks.external_baselines.greenhouse_gpu as gh_gpu
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _COLAB_V2_NOTEBOOK = (
@@ -392,6 +400,7 @@ def _make_synthetic_greenhouse_data(
     return spec, fit_df, fit_future, batch
 
 
+@unittest.skipUnless(HAS_BASELINE_DEPS, "requires optional pandas + scikit-learn baseline dependencies")
 class TestProbeSampleSizeAndComplianceMetadata(unittest.TestCase):
     """Verify probe_sample_size=32 parity and judge wall-time/hook metadata persistence."""
 
@@ -699,6 +708,7 @@ class TestProbeSampleSizeAndComplianceMetadata(unittest.TestCase):
         self.assertFalse(res_builtin.extra["uses_non_judge_online_probe_hook"])
 
 
+@unittest.skipUnless(HAS_BASELINE_DEPS, "requires optional pandas + scikit-learn baseline dependencies")
 class TestChronosWeatherOnlyAndActionMasked(unittest.TestCase):
     """Verify WeatherOnly masking, ActionMasked signed causal head, psychrometrics, and NaN robustness."""
 
@@ -819,7 +829,10 @@ class TestChronosWeatherOnlyAndActionMasked(unittest.TestCase):
             pert_wx = batch.with_perturbed_future("nwp_outside_temperature", +5.0, subset_indices=sub_idx)
             pert_wx_out = pred.predict_causal(pert_wx)
             self.assertGreater(mock_pipe.calls, calls_after_base, "Weather perturbation must miss cache!")
-            self.assertGreater(float(np.max(np.abs(pert_wx_out["air_temperature"] - base_out["air_temperature"][sub_idx]))), 0.05)
+            self.assertGreater(
+                float(np.max(np.abs(pert_wx_out["air_temperature"] - base_out["air_temperature"][sub_idx]))),
+                0.05,
+            )
 
         # Verify existing Chronos3_Small_FutureCov (mask_future_actions=False) is NOT crippled!
         mock_pipe_fc = _DeterministicMockChronosPipeline()
@@ -892,7 +905,8 @@ class TestChronosWeatherOnlyAndActionMasked(unittest.TestCase):
                     d_t_vent = out_vent["air_temperature"] - base_out["air_temperature"]
                     self.assertTrue(np.all(d_t_vent >= 0.005), f"{method_name}: min d_t_vent={d_t_vent.min()}")
 
-                    # 3. co2_setpoint_effective (+200ppm) -> strictly increases co2_concentration AND EXACT 0.0 on air_temperature!
+                    # 3. co2_setpoint_effective (+200ppm) -> strictly increases co2_concentration
+                    #    AND EXACT 0.0 on air_temperature!
                     b_co2 = batch.with_perturbed_future("co2_setpoint_effective", +200.0, clip=(400.0, 5000.0))
                     out_co2 = pred.predict_causal(b_co2)
                     d_c_co2 = out_co2["co2_concentration"] - base_out["co2_concentration"]
@@ -968,13 +982,16 @@ class TestChronosWeatherOnlyAndActionMasked(unittest.TestCase):
         # On rows where future heating_setpoint is finite, response is strictly positive; where NaN, exact 0.0
         fin_h1 = np.isfinite(batch3.future_known("heating_setpoint", 1))
         if np.any(fin_h1):
-            self.assertTrue(np.all((out3_heat["air_temperature"][fin_h1, 0] - out3["air_temperature"][fin_h1, 0]) > 0.01))
+            self.assertTrue(
+                np.all((out3_heat["air_temperature"][fin_h1, 0] - out3["air_temperature"][fin_h1, 0]) > 0.01)
+            )
         if np.any(~fin_h1):
             np.testing.assert_allclose(
                 out3_heat["air_temperature"][~fin_h1, 0] - out3["air_temperature"][~fin_h1, 0], 0.0, atol=0.0
             )
 
 
+@unittest.skipUnless(HAS_BASELINE_DEPS, "requires optional pandas + scikit-learn baseline dependencies")
 class TestRegistrationAndRealAGCIntegration(unittest.TestCase):
     """Verify runner/greenhouse_gpu registration and optional real-AGC end-to-end compliance."""
 

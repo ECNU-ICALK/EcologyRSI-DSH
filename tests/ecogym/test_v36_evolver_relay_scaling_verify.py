@@ -1411,7 +1411,7 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
-        self.assertEqual(mod.DEFAULT_RELEASE, "v42")
+        self.assertEqual(mod.DEFAULT_RELEASE, "v43")
         nb_b = json.loads((REPO_ROOT / mod.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
         c4_src = "".join(nb_b["cells"][4]["source"])
         _base_cfg, domain_cfgs = mod._extract_cell4_static_configs(c4_src)

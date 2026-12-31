@@ -233,6 +233,8 @@ ROUTES = (
           "探测预测模型工具运行时、后端算力设备与开源模型/训练器就绪状态"),
     Route("POST", "models/tools/check", "model_tool_check", "模型",
           "{model_id, device?}：检测单个预测模型工具或训练器能否运行（结果缓存十分钟）", body=True),
+    Route("POST", "models/tools/release-idle", "release_idle_models", "模型",
+          "当无活跃运行或验证任务时释放常驻模型推理工作进程，回收闲置 GPU 显存"),
     Route("GET", "models/artifacts", "model_artifacts", "模型",
           "已保存的不可变独立模型制品列表（无 pickle）"),
     Route("GET", "models/artifacts/{digest}", "model_artifact_detail", "模型",
@@ -1501,6 +1503,7 @@ class Service:
                 finally:
                     with self._jobs:
                         self._rollover_threads.discard(threading.current_thread())
+            self._release_idle_model_workers_if_quiescent()
 
         thread = threading.Thread(target=work, name=run_id, daemon=True)
         self._stops[run_id] = stop
@@ -2397,6 +2400,7 @@ class Service:
                     finally:
                         with self._jobs:
                             self._rollover_threads.discard(threading.current_thread())
+                self._release_idle_model_workers_if_quiescent()
 
             with self._state_lock:
                 self._errors.pop(run_id, None)
@@ -2751,6 +2755,33 @@ class Service:
             with self._state_lock:
                 self._model_tool_checks[cache_key] = (time.monotonic(), dict(result))
         return result
+
+    def _release_idle_model_workers_if_quiescent(self) -> dict[str, Any]:
+        """Recycle idle GPU/CPU model broker workers when no evolution/verification jobs are active."""
+
+        with self._jobs:
+            if (
+                self._closing.is_set()
+                or self._threads
+                or self._verifying
+                or self._starting
+                or self._rollover_threads
+            ):
+                return {"released": False, "reason": "service_busy"}
+        try:
+            from .episodes.models import has_active_model_broker_sessions, recycle_global_broker_workers
+
+            if has_active_model_broker_sessions():
+                return {"released": False, "reason": "active_broker_sessions"}
+            stats = recycle_global_broker_workers()
+            return {"released": True, **stats}
+        except Exception as exc:
+            return {"released": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+    def release_idle_models(self) -> dict[str, Any]:
+        """Release idle resident/sandbox model workers (freeing GPU VRAM) when the service is quiescent."""
+
+        return self._release_idle_model_workers_if_quiescent()
 
     def model_artifacts(self) -> list[dict[str, Any]]:
         """List stored standalone model artifact manifests (newest first)."""

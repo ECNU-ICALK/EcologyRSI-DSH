@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v42"
+DEFAULT_RELEASE = "v43"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -67,6 +67,12 @@ MIN_COLAB_BOOTSTRAP_MAX_STEPS = 2
 
 EXPECTED_SRC_SHA_RE = re.compile(r'^(EXPECTED_SRC_SHA\s*=\s*")([0-9a-fA-F]*)(")$', re.MULTILINE)
 EXPECTED_GIT_COMMIT_RE = re.compile(r'^(EXPECTED_GIT_COMMIT\s*=\s*")([^"]*)(")$', re.MULTILINE)
+EXPECTED_RELEASE_TAG_RE = re.compile(r'^(EXPECTED_RELEASE_TAG\s*=\s*")([^"]*)(")$', re.MULTILINE)
+CELL4_BANNER_COMMENT_RE = re.compile(
+    r"^(#\s*(?:【|Domain-specific\s+)?)V\d+(\s+(?:全5域|Mode [AB]))",
+    re.MULTILINE,
+)
+STALE_CELL4_RELEASE_RE = re.compile(r"Colab(?:\s+Pro\+)?\s+V\d+\s+")
 DRIVE_PERSIST_ASSIGN_RE = re.compile(
     r'^(DRIVE_PERSIST_DIR\s*=\s*Path\("/content/drive/MyDrive/EcologyRSI_Colab_Persist/)([^"]+)("\))$',
     re.MULTILINE,
@@ -117,18 +123,19 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V39–V40 跨会话续跑与过夜实跑法医审计完成 V42 根因闭环——"
-    "GPU/TSFM 侧修复非 bf16 显卡（如 Tesla T4 sm_75）回退 FP32 塌陷（自动启用 FP16 张量核并带有限值回退保护）、"
-    "分块可恢复 stage TSFM 预热并消除 120s 断路器重试死循环、拦截大面积 TSFM 超时静默污染评分，"
-    "且 `_replay_templates` 严格向 judge 传递单调 `wall_deadline` 硬上限；"
-    "续跑与留出闭环修复 `seed == final` 零采纳留出空转"
-    "（直接继承父代留出谱系结算为 `complete=True/no_change_from_seed`）、"
-    "禁止复用缺失 `scored.npz` 的跨机历史留出记录（改排新鲜评测消除无限 incomplete 死循环）、"
-    "跨会话硬件分级降级自适应与停滞/快通谱系继承（解锁续跑 G1 快通）、"
-    "启动前留出任务 `Bench.open()` 缓存预检与异常透传、进化器上游停滞拉伸上限快速重试，"
-    "以及 Colab Cell 3 血缘 `meta.json`/账本留出打包与 Cell 4 保活期有界留出恢复；"
-    "经验账本与搜索侧解除未采纳父代归因遮蔽与跨代反复退化毒丸拦截、修复 Mode B `candidates=2` 章程挤压、"
-    "封堵 >1000 行单文件门控 `ecotk/` 旁路并补齐短面板表格模型引导与统计严格 `pareto_probe_repair` 通道。"
+    "基于 7 路 V40/V42 跨账号实跑全量法医审计与 `faa40e3` 完成 V43 根因闭环——"
+    "Mode B TSFM 全面解除 6 项基建约束（协变量上限 32、9 分位点均值提取、宽尖峰护栏+`fit_min`、"
+    "因果未来插补、漂移/锯齿列过滤与 T4 原生 FP16 `including_emulation=False`）并落地 Chronos 异构键分组批推"
+    "（消除 HTTP 500 键错配）、分段面板 `valid_lengths` 裁切与 `tsfm_prep_version=10/11/12` 缓存隔离"
+    "（消除 497 步假平台塌陷与探针反转），以及离线预训练权重优先本地加载与 HF 符号链接真实体积登记；"
+    "内循环新增零进展 Shell 死循环熔断器（60/120 步外生止损）、Mode B `quadratic_probe` 纯 Python 拟合计时与"
+    "`upgrade_ratchet_eval` 180s 宽限+遥测，以及 `Δ≈0` 报错清零决胜通道；"
+    "模块与进化侧修复宿主 MCP 写入 root 属主锁死、AST 拦截未改脚手架空壳/死模块并豁免真实 `pareto_modularize` 重复拦截，"
+    "对 Track-2 自定义训练/导出制品强制实施静态纯净度与黑盒列名置换不变性校验，并清除 `schema_token_hardcoding` 误报、"
+    "死分支机制误标与新增在任报错汇总；"
+    "外循环与 Colab 全线落地冷启动/续跑统一的 CPU+RAM+GPU 硬件并发自适应（2 vCPU T4 自动收紧至 `c<=4`，可由 "
+    "`ECOGYM_FORCE_CONCURRENCY=1` 覆盖）、统计严格 `deterministic_template_beats_seed_agent` 种子脱困与违规种子单任务豁免，"
+    "以及动态版本横幅、完成后自动释放闲置 GPU 工作进程与 15 分钟保活窗口（`ECOGYM_POST_FINISH_HOLD_HOURS=0.25`）。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -403,9 +410,9 @@ def _update_template_notebook(
         out_lines.append(new_banner_line)
     _set_cell_source_text(c0, "".join(out_lines))
 
-    # 2. Update every EXPECTED_SRC_SHA & EXPECTED_GIT_COMMIT assignment (configs live in templates & are validated).
+    # 2. Update every EXPECTED_SRC_SHA, EXPECTED_GIT_COMMIT, EXPECTED_RELEASE_TAG & Cell 4 banner comments.
     sha_updates = 0
-    for cell in updated["cells"]:
+    for idx, cell in enumerate(updated["cells"]):
         if cell.get("cell_type") != "code":
             continue
         text = _cell_source_text(cell)
@@ -413,6 +420,9 @@ def _update_template_notebook(
         if n_sub:
             sha_updates += n_sub
         new_text, _ = EXPECTED_GIT_COMMIT_RE.subn(rf"\g<1>{git_sha}\g<3>", new_text)
+        new_text, _ = EXPECTED_RELEASE_TAG_RE.subn(rf"\g<1>{release_upper}\g<3>", new_text)
+        if idx == 4:
+            new_text = CELL4_BANNER_COMMENT_RE.sub(rf"\g<1>{release_upper}\g<2>", new_text)
         if new_text != text:
             _set_cell_source_text(cell, new_text)
     if sha_updates < 2:
@@ -681,6 +691,21 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
             f"{nb_path}:cell4: deadline_unix must be computed from evolution start time "
             "(time.time() + ECOGYM_COLAB_MAX_HOURS * 3600.0), not subtracting VM setup overhead"
         )
+    if not re.search(
+        r'POST_FINISH_HOLD_HOURS\s*=\s*max\(0\.0,\s*float\(os\.environ\.get\("ECOGYM_POST_FINISH_HOLD_HOURS",\s*"0\.25"\)\s*or\s*"0\.25"\)\)',
+        c4_src,
+    ):
+        errors.append(
+            f"{nb_path}:cell4: POST_FINISH_HOLD_HOURS must default to 0.25h via ECOGYM_POST_FINISH_HOLD_HOURS"
+        )
+    if re.search(r"POST_FINISH_HOLD_HOURS\s*=\s*6\.0\b", c4_src):
+        errors.append(f"{nb_path}:cell4: legacy hardcoded POST_FINISH_HOLD_HOURS = 6.0 is forbidden")
+    if "EXPECTED_RELEASE_TAG" not in c3_src or "EXPECTED_RELEASE_TAG" not in c4_src:
+        errors.append(f"{nb_path}:cell3/4: missing dynamic EXPECTED_RELEASE_TAG release banner sync")
+    if STALE_CELL4_RELEASE_RE.search(c4_src):
+        errors.append(f"{nb_path}:cell4: hardcoded 'Colab [Pro+] Vxx' banner forbidden; use EXPECTED_RELEASE_TAG")
+    if "ECOGYM_FORCE_CONCURRENCY" not in c3_src or "ECOGYM_FORCE_CONCURRENCY" not in c4_src:
+        errors.append(f"{nb_path}:cell3/4: missing ECOGYM_FORCE_CONCURRENCY hardware-aware concurrency override")
     if "ECOGYM_AUTO_ROLLOVER" not in c4_src or "ECOGYM_MAX_ROLLOVERS" not in c4_src:
         errors.append(f"{nb_path}:cell4: missing ECOGYM_AUTO_ROLLOVER / ECOGYM_MAX_ROLLOVERS rollover controls")
     if "ECOGYM_CHAIN_HARNESS" not in c4_src or "rollover_child_run_id" not in c4_src:
@@ -780,6 +805,14 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
             errors.append(
                 f"{nb_path}:cell4: Mode B must NOT silently hard-clamp ECOGYM_COLAB_MAX_HOURS = 11.0"
             )
+        if "_recommend_mode_b_concurrency" not in c4_src or "legacy_fp16" not in c3_src or "legacy_fp16" not in c4_src:
+            errors.append(
+                f"{nb_path}:cell3/4: Mode B must mirror hardware-aware CPU/RAM/GPU concurrency sizing (legacy_fp16 <= 4)"
+            )
+        if "/api/models/tools/release-idle" not in c4_src:
+            errors.append(
+                f"{nb_path}:cell4: Mode B must release idle GPU worker models via /api/models/tools/release-idle on finish"
+            )
     else:
         if base_cfg.get("model_pretrained_enabled") is not False:
             errors.append(
@@ -835,6 +868,18 @@ def _extract_expected_shas(nb_path: Path) -> list[str]:
         for m in EXPECTED_SRC_SHA_RE.finditer(src):
             shas.append(m.group(2))
     return shas
+
+
+def _extract_expected_release_tags(nb_path: Path) -> list[str]:
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    tags: list[str] = []
+    for cell in nb.get("cells") or ():
+        if cell.get("cell_type") != "code":
+            continue
+        src = _cell_source_text(cell)
+        for m in EXPECTED_RELEASE_TAG_RE.finditer(src):
+            tags.append(m.group(2))
+    return tags
 
 
 def _docstring_constant_nodes(tree: ast.AST) -> set[ast.AST]:
@@ -1010,6 +1055,9 @@ def check_release(
         for s in shas:
             if s != expected_sha:
                 errors.append(f"{tpl_rel}: EXPECTED_SRC_SHA mismatch ({s[:12]} != {expected_sha[:12]})")
+        rtags = _extract_expected_release_tags(tpl_path)
+        if len(rtags) < 2 or any(t != rel_upper for t in rtags):
+            errors.append(f"{tpl_rel}: EXPECTED_RELEASE_TAG mismatch ({rtags} != {rel_upper})")
         c0 = _cell_source_text(json.loads(tpl_path.read_text(encoding="utf-8"))["cells"][0])
         if rel_upper not in c0 or expected_sha[:12] not in c0:
             errors.append(f"{tpl_rel}: Cell 0 missing {rel_upper} banner or SHA {expected_sha[:12]}")
@@ -1048,6 +1096,9 @@ def check_release(
                 shas = _extract_expected_shas(nb_path)
                 if len(shas) < 2 or any(s != expected_sha for s in shas):
                     errors.append(f"{nb_path.name}: EXPECTED_SRC_SHA mismatch vs {expected_sha[:12]}")
+                rtags = _extract_expected_release_tags(nb_path)
+                if len(rtags) < 2 or any(t != rel_upper for t in rtags):
+                    errors.append(f"{nb_path.name}: EXPECTED_RELEASE_TAG mismatch ({rtags} != {rel_upper})")
                 nb = json.loads(nb_path.read_text(encoding="utf-8"))
                 c0 = _cell_source_text(nb["cells"][0])
                 if rel_upper not in c0 or expected_sha[:12] not in c0:

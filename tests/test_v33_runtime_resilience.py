@@ -1071,16 +1071,26 @@ class TestV33CombinedStarvationAndLoopBreakerHints(unittest.TestCase):
             self.assertIsNone(res_sev["score"])
 
     def test_tool_loop_breaker_pre_abort_steering_hints_and_sweep_safety(self) -> None:
-        # 1) Legitimate iterative script & hyperparameter sweeps NEVER trip or emit hints!
+        # 1) Legitimate iterative script & hyperparameter sweeps NEVER trip repeat_threshold or abort!
+        #    (V43 RC-D adds a gentle non-aborting zero-progress notice at 30 consecutive shell-only turns.)
         b_sweep = _ToolLoopBreaker(repeat_threshold=10)
         for idx in range(1, 16):
             self.assertIsNone(b_sweep.observe(_bash_reply(f"python3 notes/wf.py notes/pred_v{idx}.py"), now=float(idx)))
             self.assertIsNone(b_sweep.pending_hint)
+        b_sweep_alpha = _ToolLoopBreaker(repeat_threshold=10)
+        for idx in range(1, 16):
+            self.assertIsNone(
+                b_sweep_alpha.observe(_bash_reply(f"ALPHA={idx * 0.05:.2f} python3 notes/cv.py"), now=20.0 + idx)
+            )
+            self.assertIsNone(b_sweep_alpha.pending_hint)
+        # Continuing the same breaker to 30 shell-only turns emits only the V43 zero-progress notice (never aborts).
         for idx in range(1, 16):
             self.assertIsNone(
                 b_sweep.observe(_bash_reply(f"ALPHA={idx * 0.05:.2f} python3 notes/cv.py"), now=20.0 + idx)
             )
-            self.assertIsNone(b_sweep.pending_hint)
+            if idx < 15:
+                self.assertIsNone(b_sweep.pending_hint)
+        self.assertIn("30 consecutive shell-only turns", b_sweep.pending_hint or "")
 
         # 2) Action-error streak emits 1-turn-early steering hint at error #2 of 3; changing call recovers!
         b_err = _ToolLoopBreaker(error_repeat_threshold=3)
