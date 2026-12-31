@@ -2,7 +2,7 @@
 
 ## ecogym 0.6.0（2026-12-31 V43 双账号 7 路 V40/V42 实跑法医审计、Mode B TSFM 基础设施全对齐与五大工作流根因闭环）
 
-包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；继 V42（`f1ea3a6`..`25ff9a3`：T4 FP16 / 分块预热 / 无致盲经验手册 / 留出结算与 3,029 项单测）、`b1ba8c8`（`v2_disjoint` `ps=32` 精确门控对齐与动作掩码因果 FM 消融）与 `faa40e3`（解除 Mode B TSFM 代理层 6 项基础设施限幅）之后，对双 Google Drive 账号（`jiezhousmile` 4 路 + `zhinsist` 3 路）在 `2026-12-30 16:19 UTC` 之后的全部 **7 路实跑**（3 路 V40 `868a1f9` + 4 路 V42 `25ff9a3`）完成只读 SQLite 逐行法医审计，去重 5 类已闭环项（`AF-1..AF-5`），并通过 5 条文件隔离工作流（`WS-1..WS-5`）彻底闭合全部 5 项残余边界（`PF-1..PF-5`）与 7 项未解根因（`RC-A..RC-G`），同步升级主线文档与法医报告（完整全仓单测总数以发布集成门控 `make test` 最终实测为准）：
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；继 V42（`f1ea3a6`..`25ff9a3`：T4 FP16 / 分块预热 / 无致盲经验手册 / 留出结算与 3,029 项单测）、`b1ba8c8`（`v2_disjoint` `ps=32` 精确门控对齐与动作掩码因果 FM 消融）与 `faa40e3`（解除 Mode B TSFM 代理层 6 项基础设施限幅）之后，对双 Google Drive 账号（`jiezhousmile` 4 路 + `zhinsist` 3 路）在 `2026-12-30 16:19 UTC` 之后的全部 **7 路实跑**（3 路 V40 `868a1f9` + 4 路 V42 `25ff9a3`）完成只读 SQLite 逐行法医审计，去重 5 类已闭环项（`AF-1..AF-5`），并通过 5 条文件隔离工作流（`WS-1..WS-5`）彻底闭合全部 5 项残余边界（`PF-1..PF-5`）与 7 项未解根因（`RC-A..RC-G`），同步升级主线文档与法医报告（全仓单测 **`3,100` 项**全绿，`EXPECTED_SRC_SHA = 847da096f604`［`847da096f6042877e6641f545b83a97bffcd8500fdc4c67d902b4b35c7be9205`］）：
 
 - **`faa40e3` · 解除 Mode B TSFM 代理层 6 项基础设施限幅**（`episodes/models/{broker,worker_main,catalog}.py`、`episodes/workspace.py`、`evolution/{evolver,pareto}.py`、`tests/test_v43_modeb_tsfm_parity_fixes.py`）：
   - 将协变量上限由 `10` 提升至 `32` 并实施活跃同行目标优先与全 NaN 死目标剔除；将 Chronos 单中位数 `q50` 升级为 `0.1..0.9` 九分位均值；以宽稳健毛刺守卫 + 独立 `fit_min` 非负零守卫取代过紧 `[p0.5,p99.5]` 裁剪；落地逐起点严格因果配对插补与 100%-NaN 省略、分段屏障感知漂移/锯齿滤波、T4 `including_emulation=False` 修正与 TiRex-2 完整对齐。

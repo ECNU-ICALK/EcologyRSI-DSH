@@ -15,7 +15,7 @@
 | **V41（中间基线）** | `63a6082`..`58495fb` / `314b5f9` | `9700db98ad04` / `ac1c56a877bb` | *(已并入 V42)* | 批量 OOF TSFM `forecast_tsfm_batch`、公平轮转调度、队列等待豁免熔断、`pareto_modularize` 增量激活（`15%/100L`）、1-SE 接力收缩、`45–60s` 缩放不变性超时。 |
 | **V42（已部署）** | `f1ea3a6`..`f9aaa16` → `25ff9a3` | **`29ef681eb20a`** | `v42_mc2_mode_a`, `v42_mc2_mode_b`, `v42_gh1_mode_a`, `v42_gh1_mode_b` | T4 FP16 推理 + 分块可恢复预热 + 递增熔断 TTL、裁判 TSFM 污染门控、无致盲经验手册反驳、`seed==final` 留出结算 + `.npz` 完整性校验、`pareto_probe_repair`、`meta.json` 硬件溯源；尚无 `faa40e3` 与 V43 修复。 |
 | **`HEAD` (`faa40e3`)** | `b1ba8c8` → `faa40e3` | **`f0d8014cf2ba`** | *(尚未同步至 `colab/` / 实跑)* | 解除 Mode B TSFM 代理层 6 项基础设施限幅（协变量上限 `10→32` + 活跃同行目标优先、9 分位均值 `0.1..0.9`、宽稳健毛刺守卫 + 独立 `fit_min`、逐起点因果插补与 100%-NaN 省略、分段屏障感知漂移滤波、T4 `including_emulation=False` + TiRex-2 对齐，缓存升至 `7/8/9`）。 |
-| **V43（本次闭环）** | WS-1..WS-5 合并 | *(随 V43 发行生成)* | *(待 Colab V43 复测)* | 彻底闭合本次 7 路审计确认的全部 5 项残余边界（`PF-1..PF-5`）与 7 项未解架构根因（`RC-A..RC-G`），详见第 4、6 节。 |
+| **V43（本次闭环）** | WS-1..WS-5 合并 | **`847da096f604`** (`847da096f6042877e6641f545b83a97bffcd8500fdc4c67d902b4b35c7be9205`) | *(待 Colab V43 复测)* | 彻底闭合本次 7 路审计确认的全部 5 项残余边界（`PF-1..PF-5`）与 7 项未解架构根因（`RC-A..RC-G`），全仓单测 **`3,100` 项**全绿，详见第 4、6 节。 |
 
 ---
 
@@ -153,4 +153,4 @@
 | **WS-2 · 运行时循环、探针与棘轮** | `RC-D`, `PF-3`, `RC-G` | `episodes/{gateway,judge,tools,runner}.py`, `tests/ecogym/test_v43_ws2_runtime_loop_ratchet_probe.py` | `INV-10` 纯外生循环熔断（不读隐藏分）、`0.003` 常规反噪门槛零放松。 |
 | **WS-3 · 模块所有权、Track-2 与反补丁** | `RC-B`, `RC-C`, `PF-2`, `RC-F`, `RC-G`, `PF-4` | `harness/modules.py`, `evolution/{evolver,antipatch,experience,evidence}.py`, `tests/ecogym/test_v43_ws3_modules_antipatch_custom_invariance.py` | 12 层单向依赖（L7→L9）、`INV-2` 封堵自定义模型硬编码、零隐藏文本泄漏。 |
 | **WS-4 · 硬件并发、`seed` 逃逸与计分守卫** | `PF-4`, `RC-E`, `RC-B` | `evolution/loop.py`, `service.py`, `evaluation/{suite,gates}.py`, `tests/ecogym/test_v43_ws4_hw_concurrency_seed_escape.py` | `INV-8` 蒙特卡洛零假设 FWER `≤ 0.05`、`INV-3` 尺度不变、`INV-9` 赢家诅咒守卫。 |
-| **WS-5 · Colab V43 发行与主线文档** | `PF-5` + 文档同步 | `colab/*.ipynb`, `scripts/build_colab_release.py`, `README.md`, `docs/technical-appendix.md`, `CHANGELOG.md`, 本报告 | 确定性 `EXPECTED_SRC_SHA` 同步、`0.25h` 保活宽限、零猜测数字与严格同口径声明。 |
+| **WS-5 · Colab V43 发行与主线文档** | `PF-5` + 文档同步 | `colab/*.ipynb`, `scripts/build_colab_release.py`, `README.md`, `docs/technical-appendix.md`, `CHANGELOG.md`, 本报告 | 确定性 `EXPECTED_SRC_SHA`（`847da096f604`）同步、`0.25h` 保活宽限、空闲 GPU 回收、`3,100` 项实测全绿与严格同口径声明。 |
