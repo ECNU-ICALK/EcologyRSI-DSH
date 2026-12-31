@@ -547,10 +547,200 @@ _SCHEMA_LOOKUP_NAME_RE = re.compile(
     r"regex(?:es)?|special|sensors?|vars?|pairings?|masks?|stems?|tokens?)(?:$|_)",
     re.IGNORECASE,
 )
+_SCHEMA_RECEIVER_NAME_RE = re.compile(
+    r"(?:^|_)(?:df|frame|hist(?:ory)?|fut(?:ure)?|row|rows|spec|cols?|columns?|"
+    r"panel|series|table|obs|data|bounds|baselines|pairings|roles?)(?:$|_)",
+    re.IGNORECASE,
+)
+_UNIT_NAME_RE = re.compile(
+    r"(?:^|_)units?(?:$|_)|unit_?class|unit_?type|unit_?kind|unit_?map|unit_?sign",
+    re.IGNORECASE,
+)
 _PROSE_OR_LOG_CALL_NAMES: frozenset[str] = frozenset({
     "print", "warn", "warning", "error", "exception", "info", "debug", "log",
     "format", "write", "writelines",
 })
+
+
+def _is_unit_lookup_expr(expr: ast.AST, unit_vars: frozenset[str] = frozenset()) -> bool:
+    """True when ``expr`` inspects physical column unit metadata (e.g. ``col_meta['unit']`` or ``_unit(col)``)."""
+
+    if isinstance(expr, ast.Name):
+        return bool(expr.id in unit_vars or _UNIT_NAME_RE.search(expr.id))
+    if isinstance(expr, ast.Attribute):
+        return bool(_UNIT_NAME_RE.search(expr.attr) or _is_unit_lookup_expr(expr.value, unit_vars))
+    if isinstance(expr, ast.Subscript):
+        sl = expr.slice
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value.strip().lower() in ("unit", "units"):
+            return True
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+        if _UNIT_NAME_RE.search(fn_name):
+            return True
+        if fn_name == "get" and expr.args:
+            arg0 = expr.args[0]
+            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and arg0.value.strip().lower() in (
+                "unit",
+                "units",
+            ):
+                return True
+        if fn_name in ("str", "lower", "upper", "strip") and isinstance(fn, ast.Attribute):
+            return _is_unit_lookup_expr(fn.value, unit_vars)
+        if fn_name == "str" and expr.args:
+            return _is_unit_lookup_expr(expr.args[0], unit_vars)
+    return False
+
+
+def _collect_unit_context(tree: ast.AST) -> tuple[set[int], frozenset[str]]:
+    """Collect AST ids of unit-helper functions and variable names holding physical unit classifications."""
+
+    unit_func_ids: set[int] = set()
+    unit_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_name = str(node.name or "")
+            param_names = [
+                a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            ]
+            is_unit_fn = bool(
+                _UNIT_NAME_RE.search(fn_name)
+                or any(p.lower() in ("unit", "units", "unit_str", "unit_class") for p in param_names)
+            )
+            if not is_unit_fn and len(node.body) <= 30:
+                # Check if function directly inspects ['unit'] or .get('unit') as its primary discriminator
+                for sub in ast.walk(node):
+                    if _is_unit_lookup_expr(sub) and (
+                        (
+                            isinstance(sub, ast.Subscript)
+                            and isinstance(sub.slice, ast.Constant)
+                            and str(sub.slice.value).strip().lower() in ("unit", "units")
+                        )
+                        or (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "get"
+                            and sub.args
+                            and isinstance(sub.args[0], ast.Constant)
+                            and str(sub.args[0].value).strip().lower() in ("unit", "units")
+                        )
+                    ):
+                        is_unit_fn = True
+                        break
+            if is_unit_fn:
+                unit_func_ids.add(id(node))
+    # Propagate local variables assigned from unit helpers (2 passes handles `u = str(unit).lower()`)
+    for _ in range(2):
+        frozen = frozenset(unit_vars)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_unit_lookup_expr(node.value, frozen):
+                for tgt in node.targets:
+                    for nm in _assigned_target_names(tgt):
+                        unit_vars.add(nm)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and node.value is not None
+                and _is_unit_lookup_expr(node.value, frozen)
+            ):
+                for nm in _assigned_target_names(node.target):
+                    unit_vars.add(nm)
+    return unit_func_ids, frozenset(unit_vars)
+
+
+def _is_inside_unit_function(node: ast.AST, parent_map: Mapping[int, ast.AST], unit_func_ids: set[int]) -> bool:
+    if not unit_func_ids:
+        return False
+    cur = parent_map.get(id(node))
+    while cur is not None:
+        if id(cur) in unit_func_ids:
+            return True
+        cur = parent_map.get(id(cur))
+    return False
+
+
+def _is_schema_receiver_expr(expr: ast.AST) -> bool:
+    """True when a subscript/get receiver looks like a DataFrame, row, or schema container (not internal dict)."""
+
+    if isinstance(expr, ast.Name):
+        return bool(_SCHEMA_RECEIVER_NAME_RE.search(expr.id))
+    if isinstance(expr, ast.Attribute):
+        return bool(_SCHEMA_RECEIVER_NAME_RE.search(expr.attr))
+    if isinstance(expr, ast.Subscript):
+        return _is_schema_receiver_expr(expr.value)
+    return False
+
+
+def _is_schema_lookup_dict(node: ast.Dict, parent_map: Mapping[int, ast.AST]) -> bool:
+    """True when an ``ast.Dict`` is bound to a schema/column/role/pattern lookup table."""
+
+    parent = parent_map.get(id(node))
+    candidate_names: list[str] = []
+    if isinstance(parent, ast.Assign):
+        for tgt in parent.targets:
+            candidate_names.extend(_assigned_target_names(tgt))
+    elif isinstance(parent, ast.AnnAssign):
+        candidate_names.extend(_assigned_target_names(parent.target))
+    elif isinstance(parent, ast.keyword) and parent.arg:
+        candidate_names.append(str(parent.arg))
+    if any(_SCHEMA_LOOKUP_NAME_RE.search(nm) for nm in candidate_names):
+        return True
+    # Also treat a dict literal whose string values include regex patterns as a schema lookup dict
+    for val in node.values:
+        if isinstance(val, ast.Constant) and isinstance(val.value, str) and _REGEX_META_HINT_RE.search(val.value):
+            return True
+    return False
+
+
+def _is_dict_key_or_value_tuple(node: ast.AST, parent_map: Mapping[int, ast.AST]) -> ast.Dict | None:
+    parent = parent_map.get(id(node))
+    if isinstance(parent, ast.Dict):
+        return parent
+    return None
+
+
+def _is_attr_reflection_arg(const_node: ast.Constant, parent_map: Mapping[int, ast.AST]) -> bool:
+    """True when ``const_node`` is the attribute-name string passed to ``getattr``/``hasattr``/``setattr``."""
+
+    parent = parent_map.get(id(const_node))
+    if not isinstance(parent, ast.Call):
+        return False
+    if not (isinstance(parent.func, ast.Name) and parent.func.id in ("getattr", "hasattr", "setattr", "delattr")):
+        return False
+    return len(parent.args) >= 2 and parent.args[1] is const_node
+
+
+def _is_internal_dict_get_arg(const_node: ast.Constant, parent_map: Mapping[int, ast.AST]) -> bool:
+    """True when ``const_node`` is the key string passed to ``internal_dict.get('key', ...)``."""
+
+    parent = parent_map.get(id(const_node))
+    if not isinstance(parent, ast.Call):
+        return False
+    if not (isinstance(parent.func, ast.Attribute) and parent.func.attr == "get"):
+        return False
+    if not (parent.args and parent.args[0] is const_node):
+        return False
+    return not _is_schema_receiver_expr(parent.func.value)
+
+
+def _is_unit_comparison_for_literal(
+    const_node: ast.Constant,
+    parent_map: Mapping[int, ast.AST],
+    unit_vars: frozenset[str],
+) -> bool:
+    """True when ``const_node`` is compared against a physical-unit expression (e.g. ``self._unit(col) == 'conc'``)."""
+
+    cur: ast.AST | None = parent_map.get(id(const_node))
+    depth = 0
+    while cur is not None and depth < 3:
+        if isinstance(cur, ast.Compare):
+            operands = [cur.left, *cur.comparators]
+            return any(_is_unit_lookup_expr(op, unit_vars) for op in operands if op is not const_node)
+        if isinstance(cur, (ast.Tuple, ast.List, ast.Set)):
+            cur = parent_map.get(id(cur))
+            depth += 1
+            continue
+        break
+    return False
 
 
 def _build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
@@ -690,6 +880,7 @@ def analyze_patch_smells(
     }
     norm_schema = _normalize_schema_tokens((*target_stems, *schema_tokens))
     parent_map = _build_parent_map(tree)
+    unit_func_ids, unit_vars = _collect_unit_context(tree)
     smells: list[PatchSmell] = []
     seen_keys: set[tuple[str, int, str]] = set()
     stem_lines: set[int] = set()
@@ -760,11 +951,38 @@ def analyze_patch_smells(
                                 )
                                 break
                 if norm_schema:
+                    in_unit_fn = _is_inside_unit_function(node, parent_map, unit_func_ids)
                     for sub in ast.walk(test):
                         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            matched = _schema_token_match_in_literal(
-                                sub.value, norm_schema, allow_prefix_stem=True
-                            )
+                            if _is_attr_reflection_arg(sub, parent_map):
+                                continue
+                            raw_low = sub.value.strip().lower()
+                            if (
+                                in_unit_fn or _is_unit_comparison_for_literal(sub, parent_map, unit_vars)
+                            ) and raw_low not in exact_raw_schema:
+                                continue
+                            is_int_get = _is_internal_dict_get_arg(sub, parent_map)
+                            if is_int_get:
+                                if raw_low not in exact_raw_schema:
+                                    continue
+                                matched = raw_low
+                            else:
+                                # Skip internal non-schema subscripts (e.g. `if res["inoc"] > 0:`)
+                                sub_parent = parent_map.get(id(sub))
+                                if (
+                                    isinstance(sub_parent, ast.Subscript)
+                                    and sub_parent.slice is sub
+                                    and not _is_schema_receiver_expr(sub_parent.value)
+                                ):
+                                    if raw_low not in exact_raw_schema:
+                                        continue
+                                    matched = raw_low
+                                else:
+                                    matched = _schema_token_match_in_literal(
+                                        sub.value,
+                                        norm_schema,
+                                        allow_prefix_stem=not in_unit_fn,
+                                    )
                             if matched is not None:
                                 _emit_schema_token(getattr(sub, "lineno", t_start), matched, "条件分支")
 
@@ -828,23 +1046,51 @@ def analyze_patch_smells(
                     s_line = getattr(sl, "lineno", getattr(node, "lineno", 1))
                     s_end = getattr(sl, "end_lineno", s_line)
                     if _lines_intersect(s_line, s_end, added_lines):
-                        matched = _schema_token_match_in_literal(sl.value, norm_schema)
+                        raw_low = sl.value.strip().lower()
+                        if _is_schema_receiver_expr(node.value):
+                            matched = _schema_token_match_in_literal(sl.value, norm_schema)
+                        else:
+                            # Non-schema internal dict (e.g. `res["inoc"]`, `state["rich"]`):
+                            # require exact column-token match rather than short sub-token/prefix match.
+                            matched = raw_low if raw_low in exact_raw_schema else None
                         if matched is not None:
                             _emit_schema_token(s_line, matched, "列下标访问")
             elif isinstance(node, ast.Dict):
+                is_schema_dict = _is_schema_lookup_dict(node, parent_map)
+                in_unit_fn = _is_inside_unit_function(node, parent_map, unit_func_ids)
                 for item in (*node.keys, *node.values):
                     if isinstance(item, ast.Constant) and isinstance(item.value, str):
                         d_line = getattr(item, "lineno", getattr(node, "lineno", 1))
                         d_end = getattr(item, "end_lineno", d_line)
                         if _lines_intersect(d_line, d_end, added_lines):
                             is_rx = bool(_REGEX_META_HINT_RE.search(item.value))
-                            matched = _schema_token_match_in_literal(
-                                item.value, norm_schema, allow_regex_prefix=is_rx, allow_prefix_stem=True
-                            )
+                            raw_low = item.value.strip().lower()
+                            if is_rx:
+                                matched = _schema_token_match_in_literal(
+                                    item.value,
+                                    norm_schema,
+                                    allow_regex_prefix=True,
+                                    allow_prefix_stem=True,
+                                )
+                            elif is_schema_dict and not in_unit_fn:
+                                matched = _schema_token_match_in_literal(
+                                    item.value,
+                                    norm_schema,
+                                    allow_prefix_stem=True,
+                                )
+                            else:
+                                # Internal Python dict literal (`return {"inoc": inoc}`, `_CLAMP = {"conc": 600}`):
+                                # require exact column-token match (no 4-char prefix stem or sub-token noise).
+                                matched = raw_low if raw_low in exact_raw_schema else None
                             if matched is not None:
                                 _emit_schema_token(d_line, matched, "字面量映射表")
             elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
                 is_internal_labels = _is_internal_feature_label_container(node, parent_map)
+                parent_dict = _is_dict_key_or_value_tuple(node, parent_map)
+                is_non_schema_dict_tuple = (
+                    parent_dict is not None and not _is_schema_lookup_dict(parent_dict, parent_map)
+                )
+                in_unit_fn = _is_inside_unit_function(node, parent_map, unit_func_ids)
                 for elt in node.elts:
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                         e_line = getattr(elt, "lineno", getattr(node, "lineno", 1))
@@ -852,14 +1098,17 @@ def analyze_patch_smells(
                         if _lines_intersect(e_line, e_end, added_lines):
                             is_rx = bool(_REGEX_META_HINT_RE.search(elt.value))
                             raw_low = elt.value.strip().lower()
-                            if is_internal_labels and not is_rx and raw_low not in exact_raw_schema:
-                                continue
-                            matched = _schema_token_match_in_literal(
-                                elt.value,
-                                norm_schema,
-                                allow_regex_prefix=is_rx,
-                                allow_prefix_stem=not is_internal_labels,
-                            )
+                            if (is_internal_labels or is_non_schema_dict_tuple or in_unit_fn) and not is_rx:
+                                if raw_low not in exact_raw_schema:
+                                    continue
+                                matched = raw_low
+                            else:
+                                matched = _schema_token_match_in_literal(
+                                    elt.value,
+                                    norm_schema,
+                                    allow_regex_prefix=is_rx,
+                                    allow_prefix_stem=not is_internal_labels,
+                                )
                             if matched is not None:
                                 _emit_schema_token(e_line, matched, "字面量列/模式集合")
             elif isinstance(node, ast.JoinedStr):

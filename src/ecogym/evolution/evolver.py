@@ -154,6 +154,8 @@ from ..evaluation.gates import (
     LOCAL_TASK_SPARSE_MAX_CUSHION,
     LOCAL_TASK_SPARSE_REF_ORIGINS,
     LOCAL_TASK_SPARSE_SE_SCALE,
+    PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES,
+    PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO,
     CandidateValidityVerdict,
     GatePolicy,
     LocalCollapseVerdict,
@@ -198,8 +200,11 @@ from ..harness.modules import (
     MODULE_SCOPES,
     ROOT_CAUSE_CLASSES,
     RUNTIME_MODULES_PACKAGE,
+    is_scaffold_boilerplate_impl,
     load_modules_from_dir,
     materialize_modules_package,
+    scaffold_starter_impl,
+    scan_predictor_module_usage,
     validate_modules,
 )
 from ..kernel import clock
@@ -2525,7 +2530,38 @@ class _DeadlineCancel:
 
 COLLECT_INSPECT_TIMEOUT_SECONDS = 240.0  # per-candidate post-session collect() hard cap in Mode A
 COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS = 360.0  # per-candidate post-session collect() hard cap in Mode B
+COLLECT_INSPECT_LOW_CPU_THRESHOLD = 4  # scale post-session final check cap gently when host has <= 4 vCPUs
+COLLECT_INSPECT_LOW_CPU_SCALE = 1.5  # 360s -> 540s (Mode B) / 240s -> 360s (Mode A) when screen runtime warrants it
+COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS = 90.0  # single screen_templates runtime proving slow low-vCPU host
 CHECK_CANDIDATE_RESERVE_SECONDS = 15.0  # wall-clock reserve kept for check_candidate finalization
+
+
+def resolve_collect_inspect_timeout_seconds(
+    *,
+    model_tools_enabled: bool,
+    cpu_count: int | None = None,
+    observed_screen_seconds: float | None = None,
+) -> float:
+    """Resolve post-session final ``check_candidate`` timeout cap with low-vCPU scaling when warranted.
+
+    Preserves fast-test budgets (no scaling unless ``cpu_count <= 4`` AND observed ``screen_templates``
+    runtime >= 90s proves a slow CPU host, e.g. 2-vCPU Colab VM -> 540s in Mode B / 360s in Mode A).
+    """
+
+    base = float(
+        COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS
+        if model_tools_enabled
+        else COLLECT_INSPECT_TIMEOUT_SECONDS
+    )
+    eff_cpus = os.cpu_count() if cpu_count is None else cpu_count
+    if not isinstance(eff_cpus, int) or isinstance(eff_cpus, bool) or eff_cpus <= 0:
+        return base
+    if eff_cpus > COLLECT_INSPECT_LOW_CPU_THRESHOLD:
+        return base
+    scr = finite_float(observed_screen_seconds)
+    if scr is not None and scr >= COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS:
+        return round(base * COLLECT_INSPECT_LOW_CPU_SCALE, 3)
+    return base
 SCREEN_VARIANT_TIMEOUT_FAST_SECONDS = 180.0  # per-variant screen_templates(scope="fast") cap in Mode A
 SCREEN_VARIANT_TIMEOUT_FAST_SECONDS_MODELS = 300.0  # per-variant screen_templates(scope="fast") cap in Mode B
 SCREEN_VARIANT_TIMEOUT_FULL_SECONDS = 300.0  # per-variant screen_templates(scope="full") cap in Mode A
@@ -3228,6 +3264,7 @@ def _collect_candidate_patch_smell_warnings(
     tasks: Sequence[TaskSpec],
     *,
     benches: Sequence[Any] | None = None,
+    suppress_schema_token_hardcoding: bool = False,
 ) -> list[str]:
     """Run non-blocking AST patch-smell advisories on added Python lines under ``template/`` and ``modules/``."""
 
@@ -3269,6 +3306,8 @@ def _collect_candidate_patch_smell_warnings(
                 schema_tokens=schema_tokens,
             )
         )
+    if suppress_schema_token_hardcoding:
+        smells = [s for s in smells if s.kind != "schema_token_hardcoding"]
     return format_patch_smells(smells)
 
 
@@ -3316,6 +3355,89 @@ def _read_text(path: Path, limit: int) -> str:
         return stream.read(limit).decode("utf-8", "replace")
 
 
+def _sync_workspace_ownership(path: Path, *, ref: Path) -> None:
+    """Ensure host-written/copied workspace files are owner-writable and match ``ref``'s sandbox owner.
+
+    (a) Sets owner-writable modes (``0o755`` dirs / ``0o644`` files, skipping symlinks) inside editable
+        workspaces so read-only files copied from installed harnesses never block agent edits.
+    (b) When running as host ``root`` (``os.geteuid() == 0``) and ``ref`` is owned by a non-root
+        sandbox account ``(ref_uid, ref_gid) != (0, 0)``, recursively ``os.chown(..., follow_symlinks=False)``
+        so dropped-privilege sandbox agents can edit and delete host-scaffolded files.
+    """
+
+    target = Path(path)
+    if target.is_symlink() or not target.exists():
+        return
+    ref_uid: int | None = None
+    ref_gid: int | None = None
+    with contextlib.suppress(OSError):
+        ref_st = os.lstat(ref)
+        ref_uid = int(ref_st.st_uid)
+        ref_gid = int(ref_st.st_gid)
+    geteuid = getattr(os, "geteuid", None)
+    chown_fn = getattr(os, "chown", None)
+    need_chown = bool(
+        callable(geteuid)
+        and callable(chown_fn)
+        and geteuid() == 0
+        and ref_uid is not None
+        and ref_gid is not None
+        and (ref_uid, ref_gid) != (0, 0)
+    )
+
+    def _fix_one(p: Path, *, is_dir: bool) -> None:
+        if p.is_symlink():
+            return
+        with contextlib.suppress(OSError):
+            os.chmod(p, 0o755 if is_dir else 0o644)
+        if need_chown and ref_uid is not None and ref_gid is not None:
+            with contextlib.suppress(OSError):
+                os.chown(p, ref_uid, ref_gid, follow_symlinks=False)
+
+    # Also align newly created intermediate parent directories strictly inside ``ref`` (e.g. ``modules/``).
+    with contextlib.suppress(OSError, ValueError):
+        ref_abs = Path(ref).resolve()
+        cur = target.parent
+        ancestors: list[Path] = []
+        while cur != cur.parent:
+            if cur.is_symlink():
+                break
+            cur_res = cur.resolve()
+            if cur_res == ref_abs or not cur_res.is_relative_to(ref_abs):
+                break
+            ancestors.append(cur)
+            cur = cur.parent
+        for anc in reversed(ancestors):
+            with contextlib.suppress(OSError):
+                st = os.lstat(anc)
+                if (st.st_mode & 0o700) != 0o700:
+                    os.chmod(anc, 0o755)
+                if need_chown and ref_uid is not None and ref_gid is not None and (
+                    st.st_uid != ref_uid or st.st_gid != ref_gid
+                ):
+                    os.chown(anc, ref_uid, ref_gid, follow_symlinks=False)
+
+    if target.is_file():
+        _fix_one(target, is_dir=False)
+        return
+    if not target.is_dir():
+        return
+    _fix_one(target, is_dir=True)
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        dir_p = Path(dirpath)
+        kept: list[str] = []
+        for d in dirnames:
+            child_d = dir_p / d
+            if not child_d.is_symlink():
+                _fix_one(child_d, is_dir=True)
+                kept.append(d)
+        dirnames[:] = kept
+        for fname in filenames:
+            child_f = dir_p / fname
+            if not child_f.is_symlink():
+                _fix_one(child_f, is_dir=False)
+
+
 def _publish_adapter(root: Path, adapter: Path, variant: str) -> None:
     """Publish the verified source in a new variant, without following workspace links."""
 
@@ -3334,6 +3456,7 @@ def _publish_adapter(root: Path, adapter: Path, variant: str) -> None:
                 os.rmdir(variant, dir_fd=directory)
             raise
     prepare_workspace_tree(root / "work" / "variants" / variant)
+    _sync_workspace_ownership(root / "work" / "variants" / variant, ref=root / "work")
 
 
 _GENERIC_VERSION_TOKEN_RE = re.compile(r"^v\d+$", re.IGNORECASE)
@@ -9927,22 +10050,350 @@ def _package_import_aliases(pkg_spec: str) -> set[str]:
     return aliases
 
 
+def _verified_pareto_modularize(
+    cand_root: Path,
+    ref_root: Path,
+    *,
+    min_reduction_ratio: float = PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO,
+    min_extracted_lines: int = PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES,
+) -> tuple[bool, int, int, int, int, list[str]]:
+    """Verify whether ``cand_root`` qualifies as genuine behavior-preserving ``pareto_modularize`` vs ``ref_root``.
+
+    Returns ``(qualified, ref_lines, cand_lines, lines_reduced, new_module_lines, active_new_ids)``.
+    Requires:
+    - >= 1 newly added ``scope in ('predictor', 'shared')`` module not present in ``ref_root``;
+    - none of those newly added modules match ``is_scaffold_boilerplate_impl``;
+    - all counted newly added modules are actively referenced in ``cand_root/template/``;
+    - ``predictor.py`` strictly shrinks (``0 < cand_lines < ref_lines``) AND either
+      ``lines_reduced / ref_lines >= min_reduction_ratio`` (default 15%) OR
+      ``lines_reduced >= min_extracted_lines`` (default 100L) OR
+      ``new_module_lines >= min_extracted_lines`` (default 100L moved into ``modules/``).
+    """
+
+    cand_pred = cand_root / "template" / "predictor.py"
+    ref_pred = ref_root / "template" / "predictor.py"
+    if not cand_pred.is_file() or not ref_pred.is_file():
+        return False, 0, 0, 0, 0, []
+    try:
+        ref_lines = len(ref_pred.read_text(encoding="utf-8", errors="replace").splitlines())
+        cand_lines = len(cand_pred.read_text(encoding="utf-8", errors="replace").splitlines())
+    except OSError:
+        return False, 0, 0, 0, 0, []
+    if ref_lines <= 0 or cand_lines <= 0 or cand_lines >= ref_lines:
+        return False, ref_lines, cand_lines, max(0, ref_lines - cand_lines), 0, []
+
+    ref_mod_ids: set[str] = set()
+    ref_mdir = ref_root / "modules"
+    if ref_mdir.is_dir() and not ref_mdir.is_symlink():
+        with contextlib.suppress(Exception):
+            ref_mod_ids = {m.id for m in load_modules_from_dir(ref_mdir) if m.is_predictor_callable}
+
+    cand_mdir = cand_root / "modules"
+    if not cand_mdir.is_dir() or cand_mdir.is_symlink():
+        return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
+    try:
+        cand_mods = [m for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable]
+    except Exception:
+        return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
+
+    new_mods = [m for m in cand_mods if m.id not in ref_mod_ids]
+    if not new_mods:
+        return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
+
+    usage = scan_predictor_module_usage(cand_root / "template", [m.id for m in new_mods])
+    active_real_ids: list[str] = []
+    new_module_lines = 0
+    for mspec in new_mods:
+        if usage.get(mspec.id, 0) <= 0:
+            continue
+        entry_p = mspec.root / f"{mspec.entrypoint_module}.py"
+        impl_p = mspec.root / "impl.py"
+        check_files = [entry_p] if entry_p == impl_p else [entry_p, impl_p]
+        is_stub = False
+        for cp in check_files:
+            if cp.is_file() and not cp.is_symlink():
+                src = _read_text(cp, 400_000)
+                if is_scaffold_boilerplate_impl(src):
+                    is_stub = True
+                    break
+        if is_stub:
+            continue
+        active_real_ids.append(mspec.id)
+        for py_p in sorted(mspec.root.rglob("*.py")):
+            if py_p.is_symlink() or not py_p.is_file() or py_p.name == "contract_test.py":
+                continue
+            with contextlib.suppress(OSError):
+                new_module_lines += len(py_p.read_text(encoding="utf-8", errors="replace").splitlines())
+
+    if not active_real_ids:
+        return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
+    lines_reduced = ref_lines - cand_lines
+    reduction_ratio = float(lines_reduced) / float(ref_lines)
+    qualified = (
+        reduction_ratio + 1e-9 >= float(min_reduction_ratio)
+        or lines_reduced >= int(min_extracted_lines)
+        or new_module_lines >= int(min_extracted_lines)
+    )
+    return qualified, ref_lines, cand_lines, lines_reduced, new_module_lines, active_real_ids
+
+
+def _custom_source_purity_problems(
+    source_path: Path,
+    *,
+    label: str,
+    forbidden: Sequence[str],
+    tasks: Sequence[TaskSpec],
+) -> list[str]:
+    """Run SSoT ``term_problems`` and ``target_stem_hardcoding_problems`` on a custom trainer or ``model_def.py``."""
+
+    if source_path.is_symlink() or not source_path.is_file():
+        return []
+    try:
+        src_bytes = source_path.read_bytes()
+    except OSError:
+        return []
+    with tempfile.TemporaryDirectory(prefix="ecogym-custom-purity-", dir=scratch_root()) as tmp_s:
+        tmp_root = Path(tmp_s)
+        (tmp_root / "harness.toml").write_text(
+            'schema = "ecogym.harness/1"\nname = "custom_purity_check"\n',
+            encoding="utf-8",
+        )
+        tpl_dir = tmp_root / "template"
+        tpl_dir.mkdir(parents=True, exist_ok=True)
+        # Always stage as model_def.py so _unimported_template_scratch_files never skips arbitrary filenames
+        (tpl_dir / "model_def.py").write_bytes(src_bytes)
+        raw_probs: list[str] = []
+        raw_probs.extend(term_problems(tmp_root, forbidden))
+        raw_probs.extend(target_stem_hardcoding_problems(tmp_root, tasks))
+    return [
+        p.replace("template/model_def.py", label)
+        for p in raw_probs
+    ]
+
+
+def _build_bijective_column_rename_map(
+    spec: Mapping[str, Any],
+    *,
+    extra_columns: Sequence[str] = (),
+    extra_future_columns: Sequence[str] = (),
+) -> dict[str, str]:
+    """Build deterministic bijective ``{orig_col: '__anon_cNNN__'}`` mapping over all columns in ``spec``."""
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_name: Any) -> None:
+        s = str(raw_name or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            ordered.append(s)
+
+    for t in spec.get("targets") or ():
+        _add(t)
+    cols = spec.get("columns")
+    if isinstance(cols, Mapping):
+        for k in cols:
+            _add(k)
+    elif isinstance(cols, Sequence) and not isinstance(cols, (str, bytes)):
+        for c in cols:
+            if isinstance(c, Mapping):
+                _add(c.get("name"))
+            else:
+                _add(c)
+    for fc in spec.get("known_future_columns") or ():
+        _add(fc)
+    kf_specs = spec.get("known_future_specs")
+    if isinstance(kf_specs, Mapping):
+        for k in kf_specs:
+            _add(k)
+    elif isinstance(kf_specs, Sequence) and not isinstance(kf_specs, (str, bytes)):
+        for item in kf_specs:
+            if isinstance(item, Mapping):
+                _add(item.get("name"))
+            else:
+                _add(item)
+    for map_key in ("future_pairings", "target_covariate_pairings"):
+        mp = spec.get(map_key)
+        if isinstance(mp, Mapping):
+            for k, v in mp.items():
+                _add(k)
+                if isinstance(v, str):
+                    _add(v)
+    for map_key in ("known_future_roles", "column_roles", "bounds"):
+        mp = spec.get(map_key)
+        if isinstance(mp, Mapping):
+            for k in mp:
+                _add(k)
+    for c in extra_columns:
+        _add(c)
+    for fc in extra_future_columns:
+        _add(fc)
+    return {orig: f"__anon_c{idx:03d}__" for idx, orig in enumerate(ordered)}
+
+
+def _rename_spec_columns(
+    spec: Mapping[str, Any],
+    col_map: Mapping[str, str],
+    *,
+    case_idx: int = 0,
+) -> dict[str, Any]:
+    """Return a deep copy of ``spec`` with all column and target names bijectively renamed via ``col_map``."""
+
+    out = copy.deepcopy(dict(spec))
+    if "task" in out:
+        out["task"] = f"__anon_task_{case_idx:02d}@1"
+    if "title" in out:
+        out["title"] = f"renamed twin {case_idx}"
+    if isinstance(out.get("targets"), list):
+        out["targets"] = [col_map.get(str(t), str(t)) for t in out["targets"]]
+    cols = out.get("columns")
+    if isinstance(cols, dict):
+        out["columns"] = {
+            col_map.get(str(k), str(k)): (
+                {**v, "name": col_map.get(str(k), str(k)), "label": col_map.get(str(k), str(k))}
+                if isinstance(v, dict)
+                else v
+            )
+            for k, v in cols.items()
+        }
+    elif isinstance(cols, list):
+        new_cols: list[Any] = []
+        for idx, c in enumerate(cols):
+            if isinstance(c, dict):
+                nm = str(c.get("name") or "")
+                mapped = col_map.get(nm, nm)
+                nc = dict(c)
+                if nm:
+                    nc["name"] = mapped
+                if "label" in nc:
+                    nc["label"] = f"c{idx}"
+                new_cols.append(nc)
+            elif isinstance(c, str):
+                new_cols.append(col_map.get(c, c))
+            else:
+                new_cols.append(c)
+        out["columns"] = new_cols
+    if isinstance(out.get("known_future_columns"), list):
+        out["known_future_columns"] = [col_map.get(str(c), str(c)) for c in out["known_future_columns"]]
+    kf_specs = out.get("known_future_specs")
+    if isinstance(kf_specs, dict):
+        out["known_future_specs"] = {
+            col_map.get(str(k), str(k)): (
+                {**v, "name": col_map.get(str(k), str(k)), "label": col_map.get(str(k), str(k))}
+                if isinstance(v, dict)
+                else v
+            )
+            for k, v in kf_specs.items()
+        }
+    elif isinstance(kf_specs, list):
+        new_kf: list[Any] = []
+        for idx, item in enumerate(kf_specs):
+            if isinstance(item, dict):
+                nm = str(item.get("name") or "")
+                mapped = col_map.get(nm, nm)
+                ni = dict(item)
+                if nm:
+                    ni["name"] = mapped
+                if "label" in ni:
+                    ni["label"] = f"f{idx}"
+                new_kf.append(ni)
+            elif isinstance(item, str):
+                new_kf.append(col_map.get(item, item))
+            else:
+                new_kf.append(item)
+        out["known_future_specs"] = new_kf
+    for mp_key in ("known_future_roles", "column_roles", "bounds"):
+        mp = out.get(mp_key)
+        if isinstance(mp, dict):
+            out[mp_key] = {col_map.get(str(k), str(k)): v for k, v in mp.items()}
+    for pair_key in ("future_pairings", "target_covariate_pairings"):
+        mp = out.get(pair_key)
+        if isinstance(mp, dict):
+            out[pair_key] = {
+                col_map.get(str(k), str(k)): (col_map.get(v, v) if isinstance(v, str) else v)
+                for k, v in mp.items()
+            }
+    baselines = out.get("baselines")
+    if isinstance(baselines, dict):
+        new_b: dict[str, Any] = {}
+        for bk, bv in baselines.items():
+            s_bk = str(bk)
+            if "@" in s_bk:
+                t_part, h_part = s_bk.rsplit("@", 1)
+                new_b[f"{col_map.get(t_part, t_part)}@{h_part}"] = bv
+            else:
+                new_b[col_map.get(s_bk, s_bk)] = bv
+        out["baselines"] = new_b
+    return out
+
+
+def _rename_manifest_columns(
+    manifest: Mapping[str, Any],
+    col_map: Mapping[str, str],
+) -> dict[str, Any]:
+    """Remap exact column-name keys in ``action_policy`` and ``control_mask`` inside a dry-run manifest."""
+
+    out = copy.deepcopy(dict(manifest))
+    for section_key in ("config", "feature_schema"):
+        sec = out.get(section_key)
+        if not isinstance(sec, dict):
+            continue
+        ap = sec.get("action_policy")
+        if isinstance(ap, dict):
+            new_ap: dict[str, Any] = {}
+            for tk, inner in ap.items():
+                ntk = col_map.get(str(tk), str(tk)) if str(tk) != "*" else "*"
+                if isinstance(inner, dict):
+                    new_ap[ntk] = {
+                        (col_map.get(str(ak), str(ak)) if str(ak) != "*" else "*"): av
+                        for ak, av in inner.items()
+                    }
+                else:
+                    new_ap[ntk] = inner
+            sec["action_policy"] = new_ap
+        cm = sec.get("control_mask")
+        if isinstance(cm, dict):
+            new_cm: dict[str, Any] = {}
+            for tk, allowed in cm.items():
+                ntk = col_map.get(str(tk), str(tk)) if str(tk) != "*" else "*"
+                if isinstance(allowed, list):
+                    new_cm[ntk] = [
+                        (col_map.get(str(ak), str(ak)) if str(ak) != "*" else "*")
+                        for ak in allowed
+                    ]
+                else:
+                    new_cm[ntk] = allowed
+            sec["control_mask"] = new_cm
+    return out
+
+
 def _catalog_pretrained_ids_for_repo(repo_id: str) -> list[str]:
     clean = str(repo_id or "").strip()
     if not clean:
         return []
+    found: list[str] = []
     with contextlib.suppress(Exception):
         from ..episodes.models.catalog import catalog_ids_for_repo
 
-        found = [str(mid) for mid in catalog_ids_for_repo(clean) if str(mid) in MODEL_CATALOG]
-        if found:
-            return found
+        for mid in catalog_ids_for_repo(clean):
+            s_mid = str(mid)
+            if s_mid in MODEL_CATALOG and s_mid not in found:
+                found.append(s_mid)
     low = clean.lower()
-    return [
-        mid
-        for mid, spec in MODEL_CATALOG.items()
-        if spec.repo_id and str(spec.repo_id).strip().lower() == low
-    ]
+    for mid, spec in MODEL_CATALOG.items():
+        if spec.repo_id and str(spec.repo_id).strip().lower() == low and mid not in found:
+            found.append(mid)
+    with contextlib.suppress(Exception):
+        acq_mod = _import_acquire_module()
+        classify_fn = getattr(acq_mod, "classify_weight_execution_contract", None)
+        if callable(classify_fn):
+            contract = classify_fn(clean)
+            if isinstance(contract, Mapping):
+                for mid in contract.get("model_ids") or ():
+                    s_mid = str(mid).strip()
+                    if s_mid in MODEL_CATALOG and s_mid not in found:
+                        found.append(s_mid)
+    return found
 
 
 def _classify_acquired_resource_bridges(
@@ -10563,6 +11014,7 @@ class EvolverTools:
         else:
             self.stage_budget_seconds = None
         self._screen_seconds_total: float = 0.0
+        self._max_screen_call_seconds: float = 0.0
         self.seed_digest = str(seed_digest or "").strip()
         self.dead_ends = tuple(dead_ends)
         self.playbook_dead_ends = tuple(playbook_dead_ends)
@@ -10999,9 +11451,18 @@ class EvolverTools:
                 ),
                 encoding="utf-8",
             )
+            _sync_workspace_ownership(path, ref=self.work)
             return path
         except OSError:
             return None
+
+    def _collect_inspect_timeout_seconds(self) -> float:
+        """Per-candidate post-session ``collect()`` inspection cap, scaled gently on low-vCPU hosts."""
+
+        return resolve_collect_inspect_timeout_seconds(
+            model_tools_enabled=self._model_tools_enabled(),
+            observed_screen_seconds=float(getattr(self, "_max_screen_call_seconds", 0.0) or 0.0),
+        )
 
     def _model_tools_digest(self) -> str:
         if not self._model_tools_enabled():
@@ -12796,6 +13257,7 @@ class EvolverTools:
             work_draft = self.work / "drafts" / draft_id
             shutil.rmtree(work_draft, ignore_errors=True)
             copy_tree(draft_dir, work_draft)
+            _sync_workspace_ownership(work_draft, ref=self.work)
         except (OSError, HarnessError):
             return None
         with self._lock:
@@ -12949,11 +13411,7 @@ class EvolverTools:
         clean_pool.sort(key=lambda item: item[0], reverse=True)
         slot = self.names[0]
         target_dir = self.work / "candidates" / slot
-        inspect_timeout = (
-            COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS
-            if self._model_tools_enabled()
-            else COLLECT_INSPECT_TIMEOUT_SECONDS
-        )
+        inspect_timeout = self._collect_inspect_timeout_seconds()
         require_probes_collect = bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
         probe_benches_collect = [b for b in self._all_benches() if getattr(b.task, "probes", None)]
         for _rank, srec, snap_p in clean_pool[:2]:
@@ -12970,6 +13428,7 @@ class EvolverTools:
                     if m_snap_p.is_dir() and not m_snap_p.is_symlink():
                         _remove_path(target_dir / "modules")
                         copy_tree(m_snap_p, target_dir / "modules")
+                _sync_workspace_ownership(target_dir, ref=self.work)
                 cand_cancel = _DeadlineCancel(parent=self.cancel, timeout_s=inspect_timeout)
                 self._judge_cancel = cand_cancel
                 result, staging, _ep, _rp, _epair, _sig, _binfo, _reps = self._inspect(
@@ -13318,18 +13777,7 @@ class EvolverTools:
         if clean_scope == "audit_rule":
             inputs_desc = "summary dict, selection dict, and submitted file paths"
             outputs_desc = "deterministic list of concise warning strings"
-            impl_src = (
-                '"""Deterministic Mode A submission audit rule module."""\n\n\n'
-                "def run(summary, selection, files):\n"
-                '    """Return non-empty warning strings when a structural contract issue is detected."""\n\n'
-                "    del selection, files\n"
-                "    warnings = []\n"
-                "    if isinstance(summary, dict):\n"
-                "        cov = summary.get('coverage')\n"
-                "        if isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 1.0:\n"
-                "            warnings.append(f'incomplete local coverage: {float(cov):.2%}')\n"
-                "    return warnings\n"
-            )
+            impl_src = scaffold_starter_impl("audit_rule")
             test_src = (
                 '"""Deterministic domain-agnostic contract self-test."""\n\n'
                 "from impl import run\n\n"
@@ -13341,21 +13789,7 @@ class EvolverTools:
         elif clean_scope in ("agent_tool", "shared"):
             inputs_desc = "JSON-serializable numeric series or mapping payload"
             outputs_desc = "deterministic JSON-serializable summary or transformed values"
-            impl_src = (
-                '"""Deterministic Mode A capability module."""\n\n'
-                "import numpy as np\n\n\n"
-                "def run(values, *, shrink=0.25):\n"
-                '    """Compute a deterministic, schema-agnostic finite summary and damped anchor."""\n\n'
-                "    arr = np.asarray(values, dtype=float).ravel()\n"
-                "    finite = arr[np.isfinite(arr)]\n"
-                "    if finite.size == 0:\n"
-                "        return {'n': 0, 'last': 0.0, 'mean': 0.0, 'anchored': 0.0}\n"
-                "    w = max(0.0, min(1.0, float(shrink)))\n"
-                "    last = float(finite[-1])\n"
-                "    mean = float(np.mean(finite))\n"
-                "    anchored = (1.0 - w) * last + w * mean\n"
-                "    return {'n': int(finite.size), 'last': last, 'mean': mean, 'anchored': float(anchored)}\n"
-            )
+            impl_src = scaffold_starter_impl(clean_scope)
             test_src = (
                 '"""Deterministic domain-agnostic contract self-test."""\n\n'
                 "from impl import run\n\n"
@@ -13368,18 +13802,7 @@ class EvolverTools:
         else:
             inputs_desc = "finite numeric arrays or scalars from predictor history/forecasts"
             outputs_desc = "deterministic calibrated or transformed numeric output"
-            impl_src = (
-                '"""Deterministic Mode A predictor capability module (fast-track compatible)."""\n\n'
-                "import numpy as np\n\n\n"
-                "def run(values, *, shrink=0.25):\n"
-                '    """Return a deterministic, schema-agnostic mean-reversion anchor over finite observations."""\n\n'
-                "    arr = np.asarray(values, dtype=float).ravel()\n"
-                "    finite = arr[np.isfinite(arr)]\n"
-                "    if finite.size == 0:\n"
-                "        return 0.0\n"
-                "    w = max(0.0, min(1.0, float(shrink)))\n"
-                "    return float((1.0 - w) * float(finite[-1]) + w * float(np.mean(finite)))\n"
-            )
+            impl_src = scaffold_starter_impl("predictor")
             test_src = (
                 '"""Deterministic domain-agnostic contract self-test."""\n\n'
                 "from impl import run\n\n"
@@ -13438,6 +13861,8 @@ class EvolverTools:
             (mod_dir / "module.toml").write_text(toml_src, encoding="utf-8")
             (mod_dir / "impl.py").write_text(impl_src, encoding="utf-8")
             (mod_dir / "contract_test.py").write_text(test_src, encoding="utf-8")
+            prepare_workspace_tree(mod_dir)
+            _sync_workspace_ownership(mod_dir, ref=self.work)
 
         rel_prefix = f"{rel_base}/modules/{mod_id}"
         usage_hint = (
@@ -13631,6 +14056,7 @@ class EvolverTools:
                     incumbent_root=self.incumbent.root,
                 )
                 prepare_workspace_tree(target)
+                _sync_workspace_ownership(target, ref=self.work)
                 # Quarantine invariant: an unmodified draft MUST fail check_candidate as untouched
                 seeded_beh: str | None = None
                 chk_tmp = self.root / "checks" / f"draft-seed-{name}-{chk_seq:03d}"
@@ -13778,6 +14204,7 @@ class EvolverTools:
             finally:
                 shutil.rmtree(keep_mods_tmp, ignore_errors=True)
             prepare_workspace_tree(target)
+            _sync_workspace_ownership(target, ref=self.work)
             if base == "incumbent":
                 self.bases.pop(name, None)
                 self._base_scopes.pop(name, None)
@@ -14826,9 +15253,56 @@ class EvolverTools:
                 not mod_validation_problems
                 and (staging / "modules").is_dir()
                 and not (staging / "modules").is_symlink()
-                and _has_usable_sandbox_runtime(self.runtime)
             ):
-                problems.extend(run_module_contract_tests(staging, self.runtime))
+                # Hard-reject untouched scaffold_module boilerplate impl.py and unreferenced newly added
+                # scope="predictor" dead modules (RC-B).
+                cand_mod_specs = ()
+                with contextlib.suppress(Exception):
+                    cand_mod_specs = load_modules_from_dir(staging / "modules")
+                inc_mod_ids: set[str] = set()
+                inc_mdir = baseline / "modules"
+                if inc_mdir.is_dir() and not inc_mdir.is_symlink():
+                    with contextlib.suppress(Exception):
+                        inc_mod_ids = {m.id for m in load_modules_from_dir(inc_mdir)}
+                boilerplate_probs: list[str] = []
+                for mspec in cand_mod_specs:
+                    entry_p = mspec.root / f"{mspec.entrypoint_module}.py"
+                    impl_p = mspec.root / "impl.py"
+                    checked_paths = [entry_p] if entry_p == impl_p else [entry_p, impl_p]
+                    for cp in checked_paths:
+                        if cp.is_file() and not cp.is_symlink() and is_scaffold_boilerplate_impl(
+                            _read_text(cp, 400_000)
+                        ):
+                            boilerplate_probs.append(
+                                f"modules/{mspec.id}/{cp.name}: 检测到未修改的 scaffold_module 默认示例样板"
+                                "（boilerplate stub），禁止直接提交；请替换为针对根因实现的真实可复用纯 CPU 逻辑"
+                                "并同步更新 contract_test.py（或删除该样板模块）。"
+                            )
+                            break
+                new_pred_only_ids = [
+                    mspec.id
+                    for mspec in cand_mod_specs
+                    if mspec.scope == "predictor" and mspec.id not in inc_mod_ids
+                ]
+                unused_pred_probs: list[str] = []
+                if new_pred_only_ids:
+                    pred_usage = scan_predictor_module_usage(staging / "template", new_pred_only_ids)
+                    unused_ids = [mid for mid in new_pred_only_ids if pred_usage.get(mid, 0) <= 0]
+                    if unused_ids:
+                        unused_pred_probs.append(
+                            f"新增的 scope='predictor' 模块未在 template/predictor.py 中被导入或调用"
+                            f"（死模块拦截：{', '.join(unused_ids)}，引用数 == 0）："
+                            "请在 template/predictor.py 中通过 `from harness_modules.<id> import ...` "
+                            "或 `from harness_modules import invoke` 实际接入该模块，否则请删除未使用的模块。"
+                        )
+                if boilerplate_probs:
+                    mod_validation_problems.extend(boilerplate_probs)
+                    problems.extend(boilerplate_probs)
+                if unused_pred_probs:
+                    mod_validation_problems.extend(unused_pred_probs)
+                    problems.extend(unused_pred_probs)
+                if not boilerplate_probs and _has_usable_sandbox_runtime(self.runtime):
+                    problems.extend(run_module_contract_tests(staging, self.runtime))
         mt_problems, model_tools_warnings, mt_scan = self._validate_template_model_tools(
             staging, all_benches=self._all_benches()
         )
@@ -14978,24 +15452,15 @@ class EvolverTools:
         cold_start_prose_pivot = False
         cache_hit_check = False
         runtime_speedup_meta: dict[str, Any] | None = None
+        pareto_modularize_meta: dict[str, Any] | None = None
         if for_collect:
-            collect_cap_s = (
-                COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS
-                if self._model_tools_enabled()
-                else COLLECT_INSPECT_TIMEOUT_SECONDS
-            )
+            collect_cap_s = self._collect_inspect_timeout_seconds()
             inspect_wall_deadline: float | None = time.monotonic() + collect_cap_s
         else:
             inspect_wall_deadline = self._monotonic_wall_deadline(
                 reserve_seconds=CHECK_CANDIDATE_RESERVE_SECONDS
             )
         all_benches_insp_early = self._all_benches()
-        if changes and not untouched_seeded:
-            warnings.extend(
-                _collect_candidate_patch_smell_warnings(
-                    staging, changes, suite_tasks_insp, benches=all_benches_insp_early
-                )
-            )
         predictor_or_module_changed = any(
             (
                 item["path"].startswith("template/")
@@ -15008,6 +15473,7 @@ class EvolverTools:
         ref_schema_insp = _extract_reference_schema_for_invariance_probe(
             suite_tasks_insp, all_benches_insp_early
         )
+        inv_res: dict[str, Any] | None = None
         if (
             predictor_or_module_changed
             and not untouched_seeded
@@ -15078,6 +15544,28 @@ class EvolverTools:
                     "⚠ 黑盒列名置换不变性探针提示（非阻塞）：候选在合成双生数据上的预测与朴素基线几乎恒等"
                     "（world_a_matches_naive=true），请确认预测逻辑未因异常静默回退或过严样本门槛在合成数据上跳过。"
                 )
+        inv_passed_strict = False
+        if isinstance(inv_res, Mapping):
+            inv_ok_flag = bool(
+                (inv_res.get("checked") and inv_res.get("passed"))
+                or (inv_res.get("ok") is True and inv_res.get("passed") is not False)
+            )
+            if inv_ok_flag and not inv_res.get("world_a_matches_naive"):
+                if "max_abs_diff" in inv_res:
+                    md_v = finite_float(inv_res.get("max_abs_diff"))
+                    inv_passed_strict = bool(md_v is not None and md_v <= 1e-7)
+                else:
+                    inv_passed_strict = True
+        if changes and not untouched_seeded:
+            warnings.extend(
+                _collect_candidate_patch_smell_warnings(
+                    staging,
+                    changes,
+                    suite_tasks_insp,
+                    benches=all_benches_insp_early,
+                    suppress_schema_token_hardcoding=inv_passed_strict,
+                )
+            )
         if (template_changed or predictor_modules_affected) and not untouched_seeded:
             cand_tpl_digest = cand_tpl_digest_full or _effective_template_digest(staging / "template")
             all_benches_insp = self._all_benches()
@@ -16099,6 +16587,11 @@ class EvolverTools:
                         is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
                             reports, reference, task_ids
                         )
+                        is_mod_refactor, pm_ref_l, pm_cand_l, pm_red_l, pm_mod_l, pm_ids = (
+                            _verified_pareto_modularize(staging, baseline)
+                            if (not is_speedup and not mod_validation_problems)
+                            else (False, 0, 0, 0, 0, [])
+                        )
                         if is_speedup:
                             runtime_speedup_meta = {
                                 "verified": True,
@@ -16114,6 +16607,25 @@ class EvolverTools:
                                 f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），"
                                 "已豁免功能重复拦截；注意纯提速版本不直接改变确定性模板得分，"
                                 "需靠释放的内循环试错时间或叠加模型/护栏改动才能跨过终审采纳门槛。"
+                            )
+                        elif is_mod_refactor:
+                            pm_ratio = float(pm_red_l) / float(pm_ref_l) if pm_ref_l > 0 else 0.0
+                            pareto_modularize_meta = {
+                                "verified": True,
+                                "ref_predictor_lines": int(pm_ref_l),
+                                "cand_predictor_lines": int(pm_cand_l),
+                                "lines_reduced": int(pm_red_l),
+                                "reduction_ratio": round(pm_ratio, 4),
+                                "new_module_lines": int(pm_mod_l),
+                                "added_modules": list(pm_ids),
+                                "vs": "incumbent",
+                            }
+                            warnings.append(
+                                f"检测到逐位一致的模块化抽离重构（pareto_modularize：新增活跃非样板模块 "
+                                f"{', '.join(pm_ids[:4])}，predictor.py {pm_ref_l}L → {pm_cand_l}L，"
+                                f"精简 {pm_ratio:.1%} / -{pm_red_l}L，模块代码 {pm_mod_l}L），"
+                                "已豁免功能重复拦截；注意纯等价重构不改变确定性模板得分，"
+                                "终审需满足 pareto_modularize 非劣化与硬门控条件。"
                             )
                         else:
                             if not problems:
@@ -16147,6 +16659,11 @@ class EvolverTools:
                             is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
                                 reports, arch_reports, task_ids
                             )
+                            is_mod_refactor, pm_ref_l, pm_cand_l, pm_red_l, pm_mod_l, pm_ids = (
+                                _verified_pareto_modularize(staging, arch_obj.root)
+                                if (not is_speedup and not mod_validation_problems)
+                                else (False, 0, 0, 0, 0, [])
+                            )
                             if is_speedup:
                                 runtime_speedup_meta = {
                                     "verified": True,
@@ -16164,6 +16681,25 @@ class EvolverTools:
                                     "已豁免功能重复拦截；注意纯提速版本不直接改变确定性模板得分，"
                                     "建议结合内循环试错空间或叠加模型/护栏改动。"
                                 )
+                            elif is_mod_refactor:
+                                pm_ratio = float(pm_red_l) / float(pm_ref_l) if pm_ref_l > 0 else 0.0
+                                pareto_modularize_meta = {
+                                    "verified": True,
+                                    "ref_predictor_lines": int(pm_ref_l),
+                                    "cand_predictor_lines": int(pm_cand_l),
+                                    "lines_reduced": int(pm_red_l),
+                                    "reduction_ratio": round(pm_ratio, 4),
+                                    "new_module_lines": int(pm_mod_l),
+                                    "added_modules": list(pm_ids),
+                                    "vs": str(base_label),
+                                }
+                                warnings.append(
+                                    f"检测到相对起点存档 {base_label} 的逐位一致模块化抽离重构"
+                                    f"（pareto_modularize：新增活跃非样板模块 {', '.join(pm_ids[:4])}，"
+                                    f"predictor.py {pm_ref_l}L → {pm_cand_l}L，精简 {pm_ratio:.1%} / -{pm_red_l}L，"
+                                    f"模块代码 {pm_mod_l}L），已豁免功能重复拦截；"
+                                    "注意纯等价重构不改变确定性模板得分，终审需满足 pareto_modularize 条件。"
+                                )
                             else:
                                 if not problems:
                                     func_duplicate = True
@@ -16179,7 +16715,7 @@ class EvolverTools:
                                 f"但在全部训练任务本地检验期上的预测与 {base_label} 完全一致，"
                                 "请检查新增分支是否生效。"
                             )
-                if not blocked_sig:
+                if not blocked_sig and pareto_modularize_meta is None:
                     rej_twin_msg = self._rejected_prediction_twin_problem(
                         name,
                         sig=sig,
@@ -16342,6 +16878,7 @@ class EvolverTools:
                       else {}
                   ),
                   **({"runtime_speedup": dict(runtime_speedup_meta)} if runtime_speedup_meta is not None else {}),
+                  **({"pareto_modularize": dict(pareto_modularize_meta)} if pareto_modularize_meta is not None else {}),
                   **({"trivial_doc_edit": True} if trivial_doc_edit else {}),
                   **({"cold_start_prose_only": True} if cold_start_prose_only else {}),
                   **({"cold_start_prose_pivot": True} if cold_start_prose_pivot else {}),
@@ -18265,6 +18802,10 @@ class EvolverTools:
             self._screen_seconds_total = float(getattr(self, "_screen_seconds_total", 0.0)) + max(
                 0.0, float(elapsed_screen)
             )
+            self._max_screen_call_seconds = max(
+                float(getattr(self, "_max_screen_call_seconds", 0.0) or 0.0),
+                max(0.0, float(elapsed_screen)),
+            )
         # Early counterfactual probe-gate & single-task collapse diagnostics right inside screen_templates
         # (including scope="fast") so the evolver fixes control pathways early rather than failing check_candidate late.
         probe_warn_variants: list[str] = []
@@ -19257,6 +19798,7 @@ class EvolverTools:
                         with os.fdopen(fd_s, "w", encoding="utf-8") as fh_s:
                             fh_s.write(_render_sibling_screens_md(sibling_entries, own_branch_id=own_bid))
                         os.replace(tmp_sp, ev_dir_sib / "sibling_screens.md")
+                        _sync_workspace_ownership(ev_dir_sib / "sibling_screens.md", ref=self.work)
                     except BaseException:
                         with contextlib.suppress(OSError):
                             tmp_sp.unlink(missing_ok=True)
@@ -19447,11 +19989,13 @@ class EvolverTools:
                         )
                         shutil.rmtree(snap_dst, ignore_errors=True)
                         os.replace(snap_tmp, snap_dst)
+                        _sync_workspace_ownership(snap_dst, ref=self.work)
                         if top_mods is not None:
                             shutil.rmtree(mods_tmp, ignore_errors=True)
                             copy_tree(top_mods, mods_tmp)
                             shutil.rmtree(mods_dst, ignore_errors=True)
                             os.replace(mods_tmp, mods_dst)
+                            _sync_workspace_ownership(mods_dst, ref=self.work)
                         else:
                             shutil.rmtree(mods_dst, ignore_errors=True)
                         self._best_screened_meta = meta_payload
@@ -25089,6 +25633,7 @@ class EvolverTools:
         control_blind: bool = False,
         dry_run_only: bool = False,
         record_dry_fail: bool = True,
+        check_schema_invariance: bool = False,
     ) -> dict[str, Any]:
         """Run a custom workspace training script in a no-network sandbox over ``calibration_fit_prefix`` only."""
 
@@ -25102,6 +25647,23 @@ class EvolverTools:
         orig_path = self.work / raw
         if orig_path.is_symlink() or not orig_path.is_file():
             raise ToolError(f"custom trainer script not found: {raw}")
+
+        suite_tasks_ct = [b.task for b in self._all_benches()]
+        if check_schema_invariance:
+            trainer_purity_probs = _custom_source_purity_problems(
+                orig_path,
+                label="trainer_source.py",
+                forbidden=self.forbidden,
+                tasks=suite_tasks_ct,
+            )
+            if trainer_purity_probs:
+                raise ToolError(
+                    "custom trainer_source.py schema/domain purity check failed "
+                    "(safe_for_inference=False): "
+                    + "; ".join(trainer_purity_probs[:3])
+                    + " — 请移除硬编码列名/任务词干，改从 spec['columns']、spec['targets']、"
+                    "spec['known_future_columns'] 与 spec['future_pairings'] 动态发现列。"
+                )
 
         script_bytes = orig_path.read_bytes()
         code_digest = hashlib.sha256(script_bytes).hexdigest()
@@ -25400,6 +25962,30 @@ class EvolverTools:
                         "custom trainer model_def.py must define top-level "
                         "`def predict(weights_path, arrays, manifest, spec)`"
                     )
+                if check_schema_invariance:
+                    md_purity_probs = _custom_source_purity_problems(
+                        model_def_path,
+                        label="model_def.py",
+                        forbidden=self.forbidden,
+                        tasks=suite_tasks_ct,
+                    )
+                    if md_purity_probs:
+                        err_md_p = (
+                            "custom model_def.py schema/domain purity check failed "
+                            "(safe_for_inference=False): "
+                            + "; ".join(md_purity_probs[:3])
+                            + " — 请移除硬编码列名/任务词干，改从 spec['columns']、spec['targets']、"
+                            "spec['known_future_columns'] 与 spec['future_pairings'] 动态发现列。"
+                        )
+                        if record_dry_fail and not dry_run_only:
+                            with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                                prev_f = dry_fail_store.get(breaker_key) or {}
+                                dry_fail_store[breaker_key] = {
+                                    "count": int(prev_f.get("count") or 0) + 1,
+                                    "last_error": err_md_p[:600],
+                                    "script": raw,
+                                }
+                        raise ToolError(err_md_p)
                 model_def_file = model_def_path
 
             weight_files = [p for p in out_files if p.suffix.lower() in ALLOWED_WEIGHT_SUFFIXES]
@@ -25815,25 +26401,45 @@ class EvolverTools:
                             "win2_has_nonzero_target": _has_nonzero_targets(alt_tail),
                             "spec": str(p_spec),
                         })
+                    dry_manifest_obj = {
+                        "name": name,
+                        "kind": kind,
+                        "trainer": f"custom:{raw}",
+                        "weights_file": weight_file.name,
+                        "model_def_file": "model_def.py",
+                        "inference_track": "sandbox_py",
+                        "config": dict(config),
+                        "feature_schema": dict(feature_schema),
+                        "train_tasks": list(train_task_ids),
+                        "max_stage": MAX_STAGE_STANDALONE,
+                        "metrics": dict(custom_metrics),
+                    }
+                    dry_cases_enriched: list[dict[str, Any]] = []
+                    for c_i, c_entry in enumerate(dry_cases):
+                        c_out = dict(c_entry)
+                        if check_schema_invariance:
+                            orig_sp = json.loads(Path(c_entry["spec"]).read_text(encoding="utf-8"))
+                            sample_it_ci = dry_samples[c_i] if c_i < len(dry_samples) else {}
+                            col_map_ci = _build_bijective_column_rename_map(
+                                orig_sp,
+                                extra_columns=[str(x) for x in (sample_it_ci.get("columns") or ())],
+                                extra_future_columns=[str(x) for x in (sample_it_ci.get("future_columns") or ())],
+                            )
+                            ren_sp = _rename_spec_columns(orig_sp, col_map_ci, case_idx=c_i)
+                            ren_mf = _rename_manifest_columns(dry_manifest_obj, col_map_ci)
+                            p_spec_ren = dry_dir / f"spec_renamed_{c_i:02d}.json"
+                            p_mf_ren = dry_dir / f"manifest_renamed_{c_i:02d}.json"
+                            p_spec_ren.write_text(json.dumps(ren_sp), encoding="utf-8")
+                            p_mf_ren.write_text(json.dumps(ren_mf), encoding="utf-8")
+                            c_out["spec_renamed"] = str(p_spec_ren)
+                            c_out["manifest_renamed"] = str(p_mf_ren)
+                            c_out["check_schema_invariance"] = True
+                        dry_cases_enriched.append(c_out)
                     dry_cases_path = dry_dir / "cases.json"
-                    dry_cases_path.write_text(json.dumps(dry_cases), encoding="utf-8")
+                    dry_cases_path.write_text(json.dumps(dry_cases_enriched), encoding="utf-8")
                     dry_manifest_path = dry_dir / "manifest.json"
                     dry_manifest_path.write_text(
-                        json.dumps(
-                            {
-                                "name": name,
-                                "kind": kind,
-                                "trainer": f"custom:{raw}",
-                                "weights_file": weight_file.name,
-                                "model_def_file": "model_def.py",
-                                "inference_track": "sandbox_py",
-                                "config": dict(config),
-                                "feature_schema": dict(feature_schema),
-                                "train_tasks": list(train_task_ids),
-                                "max_stage": MAX_STAGE_STANDALONE,
-                                "metrics": dict(custom_metrics),
-                            }
-                        ),
+                        json.dumps(dry_manifest_obj),
                         encoding="utf-8",
                     )
                     install_train_sdk(dry_dir)
@@ -25860,41 +26466,47 @@ class EvolverTools:
                         "        payload['case_meta'] = {k: case_d.get(k) for k in meta_keys}\n"
                         "    out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
                         "    sys.exit(1)\n"
-                        "def _validate(raw, targets, horizons, case_d):\n"
+                        "def _validate(raw, targets, horizons, case_d, fail_kind_override=None, extra_hint=''):\n"
                         "    n_t, n_h = len(targets), len(horizons)\n"
                         "    if isinstance(raw, dict):\n"
                         "        missing = [t for t in targets if t not in raw]\n"
                         "        if missing:\n"
                         "            rkeys = sorted(map(str, raw.keys()))\n"
-                        "            msg = f'missing target keys {missing}; returned keys={rkeys}'\n"
-                        "            _fail('missing_targets', msg, case_d=case_d)\n"
+                        "            msg = f'missing target keys {missing}; returned keys={rkeys}{extra_hint}'\n"
+                        "            _fail(fail_kind_override or 'missing_targets', msg, case_d=case_d)\n"
                         "        chunks = []\n"
                         "        for t in targets:\n"
                         "            try:\n"
                         "                vals = np.asarray(list(raw[t]), dtype=np.float64).ravel()\n"
                         "            except Exception as exc:\n"
-                        "                msg = f'target {t!r} output not convertible to float sequence: {exc}'\n"
-                        "                _fail('invalid_target_value', msg, case_d=case_d)\n"
+                        "                msg = (\n"
+                        "                    f'target {t!r} output not convertible to float sequence: '\n"
+                        "                    f'{exc}{extra_hint}'\n"
+                        "                )\n"
+                        "                _fail(fail_kind_override or 'invalid_target_value', msg, case_d=case_d)\n"
                         "            if vals.size != n_h:\n"
-                        "                msg = f'target {t!r} len {vals.size}, expected {n_h} for {horizons}'\n"
-                        "                _fail('shape_mismatch', msg, case_d=case_d)\n"
+                        "                msg = (\n"
+                        "                    f'target {t!r} len {vals.size}, expected {n_h} '\n"
+                        "                    f'for {horizons}{extra_hint}'\n"
+                        "                )\n"
+                        "                _fail(fail_kind_override or 'shape_mismatch', msg, case_d=case_d)\n"
                         "            bad_idx = [\n"
                         "                i for i, v in enumerate(vals.tolist()) if not math.isfinite(float(v))\n"
                         "            ]\n"
                         "            if bad_idx:\n"
                         "                msg = (\n"
                         "                    f'target {t!r} produced {len(bad_idx)} NaN/Inf value(s) '\n"
-                        "                    f'at horizon indices {bad_idx}: {vals.tolist()}'\n"
+                        "                    f'at horizon indices {bad_idx}: {vals.tolist()}{extra_hint}'\n"
                         "                )\n"
-                        "                _fail('non_finite_output', msg, case_d=case_d)\n"
+                        "                _fail(fail_kind_override or 'non_finite_output', msg, case_d=case_d)\n"
                         "            chunks.append(vals)\n"
                         "        vec = np.concatenate(chunks) if chunks else np.zeros((0,), dtype=np.float64)\n"
                         "        return 'dict', vec, None\n"
                         "    try:\n"
                         "        arr = np.asarray(raw, dtype=np.float64)\n"
                         "    except Exception as exc:\n"
-                        "        msg = f'predict() returned unsupported type {type(raw).__name__}: {exc}'\n"
-                        "        _fail('invalid_output_type', msg, case_d=case_d)\n"
+                        "        msg = f'predict() returned unsupported type {type(raw).__name__}: {exc}{extra_hint}'\n"
+                        "        _fail(fail_kind_override or 'invalid_output_type', msg, case_d=case_d)\n"
                         "    if arr.ndim == 3 and arr.shape[0] == 1:\n"
                         "        arr = arr[0]\n"
                         "    shape_ok = (\n"
@@ -25907,14 +26519,14 @@ class EvolverTools:
                         "        sh = tuple(int(d) for d in arr.shape)\n"
                         "        msg = (\n"
                         "            f'incompatible ndarray output shape {sh}, '\n"
-                        "            f'expected ({n_t}, {n_h}) for targets={targets} horizons={horizons}'\n"
+                        "            f'expected ({n_t}, {n_h}) for targets={targets} horizons={horizons}{extra_hint}'\n"
                         "        )\n"
-                        "        _fail('shape_mismatch', msg, case_d=case_d)\n"
+                        "        _fail(fail_kind_override or 'shape_mismatch', msg, case_d=case_d)\n"
                         "    non_fin = int(np.size(arr) - np.count_nonzero(np.isfinite(arr)))\n"
                         "    if non_fin > 0:\n"
                         "        sh = tuple(int(d) for d in arr.shape)\n"
-                        "        msg = f'ndarray output shape {sh} contains {non_fin} NaN/Inf'\n"
-                        "        _fail('non_finite_output', msg, case_d=case_d)\n"
+                        "        msg = f'ndarray output shape {sh} contains {non_fin} NaN/Inf{extra_hint}'\n"
+                        "        _fail(fail_kind_override or 'non_finite_output', msg, case_d=case_d)\n"
                         "    return 'ndarray', arr.ravel(), [int(d) for d in arr.shape]\n"
                         "try:\n"
                         "    ms = importlib.util.spec_from_file_location('_ecogym_dry_model_def', md_path)\n"
@@ -25930,6 +26542,8 @@ class EvolverTools:
                         "first_out_kind, first_n_t, first_n_h, first_shape = 'ok', 0, 0, None\n"
                         "max_in_diff_all = 0.0\n"
                         "max_act_diff_all = None\n"
+                        "max_rename_diff_all = None\n"
+                        "rename_invariance_checked = False\n"
                         "policy_rules_checked = 0\n"
                         "checked_tids = []\n"
                         "for c_idx, case_d in enumerate(cases):\n"
@@ -26060,6 +26674,54 @@ class EvolverTools:
                         "                            f'mean_dy={mean_d:+.3e}, max_dy={max_d:+.3e})'\n"
                         "                        )\n"
                         "                        _fail('action_policy_sign_violation', msg, case_d=case_d)\n"
+                        "    if (\n"
+                        "        case_d.get('check_schema_invariance')\n"
+                        "        and case_d.get('spec_renamed')\n"
+                        "        and vec_1.size > 0\n"
+                        "    ):\n"
+                        "        rename_invariance_checked = True\n"
+                        "        spec_ren = json.loads(Path(case_d['spec_renamed']).read_text(encoding='utf-8'))\n"
+                        "        mf_ren = (\n"
+                        "            json.loads(Path(case_d['manifest_renamed']).read_text(encoding='utf-8'))\n"
+                        "            if case_d.get('manifest_renamed') and Path(case_d['manifest_renamed']).is_file()\n"
+                        "            else manifest_d\n"
+                        "        )\n"
+                        "        targets_ren = [str(t) for t in (spec_ren.get('targets') or [])]\n"
+                        "        arrays_ren = _load_npz(Path(case_d['inputs']))\n"
+                        "        ren_hint = (\n"
+                        "            ' (column-rename invariance failed: discover columns/targets dynamically '\n"
+                        "            'from spec[\"columns\"], spec[\"targets\"], spec[\"known_future_columns\"], '\n"
+                        "            'and spec[\"future_pairings\"] instead of hardcoding column names)'\n"
+                        "        )\n"
+                        "        try:\n"
+                        "            raw_ren = fn(str(w_path), arrays_ren, mf_ren, spec_ren)\n"
+                        "        except BaseException as exc:\n"
+                        "            tb = traceback.format_exc()[-2400:]\n"
+                        "            _fail(\n"
+                        "                'schema_renaming_invariance_error',\n"
+                        "                f'predict() failed under bijective column/target renaming: '\n"
+                        "                f'{type(exc).__name__}: {exc}{ren_hint}',\n"
+                        "                tb,\n"
+                        "                case_d=case_d,\n"
+                        "            )\n"
+                        "        _, vec_ren, _ = _validate(\n"
+                        "            raw_ren,\n"
+                        "            targets_ren,\n"
+                        "            horizons,\n"
+                        "            case_d,\n"
+                        "            fail_kind_override='schema_renaming_invariance_violation',\n"
+                        "            extra_hint=ren_hint,\n"
+                        "        )\n"
+                        "        ren_diff = float(np.max(np.abs(vec_ren - vec_1)))\n"
+                        "        if ren_diff > 1e-6:\n"
+                        "            _fail(\n"
+                        "                'schema_renaming_invariance_violation',\n"
+                        "                f'predict() is not invariant to bijective column/target renaming '\n"
+                        "                f'(max_abs_diff={ren_diff:.3e} > 1e-6){ren_hint}',\n"
+                        "                case_d=case_d,\n"
+                        "            )\n"
+                        "        if max_rename_diff_all is None or ren_diff > max_rename_diff_all:\n"
+                        "            max_rename_diff_all = ren_diff\n"
                         "    checked_tids.append(str(case_d.get('task_id') or ''))\n"
                         "ok_d = {\n"
                         "    'ok': True,\n"
@@ -26074,6 +26736,9 @@ class EvolverTools:
                         "    ok_d['shape'] = first_shape\n"
                         "if max_act_diff_all is not None:\n"
                         "    ok_d['max_action_diff'] = round(max_act_diff_all, 6)\n"
+                        "if rename_invariance_checked:\n"
+                        "    ok_d['rename_invariance_passed'] = True\n"
+                        "    ok_d['max_rename_diff'] = round(float(max_rename_diff_all or 0.0), 9)\n"
                         "if policy_rules_checked > 0:\n"
                         "    ok_d['action_policy_checks_passed'] = True\n"
                         "    ok_d['action_policy_rules_checked'] = int(policy_rules_checked)\n"
@@ -26214,6 +26879,14 @@ class EvolverTools:
                         **(
                             {"max_action_diff": float(verdict["max_action_diff"])}
                             if isinstance(verdict.get("max_action_diff"), (int, float))
+                            else {}
+                        ),
+                        **(
+                            {
+                                "rename_invariance_passed": bool(verdict["rename_invariance_passed"]),
+                                "max_rename_diff": float(verdict.get("max_rename_diff") or 0.0),
+                            }
+                            if "rename_invariance_passed" in verdict
                             else {}
                         ),
                         **(
@@ -26940,10 +27613,12 @@ class EvolverTools:
                 control_blind=eff_cb,
                 dry_run_only=True,
                 record_dry_fail=False,
+                check_schema_invariance=True,
             )
         except ToolError as exc:
             return {
                 "ok": False,
+                "safe_for_inference": False,
                 "script": raw,
                 "tasks_tested": [b.task.id for b in rep_benches],
                 "control_blind": eff_cb,
@@ -27019,7 +27694,6 @@ class EvolverTools:
         clean_reason = " ".join(str(reason or "").split())[:400]
 
         from ..episodes.models.catalog import (
-            catalog_ids_for_repo,
             invalidate_capability_cache,
             resolve_model_python,
         )
@@ -27099,7 +27773,7 @@ class EvolverTools:
             mctx_w = getattr(self, "model_context", None)
             unlocked_ids = [
                 c_mid
-                for c_mid in catalog_ids_for_repo(str(res.get("repo_id") or clean_repo))
+                for c_mid in _catalog_pretrained_ids_for_repo(str(res.get("repo_id") or clean_repo))
                 if c_mid in MODEL_CATALOG
                 and mctx_w is not None
                 and mctx_w.is_model_allowed(c_mid, category="pretrained")
@@ -28023,6 +28697,7 @@ class EvolverTools:
                                 parent_artifact_digest=clean_parent,
                                 optimization_note=clean_opt_note,
                                 control_blind=eff_control_blind,
+                                check_schema_invariance=True,
                             )
                         except TimeoutError as exc:
                             train_timed_out = True
@@ -28632,6 +29307,14 @@ class EvolverTools:
                 ),
             )
             safe_for_inference = bool(ood_gate["safe_for_inference"])
+            dry_obj_inv = train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None
+            if isinstance(dry_obj_inv, Mapping):
+                if dry_obj_inv.get("ok") is False or dry_obj_inv.get("rename_invariance_passed") is False:
+                    safe_for_inference = False
+                if "rename_invariance_passed" in dry_obj_inv:
+                    eval_metrics["rename_invariance_passed"] = bool(dry_obj_inv["rename_invariance_passed"])
+                    if isinstance(dry_obj_inv.get("max_rename_diff"), (int, float)):
+                        eval_metrics["max_rename_diff"] = float(dry_obj_inv["max_rename_diff"])
             recommended_blend_w = ood_gate["recommended_blend_w"]
             effective_blend_uq_gain = ood_gate.get("effective_blend_uq_gain")
             ood_overfit_warning = str(ood_gate["ood_overfit_warning"] or "")
@@ -29021,6 +29704,7 @@ class EvolverTools:
                         with os.fdopen(fd, "w", encoding="utf-8") as fh:
                             fh.write(content)
                         os.replace(tmp_path, art_md)
+                        _sync_workspace_ownership(art_md, ref=self.work)
                     except BaseException:
                         with contextlib.suppress(OSError):
                             tmp_path.unlink(missing_ok=True)
@@ -29477,11 +30161,7 @@ class EvolverTools:
         """
 
         self.closing.set()  # no tool of the session runs alongside
-        inspect_timeout = (
-            COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS
-            if self._model_tools_enabled()
-            else COLLECT_INSPECT_TIMEOUT_SECONDS
-        )
+        inspect_timeout = self._collect_inspect_timeout_seconds()
         self._clear_collect_inspection_state()
 
         use_internal_inspect = (
@@ -29545,6 +30225,7 @@ class EvolverTools:
                     with contextlib.suppress(HarnessError, OSError):
                         _remove_path(target)
                         copy_tree(self.root / "validated" / name, target)
+                        _sync_workspace_ownership(target, ref=self.work)
                         saved_base = self._validated_bases.get(name)
                         if saved_base is not None:
                             vb_lbl, vb_scope, vb_upg, vb_seed = saved_base
@@ -29565,6 +30246,7 @@ class EvolverTools:
                             and saved_prop.is_file()
                         ):
                             shutil.copyfile(saved_prop, prop_path)
+                            _sync_workspace_ownership(prop_path, ref=self.work)
                         restore_cancel = _DeadlineCancel(parent=self.cancel, timeout_s=inspect_timeout)
                         self._judge_cancel = restore_cancel
                         try:
@@ -32354,7 +33036,6 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
         clean_reason = " ".join(str(reason or "").split())[:400]
 
         from ..episodes.models.catalog import (
-            catalog_ids_for_repo,
             invalidate_capability_cache,
             resolve_model_python,
         )
@@ -32415,7 +33096,7 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
             if model_context is not None:
                 unlocked_ids = [
                     c_mid
-                    for c_mid in catalog_ids_for_repo(str(res.get("repo_id") or clean_repo))
+                    for c_mid in _catalog_pretrained_ids_for_repo(str(res.get("repo_id") or clean_repo))
                     if c_mid in MODEL_CATALOG
                     and model_context.is_model_allowed(c_mid, category="pretrained")
                 ]

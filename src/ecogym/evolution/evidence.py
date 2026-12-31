@@ -3882,6 +3882,160 @@ def collect_recurring_failed_probes(
     }
 
 
+def _classify_error_kind(raw_error: Any) -> str:
+    """Map a raw runtime error string to a whitelisted ``KNOWN_ERRORS`` type (zero hidden-stage message leakage)."""
+
+    found = ERROR_TYPE.match(str(raw_error or "").strip())
+    name = found.group(1) if found else ""
+    return name if name in KNOWN_ERRORS else "其他错误"
+
+
+def collect_incumbent_runtime_errors(
+    view: Mapping[str, Any],
+    records: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Aggregate runtime prediction exceptions observed on incumbent / ``start`` episodes.
+
+    Strictly maps raw error strings through ``KNOWN_ERRORS`` so zero hidden-stage error message
+    text can ever leak into ``triage.md``.
+    """
+
+    done_rounds = _completed_rounds(view)
+    incumbent = str(view.get("incumbent") or "").strip()
+    rec_map = records if isinstance(records, Mapping) else {}
+
+    # Track per-error-kind statistics across incumbent/start episodes (and fallback to all start episodes
+    # only if incumbent digest is absent from synthetic fixtures).
+    by_kind: dict[str, dict[str, Any]] = {}
+    seen_ep_stage: set[tuple[str, str]] = set()
+    total_episodes_with_errors: set[str] = set()
+    total_errors = 0
+
+    def _ingest(ep_key: str, task_id: str, stage: str, raw_errors: Sequence[Any]) -> None:
+        nonlocal total_errors
+        if not raw_errors:
+            return
+        dedup_k = (ep_key, stage)
+        if dedup_k in seen_ep_stage:
+            return
+        seen_ep_stage.add(dedup_k)
+        total_episodes_with_errors.add(ep_key)
+        for err in raw_errors:
+            kind = _classify_error_kind(err)
+            bucket = by_kind.setdefault(
+                kind,
+                {
+                    "kind": kind,
+                    "count": 0,
+                    "episodes": [],
+                    "_ep_set": set(),
+                    "tasks": [],
+                    "_task_set": set(),
+                    "stages": set(),
+                },
+            )
+            bucket["count"] += 1
+            total_errors += 1
+            bucket["stages"].add(stage)
+            if ep_key and ep_key not in bucket["_ep_set"]:
+                bucket["_ep_set"].add(ep_key)
+                bucket["episodes"].append(ep_key)
+            if task_id and task_id not in bucket["_task_set"]:
+                bucket["_task_set"].add(task_id)
+                bucket["tasks"].append(task_id)
+
+    for round_ in done_rounds:
+        r_gen = int(round_.get("generation") or 0)
+        for item in round_episodes(round_):
+            if not isinstance(item, Mapping):
+                continue
+            h_dig = str(item.get("harness") or "").strip()
+            if incumbent and h_dig and h_dig != incumbent:
+                continue
+            tid = str(item.get("task") or "").strip()
+            if item.get("fast_track"):
+                ft_errs = item.get("errors")
+                if isinstance(ft_errs, Sequence) and not isinstance(ft_errs, (str, bytes)) and ft_errs:
+                    ft_key = f"ft:g{r_gen}:{tid}"
+                    _ingest(ft_key, tid, "hidden", ft_errs)
+                continue
+            ep_id = str(item.get("episode") or "").strip()
+            if not ep_id:
+                continue
+            rec = rec_map.get(ep_id)
+            if not isinstance(rec, Mapping):
+                continue
+            ep_task = tid or str(rec.get("task_id") or "").strip()
+            scored = rec.get("scored") if isinstance(rec.get("scored"), Mapping) else {}
+            start_rec = rec.get("start") if isinstance(rec.get("start"), Mapping) else {}
+            start_local = start_rec.get("local") if isinstance(start_rec.get("local"), Mapping) else {}
+
+            # 1) Hidden-stage errors when the scored program WAS the incumbent start template
+            if scored.get("start"):
+                sc_errs = scored.get("errors")
+                if isinstance(sc_errs, Sequence) and not isinstance(sc_errs, (str, bytes)) and sc_errs:
+                    _ingest(ep_id, ep_task, "hidden", sc_errs)
+
+            # 2) Local-stage errors recorded directly on the start template evaluation
+            loc_errs = start_local.get("errors")
+            if isinstance(loc_errs, Sequence) and not isinstance(loc_errs, (str, bytes)) and loc_errs:
+                _ingest(ep_id, ep_task, "local", loc_errs)
+
+    rows: list[dict[str, Any]] = []
+    for bucket in by_kind.values():
+        rows.append({
+            "kind": bucket["kind"],
+            "count": int(bucket["count"]),
+            "episode_count": len(bucket["episodes"]),
+            "episodes": list(bucket["episodes"]),
+            "tasks": sorted(bucket["tasks"]),
+            "stages": sorted(bucket["stages"]),
+        })
+    rows.sort(key=lambda r: (-int(r["count"]), -int(r["episode_count"]), str(r["kind"])))
+    return {
+        "incumbent": incumbent,
+        "total_errors": total_errors,
+        "affected_episodes": len(total_episodes_with_errors),
+        "errors": rows,
+    }
+
+
+def _render_incumbent_runtime_errors_section(
+    view: Mapping[str, Any],
+    records: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[str]:
+    summary = collect_incumbent_runtime_errors(view, records)
+    rows = summary.get("errors") or ()
+    if not rows:
+        return []
+    out = [
+        "### 在任模板运行时异常（Incumbent Runtime Errors · 须在终审/留出前消除）",
+        "",
+        f"在任模板（`start` / 模板直评）在 **{summary['affected_episodes']} 个回合**中累计触发 "
+        f"**{summary['total_errors']} 次**运行时预测异常（仅展示白名单异常类型与频次，不含隐藏期原文；"
+        "常见根因为边界行/全 NaN/条件列拼接导致的特征维度失配或除零）："
+        "请优先在本地通过 `check_candidate` / `screen_templates` 复现并从根因修复，"
+        "**严禁用宽泛 `try/except` 静默吞错**。",
+        "",
+        "| 异常类型 | 累计报错次数 | 涉及回合数 | 受影响任务 | 出现阶段 | 代表回合 |",
+        "|---|---:|---:|---|---|---|",
+    ]
+    for row in rows[:8]:
+        tasks_txt = "、".join(f"`{t}`" for t in row["tasks"][:4]) or "–"
+        if len(row["tasks"]) > 4:
+            tasks_txt += f" 等 {len(row['tasks'])} 项"
+        stages_txt = "/".join(row["stages"]) or "–"
+        eps_txt = "、".join(f"`{ep}`" for ep in row["episodes"][:4]) or "–"
+        if len(row["episodes"]) > 4:
+            eps_txt += f" 等 {len(row['episodes'])} 个"
+        out.append(
+            f"| `{row['kind']}` | {row['count']} | {row['episode_count']} | "
+            f"{tasks_txt} | `{stages_txt}` | {eps_txt} |"
+        )
+    out.append("")
+    return out
+
+
 def _render_recurring_failed_probes_section(
     view: Mapping[str, Any],
     records: Mapping[str, Mapping[str, Any]] | None = None,
@@ -4195,6 +4349,9 @@ def triage(
     recurring_probe_lines = _render_recurring_failed_probes_section(view, records)
     if recurring_probe_lines:
         lines += recurring_probe_lines
+    incumbent_error_lines = _render_incumbent_runtime_errors_section(view, records)
+    if incumbent_error_lines:
+        lines += incumbent_error_lines
 
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")

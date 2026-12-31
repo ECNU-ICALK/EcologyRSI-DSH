@@ -27,6 +27,7 @@ never read.
 from __future__ import annotations
 
 import ast
+import copy
 import math
 import re
 import textwrap
@@ -1283,6 +1284,420 @@ def _normalize_diff_trees(parsed_py_sources: Sequence[tuple[str, ast.Module]]) -
     return norm_trees
 
 
+_EXP_UNKNOWN_CONST = object()
+_EXP_DICT_MUTATORS: frozenset[str] = frozenset({
+    "clear", "pop", "popitem", "setdefault", "update",
+})
+
+
+def _exp_eval_const(node: ast.AST | None, env: Mapping[str, Any]) -> Any:
+    if node is None:
+        return _EXP_UNKNOWN_CONST
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (bool, int, float, str, type(None))):
+            return node.value
+        return _EXP_UNKNOWN_CONST
+    if isinstance(node, ast.Name):
+        return env.get(node.id, _EXP_UNKNOWN_CONST)
+    if isinstance(node, ast.UnaryOp):
+        val = _exp_eval_const(node.operand, env)
+        if val is _EXP_UNKNOWN_CONST:
+            return _EXP_UNKNOWN_CONST
+        if isinstance(node.op, ast.Not):
+            return not bool(val)
+        if isinstance(node.op, ast.USub) and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return -val
+        if isinstance(node.op, ast.UAdd) and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return +val
+        return _EXP_UNKNOWN_CONST
+    if isinstance(node, ast.Dict):
+        out: dict[Any, Any] = {}
+        for k_n, v_n in zip(node.keys, node.values, strict=False):
+            if k_n is None:
+                return _EXP_UNKNOWN_CONST
+            kv = _exp_eval_const(k_n, env)
+            vv = _exp_eval_const(v_n, env)
+            if kv is _EXP_UNKNOWN_CONST:
+                return _EXP_UNKNOWN_CONST
+            try:
+                hash(kv)
+            except TypeError:
+                return _EXP_UNKNOWN_CONST
+            out[kv] = vv
+        return out
+    if isinstance(node, ast.Subscript):
+        base = _exp_eval_const(node.value, env)
+        key = _exp_eval_const(node.slice, env)
+        if isinstance(base, dict) and key is not _EXP_UNKNOWN_CONST and key in base:
+            return base[key]
+        return _EXP_UNKNOWN_CONST
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and node.args
+    ):
+        base = _exp_eval_const(node.func.value, env)
+        key = _exp_eval_const(node.args[0], env)
+        if isinstance(base, dict) and key is not _EXP_UNKNOWN_CONST:
+            if key in base:
+                return base[key]
+            if len(node.args) >= 2:
+                return _exp_eval_const(node.args[1], env)
+            return None
+        return _EXP_UNKNOWN_CONST
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            unknown = False
+            last_val: Any = True
+            for v in node.values:
+                tv = _exp_eval_truthiness(v, env)
+                if tv is False:
+                    return False
+                if tv is None:
+                    unknown = True
+                else:
+                    last_val = True
+            return _EXP_UNKNOWN_CONST if unknown else last_val
+        if isinstance(node.op, ast.Or):
+            unknown = False
+            for v in node.values:
+                tv = _exp_eval_truthiness(v, env)
+                if tv is True:
+                    return True
+                if tv is None:
+                    unknown = True
+            return _EXP_UNKNOWN_CONST if unknown else False
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        lv = _exp_eval_const(node.left, env)
+        rv = _exp_eval_const(node.comparators[0], env)
+        if lv is _EXP_UNKNOWN_CONST or rv is _EXP_UNKNOWN_CONST:
+            return _EXP_UNKNOWN_CONST
+        op = node.ops[0]
+        try:
+            if isinstance(op, ast.Eq):
+                return bool(lv == rv)
+            if isinstance(op, ast.NotEq):
+                return bool(lv != rv)
+            if isinstance(op, ast.Is):
+                return bool(lv is rv)
+            if isinstance(op, ast.IsNot):
+                return bool(lv is not rv)
+            if isinstance(op, ast.Lt):
+                return bool(lv < rv)
+            if isinstance(op, ast.LtE):
+                return bool(lv <= rv)
+            if isinstance(op, ast.Gt):
+                return bool(lv > rv)
+            if isinstance(op, ast.GtE):
+                return bool(lv >= rv)
+        except TypeError:
+            return _EXP_UNKNOWN_CONST
+    return _EXP_UNKNOWN_CONST
+
+
+def _exp_eval_truthiness(node: ast.AST | None, env: Mapping[str, Any]) -> bool | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            unknown = False
+            for v in node.values:
+                tv = _exp_eval_truthiness(v, env)
+                if tv is False:
+                    return False
+                if tv is None:
+                    unknown = True
+            return None if unknown else True
+        if isinstance(node.op, ast.Or):
+            unknown = False
+            for v in node.values:
+                tv = _exp_eval_truthiness(v, env)
+                if tv is True:
+                    return True
+                if tv is None:
+                    unknown = True
+            return None if unknown else False
+    val = _exp_eval_const(node, env)
+    if val is _EXP_UNKNOWN_CONST:
+        return None
+    return bool(val)
+
+
+def _extract_shared_module_constants(trees: Sequence[ast.Module]) -> dict[str, Any]:
+    """Resolve unambiguous, unmutated module-level boolean/scalar/dict constants across ``trees``."""
+
+    assign_counts: dict[str, int] = {}
+    mutated: set[str] = set()
+    mutated_keys: dict[str, set[Any]] = {}
+
+    def _mark(tgt: ast.AST) -> None:
+        if isinstance(tgt, ast.Name):
+            mutated.add(tgt.id)
+        elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+            kv = _exp_eval_const(tgt.slice, {})
+            if kv is _EXP_UNKNOWN_CONST:
+                mutated.add(tgt.value.id)
+            else:
+                try:
+                    hash(kv)
+                    mutated_keys.setdefault(tgt.value.id, set()).add(kv)
+                except TypeError:
+                    mutated.add(tgt.value.id)
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            for e in tgt.elts:
+                _mark(e)
+
+    for tree in trees:
+        top_set = set(tree.body)
+        for st in tree.body:
+            if isinstance(st, ast.Assign):
+                for t in st.targets:
+                    if isinstance(t, ast.Name):
+                        assign_counts[t.id] = assign_counts.get(t.id, 0) + 1
+                    else:
+                        _mark(t)
+            elif isinstance(st, ast.AnnAssign):
+                if isinstance(st.target, ast.Name):
+                    assign_counts[st.target.id] = assign_counts.get(st.target.id, 0) + 1
+                else:
+                    _mark(st.target)
+            elif isinstance(st, ast.AugAssign):
+                _mark(st.target)
+            elif isinstance(st, ast.Delete):
+                for t in st.targets:
+                    _mark(t)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Global):
+                mutated.update(node.names)
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                _mark(node)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _EXP_DICT_MUTATORS
+                and isinstance(node.func.value, ast.Name)
+            ):
+                mutated.add(node.func.value.id)
+
+        def _scan_nested(stmts: Sequence[ast.stmt], _top: set[ast.stmt] = top_set) -> None:
+            for st in stmts:
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if st not in _top:
+                    if isinstance(st, ast.Assign):
+                        for t in st.targets:
+                            _mark(t)
+                    elif isinstance(st, (ast.AnnAssign, ast.AugAssign)):
+                        _mark(st.target)
+                    elif isinstance(st, ast.Delete):
+                        for t in st.targets:
+                            _mark(t)
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(st, attr, None)
+                    if isinstance(sub, list):
+                        _scan_nested(sub, _top)
+                for handler in getattr(st, "handlers", ()) or ():
+                    if isinstance(handler, ast.ExceptHandler):
+                        _scan_nested(handler.body, _top)
+
+        _scan_nested(tree.body)
+
+    for nm, cnt in assign_counts.items():
+        if cnt > 1:
+            mutated.add(nm)
+
+    env: dict[str, Any] = {}
+    for tree in trees:
+        for st in tree.body:
+            target: ast.AST | None = None
+            value: ast.AST | None = None
+            if isinstance(st, ast.Assign) and len(st.targets) == 1:
+                target, value = st.targets[0], st.value
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                target, value = st.target, st.value
+            if isinstance(target, ast.Name) and target.id not in mutated:
+                val = _exp_eval_const(value, env)
+                if val is not _EXP_UNKNOWN_CONST:
+                    if isinstance(val, dict) and target.id in mutated_keys:
+                        val = {k: (_EXP_UNKNOWN_CONST if k in mutated_keys[target.id] else v) for k, v in val.items()}
+                    env[target.id] = val
+    return env
+
+
+def _fn_shadowed_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    bound: set[str] = {
+        a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+    }
+    if fn.args.vararg is not None:
+        bound.add(fn.args.vararg.arg)
+    if fn.args.kwarg is not None:
+        bound.add(fn.args.kwarg.arg)
+    globals_decl: set[str] = set()
+
+    def _collect_tgt(t: ast.AST) -> None:
+        if isinstance(t, ast.Name):
+            bound.add(t.id)
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            for e in t.elts:
+                _collect_tgt(e)
+        elif isinstance(t, ast.Starred):
+            _collect_tgt(t.value)
+
+    def _walk(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            return
+        if isinstance(node, ast.Lambda):
+            return
+        if isinstance(node, ast.Global):
+            globals_decl.update(node.names)
+            return
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                _collect_tgt(t)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For, ast.AsyncFor)):
+            _collect_tgt(node.target)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for it in node.items:
+                if it.optional_vars is not None:
+                    _collect_tgt(it.optional_vars)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            _collect_tgt(node.target)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for al in node.names:
+                if al.name != "*":
+                    bound.add((al.asname or al.name).split(".")[0])
+        for ch in ast.iter_child_nodes(node):
+            _walk(ch)
+
+    for st in fn.body:
+        _walk(st)
+    bound -= globals_decl
+    return bound
+
+
+def _prune_dead_const_branches(trees: Sequence[ast.Module]) -> list[ast.Module]:
+    """Prune dead ``if CONST:`` / ``if False:`` / ``if X and CONST:`` branches (any operand order)."""
+
+    if not trees:
+        return []
+    shared_env = _extract_shared_module_constants(trees)
+
+    class _DeadBranchPruner(ast.NodeTransformer):
+        def __init__(self, env: Mapping[str, Any]) -> None:
+            self.env = env
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+            shadowed = _fn_shadowed_names(node)
+            if not shadowed:
+                return self.generic_visit(node)
+            sub_env = {k: v for k, v in self.env.items() if k not in shadowed}
+            sub = _DeadBranchPruner(sub_env)
+            node.decorator_list = [sub.visit(d) for d in node.decorator_list]
+            node.body = _visit_stmt_list(node.body, sub)
+            return node
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+            shadowed = _fn_shadowed_names(node)
+            if not shadowed:
+                return self.generic_visit(node)
+            sub_env = {k: v for k, v in self.env.items() if k not in shadowed}
+            sub = _DeadBranchPruner(sub_env)
+            node.decorator_list = [sub.visit(d) for d in node.decorator_list]
+            node.body = _visit_stmt_list(node.body, sub)
+            return node
+
+        def visit_If(self, node: ast.If) -> Any:
+            tv = _exp_eval_truthiness(node.test, self.env)
+            if tv is False:
+                return _visit_stmt_list(node.orelse, self)
+            if tv is True:
+                return _visit_stmt_list(node.body, self)
+            return self.generic_visit(node)
+
+        def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+            tv = _exp_eval_truthiness(node.test, self.env)
+            if tv is False:
+                return self.visit(node.orelse)
+            if tv is True:
+                return self.visit(node.body)
+            return self.generic_visit(node)
+
+        def visit_While(self, node: ast.While) -> Any:
+            tv = _exp_eval_truthiness(node.test, self.env)
+            if tv is False:
+                return _visit_stmt_list(node.orelse, self)
+            return self.generic_visit(node)
+
+        def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+            tv = _exp_eval_truthiness(node, self.env)
+            if tv is False and isinstance(node.op, ast.And):
+                return ast.copy_location(ast.Constant(value=False), node)
+            if tv is True and isinstance(node.op, ast.Or):
+                return ast.copy_location(ast.Constant(value=True), node)
+            return self.generic_visit(node)
+
+    def _visit_stmt_list(stmts: list[ast.stmt], pruner: _DeadBranchPruner) -> list[ast.stmt]:
+        out: list[ast.stmt] = []
+        for st in stmts:
+            res = pruner.visit(st)
+            if isinstance(res, list):
+                out.extend(res)
+            elif isinstance(res, ast.stmt):
+                out.append(res)
+        return out
+
+    pruned: list[ast.Module] = []
+    pruner = _DeadBranchPruner(shared_env)
+    for tree in trees:
+        copied = copy.deepcopy(tree)
+        copied.body = _visit_stmt_list(copied.body, pruner)
+        pruned.append(copied)
+    return pruned
+
+
+def _is_bare_import_only_module(tree: ast.Module) -> bool:
+    """True when a parsed diff snippet contains only imports (plus optional non-bool scalar constants).
+
+    Returns ``False`` for full modules with functions/classes, ``try/except ImportError`` optional-import
+    blocks, or modules with boolean feature flags (e.g. ``NONLINEAR = False``).
+    """
+
+    has_import = False
+    for st in tree.body:
+        if (
+            isinstance(st, ast.Expr)
+            and isinstance(st.value, ast.Constant)
+            and isinstance(st.value.value, str)
+        ):
+            continue
+        if isinstance(st, (ast.Import, ast.ImportFrom)):
+            has_import = True
+            continue
+        if isinstance(st, ast.Assign):
+            val = st.value
+            if (
+                isinstance(val, ast.Constant)
+                and not isinstance(val.value, bool)
+                and isinstance(val.value, (int, float, str, bytes))
+            ):
+                continue
+        if isinstance(st, ast.AnnAssign) and st.value is not None:
+            val = st.value
+            if (
+                isinstance(val, ast.Constant)
+                and not isinstance(val.value, bool)
+                and isinstance(val.value, (int, float, str, bytes))
+            ):
+                continue
+        return False
+    return has_import
+
+
 def _try_parse_py_lines(lines: Sequence[str], filename: str) -> tuple[str, ast.Module] | None:
     """Parse Python lines directly or after ``textwrap.dedent`` for indented diff hunks."""
 
@@ -1381,21 +1796,33 @@ def _extract_ast_structural_tags(
     tokens: set[str] = set()
     if parsed_py_sources:
         trees = _normalize_diff_trees(parsed_py_sources) if from_diff else [tree for _src, tree in parsed_py_sources]
-        for _tree, _const_env, live_nodes in collect_live_ast_modules(trees):
+        pruned_trees = _prune_dead_const_branches(trees)
+        for cur_tree, _const_env, live_nodes in collect_live_ast_modules(pruned_trees):
+            bare_imports = from_diff and _is_bare_import_only_module(cur_tree)
+            loaded_names: set[str] = set()
+            imported_bindings: list[tuple[str, str]] = []
             for node in live_nodes:
-                if isinstance(node, ast.Name):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     tokens.add(node.id)
+                    loaded_names.add(node.id)
                 elif isinstance(node, ast.Attribute):
                     tokens.add(node.attr)
                 elif isinstance(node, ast.ImportFrom):
                     for alias in node.names:
-                        tokens.add(alias.name)
+                        bound = alias.asname or alias.name
+                        if bare_imports:
+                            tokens.add(alias.name)
+                        else:
+                            imported_bindings.append((bound, alias.name))
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     tokens.add(node.name)
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                     s = node.value.strip()
                     if s and len(s) <= 48 and s.isidentifier():
                         tokens.add(s)
+            for bound, orig in imported_bindings:
+                if bound in loaded_names:
+                    tokens.add(orig)
     if unparsed_blob:
         tokens |= set(_IDENT_TOKEN_RE.findall(unparsed_blob))
     tags: set[str] = set()
@@ -1644,13 +2071,74 @@ def _extract_code_model_families(
 
     found: set[str] = set()
     if template_dir is not None and template_dir.is_dir():
-        found |= set(
+        raw_tpl_fams = set(
             extract_model_families(
                 template_dir,
                 require_used=True,
                 artifact_family_map=artifact_family_map or None,
             )
         )
+        # Re-verify AST-extracted families after order-independent dead-constant branch pruning
+        # (e.g. `if HistGradientBoostingRegressor is not None and NONLINEAR:` when `NONLINEAR = False`).
+        live_tpl_trees = _prune_dead_const_branches(
+            [py_tree for _p, py_tree in collect_live_template_py_files(template_dir)]
+        )
+        if live_tpl_trees:
+            pruned_tokens: set[str] = set()
+            pruned_has_linalg = False
+            for _t, _cenv, l_nodes in collect_live_ast_modules(live_tpl_trees):
+                f_imps: list[tuple[str, set[str]]] = []
+                l_names: set[str] = set()
+                l_linalg: set[str] = set()
+                for n in l_nodes:
+                    if isinstance(n, ast.Import):
+                        for al in n.names:
+                            top = al.name.split(".")[0]
+                            f_imps.append((al.asname or top, {top}))
+                    elif isinstance(n, ast.ImportFrom):
+                        mod = n.module or ""
+                        mod_top = mod.split(".")[0] if mod else ""
+                        is_la = mod == "linalg" or mod.endswith(".linalg")
+                        for al in n.names:
+                            if al.name != "*":
+                                bound = al.asname or al.name
+                                toks_i = {al.name}
+                                if mod_top:
+                                    toks_i.add(mod_top)
+                                f_imps.append((bound, toks_i))
+                                if is_la and al.name in _LINALG_SOLVERS:
+                                    l_linalg.add(bound)
+                    elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                        pruned_tokens.add(n.id)
+                        l_names.add(n.id)
+                        if n.id in l_linalg:
+                            pruned_has_linalg = True
+                    elif isinstance(n, ast.Attribute):
+                        pruned_tokens.add(n.attr)
+                        if n.attr in _LINALG_SOLVERS and (
+                            (isinstance(n.value, ast.Attribute) and n.value.attr == "linalg")
+                            or (isinstance(n.value, ast.Name) and n.value.id == "linalg")
+                        ):
+                            pruned_has_linalg = True
+                for bound, toks_i in f_imps:
+                    if bound in l_names:
+                        pruned_tokens.update(toks_i)
+            pruned_ast_fams: set[str] = set()
+            for fam, fam_tokens in _FAMILY_TOKENS:
+                if pruned_tokens & fam_tokens:
+                    pruned_ast_fams.add(fam)
+            if pruned_has_linalg:
+                pruned_ast_fams.add("linear_ridge")
+            # Keep Mode B runtime/manifest families resolved by extract_model_families,
+            # while dropping any pure-AST family that vanished after dead-branch pruning.
+            ast_only_fams = {fam for fam, _ in _FAMILY_TOKENS}
+            found |= {
+                fam
+                for fam in raw_tpl_fams
+                if (fam not in ast_only_fams) or (fam in _MODE_B_RUNTIME_FAMILIES) or (fam in pruned_ast_fams)
+            }
+        else:
+            found |= raw_tpl_fams
     else:
         if parsed_py_sources:
             tokens: set[str] = set()
@@ -1661,12 +2149,11 @@ def _extract_code_model_families(
                 "predict_tabular_batch",
                 "predict_sequence",
             }
-            norm_trees = _normalize_diff_trees(parsed_py_sources)
-            for _tree, const_env, live_nodes in collect_live_ast_modules(norm_trees):
-                has_defs = any(
-                    isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                    for n in live_nodes
-                )
+            norm_trees = _prune_dead_const_branches(_normalize_diff_trees(parsed_py_sources))
+            for cur_tree, const_env, live_nodes in collect_live_ast_modules(norm_trees):
+                bare_import_only = _is_bare_import_only_module(cur_tree)
+                file_imports: list[tuple[str, set[str]]] = []
+                loaded_names: set[str] = set()
                 alias_map: dict[str, str] = {}
                 linalg_direct_names: set[str] = set()
                 em_aliases: set[str] = {"ecogym_models"}
@@ -1677,8 +2164,13 @@ def _extract_code_model_families(
                     if isinstance(node, ast.Import):
                         for alias in node.names:
                             top = alias.name.split(".")[0]
+                            bound = alias.asname or top
                             if top == "ecogym_models":
-                                em_aliases.add(alias.asname or top)
+                                em_aliases.add(bound)
+                            if bare_import_only:
+                                tokens.add(top)
+                            else:
+                                file_imports.append((bound, {top}))
                     elif isinstance(node, ast.ImportFrom):
                         mod = node.module or ""
                         mod_top = mod.split(".")[0] if mod else ""
@@ -1692,12 +2184,18 @@ def _extract_code_model_families(
                                     em_direct_fns[alias.asname or alias.name] = alias.name
                             if is_linalg_mod and alias.name in _LINALG_SOLVERS:
                                 linalg_direct_names.add(alias.asname or alias.name)
-                                if not has_defs:
+                                if bare_import_only:
                                     has_linalg_solve = True
                             if alias.asname:
                                 alias_map[alias.asname] = alias.name
-                            if not has_defs:
+                            if bare_import_only:
                                 tokens.add(alias.name)
+                            elif alias.name != "*":
+                                bound = alias.asname or alias.name
+                                toks_i = {alias.name}
+                                if mod_top:
+                                    toks_i.add(mod_top)
+                                file_imports.append((bound, toks_i))
                     elif isinstance(node, ast.Assign):
                         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                             txt = node.value.value.strip()
@@ -1719,8 +2217,9 @@ def _extract_code_model_families(
                             elif isinstance(node.target, ast.Attribute):
                                 str_attr_vals.setdefault(node.target.attr, set()).add(txt)
                 for node in live_nodes:
-                    if isinstance(node, ast.Name):
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                         tokens.add(node.id)
+                        loaded_names.add(node.id)
                         if node.id in alias_map:
                             tokens.add(alias_map[node.id])
                         if node.id in linalg_direct_names:
@@ -1732,6 +2231,9 @@ def _extract_code_model_families(
                             or (isinstance(node.value, ast.Name) and node.value.id == "linalg")
                         ):
                             has_linalg_solve = True
+                for bound, toks_i in file_imports:
+                    if bound in loaded_names:
+                        tokens.update(toks_i)
                 _had_em, active_em_calls = resolve_live_ecogym_model_calls(
                     live_nodes,
                     const_env,
@@ -1913,6 +2415,7 @@ def _active_ast_lines_and_mode_b_tags(
     """Extract live-branch code lines (comments/docstrings stripped) and active Mode B mechanism tags."""
 
     trees = _normalize_diff_trees(parsed_sources) if from_diff else [tree for _src, tree in parsed_sources]
+    trees = _prune_dead_const_branches(trees)
     sources = [src for src, _tree in parsed_sources]
     live_modules = collect_live_ast_modules(trees)
     active_lines: list[str] = []
