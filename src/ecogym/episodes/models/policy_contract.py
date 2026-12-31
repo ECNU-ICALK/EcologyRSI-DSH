@@ -33,6 +33,10 @@ except ImportError:  # standalone isolated model-python worker
 COMPILED_POLICY_PROOF_VERSION = 1
 OOD_PRE_TO_UQ_DROP_THRESHOLD = 0.08
 OOD_OVERFIT_MAX_BLEND_W = 0.25
+SEVERE_OOD_PRE_TO_UQ_DROP_THRESHOLD = 0.10
+SEVERE_OOD_REL_DROP_RATIO = 0.35
+SEVERE_OOD_REL_PRE_FLOOR = 0.15
+SEVERE_OOD_MIN_EFFECTIVE_BLEND_GAIN = 0.015
 
 _VER_TOKEN_RE = re.compile(r"\d+")
 _SPEC_CLAUSE_RE = re.compile(r"^\s*(==|!=|>=|<=|~=|>(?!=)|<(?!=))\s*([0-9][A-Za-z0-9._+-]*)\s*$")
@@ -1073,20 +1077,30 @@ def evaluate_artifact_inference_safety(
     require_positive_gain_when_missing: bool = True,
     pre_to_uq_drop_threshold: float = OOD_PRE_TO_UQ_DROP_THRESHOLD,
     ood_max_blend_w: float = OOD_OVERFIT_MAX_BLEND_W,
+    blend_stepdown_reason: str | None = None,
+    pre_uq_sign_inversion: bool | None = None,
+    online_adapted_uq_gain: float | None = None,
+    online_adapted_pre_mean: float | None = None,
+    online_adapted_uq_mean: float | None = None,
+    severe_ood_drop_threshold: float = SEVERE_OOD_PRE_TO_UQ_DROP_THRESHOLD,
+    severe_ood_rel_drop_ratio: float = SEVERE_OOD_REL_DROP_RATIO,
+    severe_ood_rel_pre_floor: float = SEVERE_OOD_REL_PRE_FLOOR,
+    severe_ood_min_blend_gain: float = SEVERE_OOD_MIN_EFFECTIVE_BLEND_GAIN,
 ) -> dict[str, Any]:
     """Single source of truth for Mode B artifact inference safety (shared by ``evolver.py`` and ``broker.py``).
 
     Evaluates OOD overfit cap (``recommended_blend_w <= 0.25`` when ``pre - uq > 0.08``) FIRST, then
     computes ``effective_blend_uq_gain`` at the capped operating weight (from ``blend_weight_curve`` over
-    ``w <= cap`` when the uncapped weight exceeded ``cap``) before deciding ``gain_ok`` and
-    ``safe_for_inference``.
+    ``w <= cap`` when the uncapped weight exceeded ``cap``), and enforces a scale-invariant severe-OOD
+    guard before deciding ``safe_for_inference``.
     """
 
     pre_f = _opt_finite_float(calibration_pre_mean)
     uq_f = _opt_finite_float(calibration_uq_mean)
-    pre_to_uq_drop = round(float(pre_f - uq_f), 4) if (pre_f is not None and uq_f is not None) else None
+    raw_pre_to_uq_drop = float(pre_f - uq_f) if (pre_f is not None and uq_f is not None) else None
+    pre_to_uq_drop = round(raw_pre_to_uq_drop, 4) if raw_pre_to_uq_drop is not None else None
     ood_overfit = bool(
-        pre_f is not None and uq_f is not None and (pre_f - uq_f) > float(pre_to_uq_drop_threshold) + 1e-12
+        raw_pre_to_uq_drop is not None and raw_pre_to_uq_drop > float(pre_to_uq_drop_threshold) + 1e-12
     )
     raw_bw = _opt_finite_float(blend_w)
     buq_f = _opt_finite_float(blend_uq_gain)
@@ -1122,7 +1136,7 @@ def evaluate_artifact_inference_safety(
     else:
         recommended_blend_w = round(float(raw_bw), 4) if raw_bw is not None else None
 
-    # 2) Evaluate policy, gain, and probe safety uniformly.
+    # 2) Evaluate policy, gain, probe, and scale-invariant severe-OOD safety uniformly.
     eff_cb = bool(control_blind)
     if has_action_policy is False:
         policy_ok = action_policy_enforced is not False
@@ -1142,6 +1156,54 @@ def evaluate_artifact_inference_safety(
     else:
         probe_ok = not bool(tasks_have_probes)
 
+    stepdown_norm = str(blend_stepdown_reason or "").strip().lower()
+    has_sign_inversion = bool(
+        pre_uq_sign_inversion is True or stepdown_norm == "pre_uq_sign_inversion"
+    )
+    drop_gt_severe = bool(
+        raw_pre_to_uq_drop is not None
+        and raw_pre_to_uq_drop > float(severe_ood_drop_threshold) + 1e-12
+    )
+    rel_drop_severe = bool(
+        drop_gt_severe
+        and pre_f is not None
+        and raw_pre_to_uq_drop
+        > float(severe_ood_rel_drop_ratio) * max(abs(pre_f), float(severe_ood_rel_pre_floor)) + 1e-12
+    )
+    marginal_effective_gain = bool(
+        effective_blend_uq_gain is not None
+        and effective_blend_uq_gain < float(severe_ood_min_blend_gain) - 1e-12
+    )
+    severe_ood_triggered = bool(
+        (rel_drop_severe and marginal_effective_gain)
+        or (has_sign_inversion and drop_gt_severe)
+    )
+
+    adapt_gain_f = _opt_finite_float(online_adapted_uq_gain)
+    adapt_pre_f = _opt_finite_float(online_adapted_pre_mean)
+    adapt_uq_f = _opt_finite_float(online_adapted_uq_mean)
+    online_adapt_rescued = False
+    if severe_ood_triggered and adapt_gain_f is not None and adapt_gain_f > 0.0:
+        if adapt_pre_f is not None and adapt_uq_f is not None:
+            adapt_drop = float(adapt_pre_f - adapt_uq_f)
+            adapt_still_severe = bool(
+                adapt_drop > float(severe_ood_drop_threshold) + 1e-12
+                and adapt_drop
+                > float(severe_ood_rel_drop_ratio)
+                * max(abs(adapt_pre_f), float(severe_ood_rel_pre_floor))
+                + 1e-12
+            )
+            if not adapt_still_severe or (
+                not has_sign_inversion and adapt_gain_f >= float(severe_ood_min_blend_gain) - 1e-12
+            ):
+                online_adapt_rescued = True
+        elif adapt_gain_f >= float(severe_ood_min_blend_gain) - 1e-12 and (
+            effective_blend_uq_gain is None or adapt_gain_f > effective_blend_uq_gain + 1e-12
+        ):
+            online_adapt_rescued = True
+
+    severe_ood_blocked = bool(severe_ood_triggered and not online_adapt_rescued)
+
     unsafe_reasons: list[str] = []
     if not policy_ok:
         unsafe_reasons.append("action_policy_not_enforced_and_not_control_blind")
@@ -1149,8 +1211,10 @@ def evaluate_artifact_inference_safety(
         unsafe_reasons.append("non_positive_blend_uq_gain")
     if not probe_ok:
         unsafe_reasons.append("probe_gate_not_passed")
+    if severe_ood_blocked:
+        unsafe_reasons.append("severe_ood_overfit_marginal_gain")
 
-    safe_for_inference = bool(policy_ok and gain_ok and probe_ok)
+    safe_for_inference = bool(policy_ok and gain_ok and probe_ok and not severe_ood_blocked)
     return {
         "safe_for_inference": safe_for_inference,
         "recommended_blend_w": recommended_blend_w,
@@ -1160,6 +1224,9 @@ def evaluate_artifact_inference_safety(
         "pre_to_uq_drop": pre_to_uq_drop,
         "ood_overfit": ood_overfit,
         "ood_cap_applied": bool(ood_overfit and cap_w is not None),
+        "severe_ood_overfit": severe_ood_triggered,
+        "severe_ood_blocked": severe_ood_blocked,
+        "online_adapt_rescued": online_adapt_rescued,
         "policy_ok": policy_ok,
         "gain_ok": gain_ok,
         "probe_ok": probe_ok,
@@ -1931,6 +1998,10 @@ __all__ = [
     "COMPILED_POLICY_PROOF_VERSION",
     "OOD_OVERFIT_MAX_BLEND_W",
     "OOD_PRE_TO_UQ_DROP_THRESHOLD",
+    "SEVERE_OOD_MIN_EFFECTIVE_BLEND_GAIN",
+    "SEVERE_OOD_PRE_TO_UQ_DROP_THRESHOLD",
+    "SEVERE_OOD_REL_DROP_RATIO",
+    "SEVERE_OOD_REL_PRE_FLOOR",
     "WEIGHT_EXECUTION_CONTRACTS",
     "CompiledPolicyProof",
     "build_sequence_policy_proof",

@@ -13,8 +13,10 @@ Strictly domain-agnostic and self-contained (Python stdlib + NumPy only inside t
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Mapping
 from pathlib import Path
@@ -22,6 +24,8 @@ from pathlib import Path
 TRAIN_SDK_FILENAME = "ecogym_train_sdk.py"
 TABPFN_CACHE_DIR_ENV = "TABPFN_MODEL_CACHE_DIR"
 TABPFN_CKPT_PATH_ENV = "ECOGYM_TABPFN_CKPT_PATH"
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REVISION_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _TABPFN_V2_REPO_SLUGS: tuple[str, ...] = (
     "Prior-Labs__TabPFN-v2-reg",
     "Prior-Labs__TabPFN-v2",
@@ -36,8 +40,10 @@ _TRAIN_SDK_SOURCE = '''"""Read-only host-provided Mode B Track-2 custom trainer 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Mapping
 from pathlib import Path
@@ -48,6 +54,8 @@ import numpy as np
 META_NPZ_KEY = "__ecogym_meta_json__"
 TABPFN_CACHE_DIR_ENV = "TABPFN_MODEL_CACHE_DIR"
 TABPFN_CKPT_PATH_ENV = "ECOGYM_TABPFN_CKPT_PATH"
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REVISION_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 
 
 def slice_segment_tail(
@@ -315,6 +323,237 @@ def resolve_acquired_tabpfn_ckpt(
     return None
 
 
+def _validate_acquired_repo_id(repo_id: str) -> str:
+    if not isinstance(repo_id, str):
+        raise ValueError(f"repo_id must be a string, got {type(repo_id).__name__}")
+    if any(ch in repo_id for ch in ("\\n", "\\r", "\\x00", "\\t")):
+        raise ValueError(f"repo_id contains forbidden control characters: {repo_id!r}")
+    cleaned = repo_id.strip()
+    if not cleaned or len(cleaned) > 200:
+        raise ValueError(f"invalid repo_id {repo_id!r}; expected 'owner/repo'")
+    if ".." in cleaned or "\\\\" in cleaned or "://" in cleaned:
+        raise ValueError(f"repo_id contains forbidden path/URL sequence: {cleaned!r}")
+    if not _REPO_ID_RE.match(cleaned):
+        raise ValueError(f"invalid HuggingFace repo_id {cleaned!r}; expected 'owner/repo'")
+    return cleaned
+
+
+def _validate_acquired_revision(revision: str | None) -> str | None:
+    if revision is None:
+        return None
+    if not isinstance(revision, str):
+        raise ValueError(f"revision must be a string or None, got {type(revision).__name__}")
+    if any(ch in revision for ch in ("\\n", "\\r", "\\x00", "\\t")):
+        raise ValueError(f"revision contains forbidden control characters: {revision!r}")
+    cleaned = revision.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith(("-", "/")) or cleaned.endswith("/"):
+        raise ValueError(f"invalid revision {cleaned!r}")
+    if ".." in cleaned or "//" in cleaned or "\\\\" in cleaned or not _REVISION_RE.match(cleaned):
+        raise ValueError(f"invalid revision {cleaned!r}")
+    if any(seg in ("", ".", "..") for seg in cleaned.split("/")):
+        raise ValueError(f"invalid revision {cleaned!r}")
+    return cleaned
+
+
+def _safe_acquired_dir_in_root(cand: Path, acq_res: Path) -> Path | None:
+    if not cand.is_dir() or cand.is_symlink():
+        return None
+    try:
+        cand_res = cand.resolve()
+    except OSError:
+        return None
+    if cand_res == acq_res or not cand_res.is_relative_to(acq_res):
+        return None
+    has_payload = False
+    for dirpath, dirnames, filenames in os.walk(cand_res, followlinks=False):
+        bd = Path(dirpath)
+        safe_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname.startswith("."):
+                continue
+            if (bd / dname).is_symlink():
+                return None
+            safe_dirs.append(dname)
+        dirnames[:] = safe_dirs
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            fp = bd / fname
+            try:
+                if fp.is_symlink():
+                    raw_link = os.readlink(fp)
+                    if os.path.isabs(raw_link):
+                        return None
+                    target = (fp.parent / raw_link).resolve(strict=True)
+                    if not target.is_relative_to(cand_res):
+                        return None
+                    st = target.stat()
+                else:
+                    st = fp.lstat()
+            except (OSError, RuntimeError, ValueError):
+                return None
+            if stat.S_ISREG(st.st_mode):
+                has_payload = True
+    return cand_res if has_payload else None
+
+
+def find_acquired_model_dir(
+    repo_id: str,
+    *,
+    acquired_dir: str | Path | None = None,
+    revision: str | None = None,
+) -> Path | None:
+    """Resolve an offline acquired HuggingFace model directory strictly inside ``ECOGYM_ACQUIRED_MODELS_DIR``.
+
+    Handles ``owner/repo`` -> ``owner__repo`` canonical slug naming, consults ``registry.json`` when present
+    (skipping host-cache-only entries where ``sandbox_accessible=False``), and strictly prevents path
+    traversal or host HF cache escapes. Returns ``None`` when weights are not locally acquired inside
+    ``ECOGYM_ACQUIRED_MODELS_DIR``.
+    """
+
+    clean_repo = _validate_acquired_repo_id(repo_id)
+    clean_rev = _validate_acquired_revision(revision)
+    raw_acq = (
+        str(acquired_dir).strip()
+        if acquired_dir is not None
+        else os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+    )
+    if not raw_acq:
+        return None
+    acq_root = Path(raw_acq).expanduser()
+    if not acq_root.is_dir() or acq_root.is_symlink():
+        return None
+    try:
+        acq_res = acq_root.resolve()
+    except OSError:
+        return None
+
+    clean_repo_low = clean_repo.lower()
+    owner, repo = clean_repo.split("/", 1)
+    slug = f"{owner}__{repo}"
+    slug_low = slug.lower()
+
+    # 1) Consult acquired registry.json first (strictly contained within acq_res).
+    reg_path = acq_res / "registry.json"
+    if reg_path.is_file() and not reg_path.is_symlink():
+        try:
+            reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            reg_data = None
+        raw_models = reg_data.get("models") if isinstance(reg_data, dict) else None
+        entries: list[dict[str, Any]] = []
+        if isinstance(raw_models, dict):
+            entries = [raw_models[k] for k in sorted(raw_models) if isinstance(raw_models[k], dict)]
+        elif isinstance(raw_models, list):
+            entries = [item for item in raw_models if isinstance(item, dict)]
+
+        fallback_hit: Path | None = None
+        for entry in entries:
+            if str(entry.get("repo_id") or "").strip().lower() != clean_repo_low:
+                continue
+            if entry.get("sandbox_accessible") is False:
+                continue
+            if clean_rev is not None:
+                raw_aliases = entry.get("revision_aliases")
+                rev_aliases = (
+                    {str(a).strip() for a in raw_aliases if str(a).strip()}
+                    if isinstance(raw_aliases, (list, tuple))
+                    else set()
+                )
+                entry_revs = {
+                    str(entry.get("revision") or "").strip(),
+                    str(entry.get("resolved_revision") or "").strip(),
+                    str(entry.get("requested_revision") or "").strip(),
+                    *rev_aliases,
+                }
+                if clean_rev not in entry_revs:
+                    continue
+            cand_dirs: list[Path] = []
+            rel_raw = str(entry.get("rel_path") or "").strip()
+            if (
+                rel_raw
+                and not rel_raw.startswith(("/", "\\\\"))
+                and "\\\\" not in rel_raw
+                and ".." not in Path(rel_raw).parts
+            ):
+                cand_dirs.append(acq_res / rel_raw)
+            lp_raw = str(entry.get("local_path") or "").strip()
+            if lp_raw:
+                cand_dirs.append(Path(lp_raw).expanduser())
+            for cand in cand_dirs:
+                hit = _safe_acquired_dir_in_root(cand, acq_res)
+                if hit is not None:
+                    if clean_rev is not None or not str(entry.get("requested_revision") or "").strip():
+                        return hit
+                    if fallback_hit is None:
+                        fallback_hit = hit
+                    break
+        if fallback_hit is not None:
+            return fallback_hit
+
+    # 2) Canonical <owner>__<repo>[@<rev>] slug resolution strictly inside acq_res.
+    direct_names: list[str] = []
+    if clean_rev is not None:
+        safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", clean_rev)
+        if safe_rev != clean_rev or len(clean_rev) > 16:
+            rev_sha = hashlib.sha256(clean_rev.encode("utf-8")).hexdigest()[:10]
+            rev_part = f"{safe_rev[:16]}_{rev_sha}"
+        else:
+            rev_part = safe_rev
+        direct_names.append(f"{slug}@{rev_part}")
+        if safe_rev != rev_part:
+            direct_names.append(f"{slug}@{safe_rev}")
+    else:
+        direct_names.append(slug)
+
+    try:
+        children = sorted(acq_res.iterdir(), key=lambda p: p.name)
+    except OSError:
+        children = []
+    children_by_name = {c.name: c for c in children}
+    for name in direct_names:
+        cand = children_by_name.get(name)
+        if cand is not None:
+            hit = _safe_acquired_dir_in_root(cand, acq_res)
+            if hit is not None:
+                return hit
+
+    direct_names_low = {nm.lower() for nm in direct_names}
+    exact_ci: list[Path] = []
+    pinned_ci: list[Path] = []
+    rev_low = clean_rev.lower() if clean_rev is not None else None
+    for child in children:
+        cname_low = child.name.lower()
+        if cname_low in direct_names_low:
+            exact_ci.append(child)
+        elif rev_low is not None:
+            if cname_low == f"{slug_low}@{rev_low}" or cname_low.startswith(f"{slug_low}@{rev_low}_"):
+                pinned_ci.append(child)
+        elif cname_low.startswith(slug_low + "@"):
+            pinned_ci.append(child)
+    for cand in (*exact_ci, *pinned_ci):
+        hit = _safe_acquired_dir_in_root(cand, acq_res)
+        if hit is not None:
+            return hit
+
+    # 3) In-root HF mirror layout (models--<owner>--<repo>/snapshots/*) strictly inside acq_res.
+    hf_snaps = acq_res / f"models--{owner}--{repo}" / "snapshots"
+    if hf_snaps.is_dir() and not hf_snaps.is_symlink():
+        try:
+            snap_children = sorted(hf_snaps.iterdir(), key=lambda p: p.name)
+        except OSError:
+            snap_children = []
+        for snap in snap_children:
+            if clean_rev is not None and snap.name != clean_rev:
+                continue
+            hit = _safe_acquired_dir_in_root(snap, acq_res)
+            if hit is not None:
+                return hit
+    return None
+
+
 def configure_offline_tabpfn_env(version: str = "v2") -> dict[str, str]:
     """Populate ``TABPFN_MODEL_CACHE_DIR`` and ``ECOGYM_TABPFN_CKPT_PATH`` when acquired weights exist."""
 
@@ -341,6 +580,7 @@ __all__ = [
     "TABPFN_CKPT_PATH_ENV",
     "configure_offline_tabpfn_env",
     "export_torch_linear",
+    "find_acquired_model_dir",
     "linear_forward",
     "load_weights_npz",
     "resolve_acquired_tabpfn_ckpt",
@@ -488,6 +728,234 @@ def resolve_acquired_tabpfn_paths(
     return None, None
 
 
+def _validate_acquired_repo_id(repo_id: str) -> str:
+    if not isinstance(repo_id, str):
+        raise ValueError(f"repo_id must be a string, got {type(repo_id).__name__}")
+    if any(ch in repo_id for ch in ("\n", "\r", "\x00", "\t")):
+        raise ValueError(f"repo_id contains forbidden control characters: {repo_id!r}")
+    cleaned = repo_id.strip()
+    if not cleaned or len(cleaned) > 200:
+        raise ValueError(f"invalid repo_id {repo_id!r}; expected 'owner/repo'")
+    if ".." in cleaned or "\\" in cleaned or "://" in cleaned:
+        raise ValueError(f"repo_id contains forbidden path/URL sequence: {cleaned!r}")
+    if not _REPO_ID_RE.match(cleaned):
+        raise ValueError(f"invalid HuggingFace repo_id {cleaned!r}; expected 'owner/repo'")
+    return cleaned
+
+
+def _validate_acquired_revision(revision: str | None) -> str | None:
+    if revision is None:
+        return None
+    if not isinstance(revision, str):
+        raise ValueError(f"revision must be a string or None, got {type(revision).__name__}")
+    if any(ch in revision for ch in ("\n", "\r", "\x00", "\t")):
+        raise ValueError(f"revision contains forbidden control characters: {revision!r}")
+    cleaned = revision.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith(("-", "/")) or cleaned.endswith("/"):
+        raise ValueError(f"invalid revision {cleaned!r}")
+    if ".." in cleaned or "//" in cleaned or "\\" in cleaned or not _REVISION_RE.match(cleaned):
+        raise ValueError(f"invalid revision {cleaned!r}")
+    if any(seg in ("", ".", "..") for seg in cleaned.split("/")):
+        raise ValueError(f"invalid revision {cleaned!r}")
+    return cleaned
+
+
+def _safe_acquired_dir_in_root(cand: Path, acq_res: Path) -> Path | None:
+    if not cand.is_dir() or cand.is_symlink():
+        return None
+    try:
+        cand_res = cand.resolve()
+    except OSError:
+        return None
+    if cand_res == acq_res or not cand_res.is_relative_to(acq_res):
+        return None
+    has_payload = False
+    for dirpath, dirnames, filenames in os.walk(cand_res, followlinks=False):
+        bd = Path(dirpath)
+        safe_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname.startswith("."):
+                continue
+            if (bd / dname).is_symlink():
+                return None
+            safe_dirs.append(dname)
+        dirnames[:] = safe_dirs
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            fp = bd / fname
+            try:
+                if fp.is_symlink():
+                    raw_link = os.readlink(fp)
+                    if os.path.isabs(raw_link):
+                        return None
+                    target = (fp.parent / raw_link).resolve(strict=True)
+                    if not target.is_relative_to(cand_res):
+                        return None
+                    st = target.stat()
+                else:
+                    st = fp.lstat()
+            except (OSError, RuntimeError, ValueError):
+                return None
+            if stat.S_ISREG(st.st_mode):
+                has_payload = True
+    return cand_res if has_payload else None
+
+
+def find_acquired_model_dir(
+    repo_id: str,
+    *,
+    acquired_dir: str | Path | None = None,
+    revision: str | None = None,
+) -> Path | None:
+    """Resolve an offline acquired HuggingFace model directory strictly inside ``ECOGYM_ACQUIRED_MODELS_DIR``.
+
+    Handles ``owner/repo`` -> ``owner__repo`` canonical slug naming, consults ``registry.json`` when present
+    (skipping host-cache-only entries where ``sandbox_accessible=False``), and strictly prevents path
+    traversal or host HF cache escapes. Returns ``None`` when weights are not locally acquired inside
+    ``ECOGYM_ACQUIRED_MODELS_DIR``.
+    """
+
+    clean_repo = _validate_acquired_repo_id(repo_id)
+    clean_rev = _validate_acquired_revision(revision)
+    raw_acq = (
+        str(acquired_dir).strip()
+        if acquired_dir is not None
+        else os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+    )
+    if not raw_acq:
+        return None
+    acq_root = Path(raw_acq).expanduser()
+    if not acq_root.is_dir() or acq_root.is_symlink():
+        return None
+    try:
+        acq_res = acq_root.resolve()
+    except OSError:
+        return None
+
+    clean_repo_low = clean_repo.lower()
+    owner, repo = clean_repo.split("/", 1)
+    slug = f"{owner}__{repo}"
+    slug_low = slug.lower()
+
+    reg_path = acq_res / "registry.json"
+    if reg_path.is_file() and not reg_path.is_symlink():
+        try:
+            reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            reg_data = None
+        raw_models = reg_data.get("models") if isinstance(reg_data, dict) else None
+        entries: list[dict[str, object]] = []
+        if isinstance(raw_models, dict):
+            entries = [raw_models[k] for k in sorted(raw_models) if isinstance(raw_models[k], dict)]
+        elif isinstance(raw_models, list):
+            entries = [item for item in raw_models if isinstance(item, dict)]
+
+        fallback_hit: Path | None = None
+        for entry in entries:
+            if str(entry.get("repo_id") or "").strip().lower() != clean_repo_low:
+                continue
+            if entry.get("sandbox_accessible") is False:
+                continue
+            if clean_rev is not None:
+                raw_aliases = entry.get("revision_aliases")
+                rev_aliases = (
+                    {str(a).strip() for a in raw_aliases if str(a).strip()}
+                    if isinstance(raw_aliases, (list, tuple))
+                    else set()
+                )
+                entry_revs = {
+                    str(entry.get("revision") or "").strip(),
+                    str(entry.get("resolved_revision") or "").strip(),
+                    str(entry.get("requested_revision") or "").strip(),
+                    *rev_aliases,
+                }
+                if clean_rev not in entry_revs:
+                    continue
+            cand_dirs: list[Path] = []
+            rel_raw = str(entry.get("rel_path") or "").strip()
+            if (
+                rel_raw
+                and not rel_raw.startswith(("/", "\\"))
+                and "\\" not in rel_raw
+                and ".." not in Path(rel_raw).parts
+            ):
+                cand_dirs.append(acq_res / rel_raw)
+            lp_raw = str(entry.get("local_path") or "").strip()
+            if lp_raw:
+                cand_dirs.append(Path(lp_raw).expanduser())
+            for cand in cand_dirs:
+                hit = _safe_acquired_dir_in_root(cand, acq_res)
+                if hit is not None:
+                    if clean_rev is not None or not str(entry.get("requested_revision") or "").strip():
+                        return hit
+                    if fallback_hit is None:
+                        fallback_hit = hit
+                    break
+        if fallback_hit is not None:
+            return fallback_hit
+
+    direct_names: list[str] = []
+    if clean_rev is not None:
+        safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", clean_rev)
+        if safe_rev != clean_rev or len(clean_rev) > 16:
+            rev_sha = hashlib.sha256(clean_rev.encode("utf-8")).hexdigest()[:10]
+            rev_part = f"{safe_rev[:16]}_{rev_sha}"
+        else:
+            rev_part = safe_rev
+        direct_names.append(f"{slug}@{rev_part}")
+        if safe_rev != rev_part:
+            direct_names.append(f"{slug}@{safe_rev}")
+    else:
+        direct_names.append(slug)
+
+    try:
+        children = sorted(acq_res.iterdir(), key=lambda p: p.name)
+    except OSError:
+        children = []
+    children_by_name = {c.name: c for c in children}
+    for name in direct_names:
+        cand = children_by_name.get(name)
+        if cand is not None:
+            hit = _safe_acquired_dir_in_root(cand, acq_res)
+            if hit is not None:
+                return hit
+
+    direct_names_low = {nm.lower() for nm in direct_names}
+    exact_ci: list[Path] = []
+    pinned_ci: list[Path] = []
+    rev_low = clean_rev.lower() if clean_rev is not None else None
+    for child in children:
+        cname_low = child.name.lower()
+        if cname_low in direct_names_low:
+            exact_ci.append(child)
+        elif rev_low is not None:
+            if cname_low == f"{slug_low}@{rev_low}" or cname_low.startswith(f"{slug_low}@{rev_low}_"):
+                pinned_ci.append(child)
+        elif cname_low.startswith(slug_low + "@"):
+            pinned_ci.append(child)
+    for cand in (*exact_ci, *pinned_ci):
+        hit = _safe_acquired_dir_in_root(cand, acq_res)
+        if hit is not None:
+            return hit
+
+    hf_snaps = acq_res / f"models--{owner}--{repo}" / "snapshots"
+    if hf_snaps.is_dir() and not hf_snaps.is_symlink():
+        try:
+            snap_children = sorted(hf_snaps.iterdir(), key=lambda p: p.name)
+        except OSError:
+            snap_children = []
+        for snap in snap_children:
+            if clean_rev is not None and snap.name != clean_rev:
+                continue
+            hit = _safe_acquired_dir_in_root(snap, acq_res)
+            if hit is not None:
+                return hit
+    return None
+
+
 def enrich_offline_tabpfn_env(env: Mapping[str, str]) -> dict[str, str]:
     """Export ``TABPFN_MODEL_CACHE_DIR`` and ``ECOGYM_TABPFN_CKPT_PATH`` when acquired TabPFN weights exist."""
 
@@ -531,6 +999,7 @@ __all__ = [
     "TABPFN_CKPT_PATH_ENV",
     "TRAIN_SDK_FILENAME",
     "enrich_offline_tabpfn_env",
+    "find_acquired_model_dir",
     "generate_train_sdk_source",
     "install_train_sdk",
     "resolve_acquired_tabpfn_paths",
