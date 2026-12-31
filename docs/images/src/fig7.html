@@ -112,11 +112,11 @@
         <svg width="560" height="516" viewBox="0 0 560 516" style="display:block; width:100%; height:100%;">
           <!-- Scale: 0.00 -> x=176, 0.40 -> x=408 (580 px/unit). 12 rows: y_top = 42 + i*31, h=20 -->
           <!-- Top Protocol Subtitle -->
-          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="12.6" fill="#4A5550">OOD Holdout (<tspan font-family="Menlo, monospace" font-style="normal" font-size="11.9">B1_OOD_B + B2_OOD_B</tspan>) · Same-split · 11/30 external feasible (suite AC%)</text>
+          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="12.1" fill="#4A5550">OOD Holdout (<tspan font-family="Menlo, monospace" font-style="normal" font-size="11.4">B1_OOD_B + B2_OOD_B</tspan>) · Exact Holdout AC% (<tspan font-family="Menlo, monospace" font-style="normal" font-size="11.2">ps=32</tspan>) · 9/30 Tr+HO ✓</text>
 
           <!-- Column Headers -->
           <text x="176" y="34.5" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#154023">Holdout Skill <tspan font-weight="400" fill="#5A635D">(higher is better)</tspan></text>
-          <text x="500" y="34.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#7A3642">Active Ctrl Gate</text>
+          <text x="500" y="34.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#7A3642">Holdout AC Gate</text>
 
           <!-- Hero Highlight Band for Row 2 (Ours Mode A CPU) & Row 3 (Ours Mode B L4) -->
           <rect x="6" y="69" width="548" height="28" rx="4.5" fill="#E3F2E7" stroke="#1B4D2B" stroke-width="1.35"/>
@@ -133,14 +133,14 @@
           <!-- Expert (Eq.) Vertical Reference Line: 0.2820 -> x=339.6 -->
           <line x1="339.6" y1="39" x2="339.6" y2="416" stroke="#99721B" stroke-width="1.8" stroke-dasharray="4.5 3"/>
 
-          <!-- Row 1: TabICLv2 Online (TTA) · HO 0.3582 -> 383.8, AC 62% FAIL -->
-          <text x="170" y="56.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#7D3F1E">TabICLv2 Online <tspan font-size="11.5" fill="#7A6A5F">(TTA)</tspan></text>
+          <!-- Row 1: TabICLv2 Online (TTA >1800s) · HO 0.3582 -> 383.8, HO AC 61.9% FAIL, 1888s > 1800s -->
+          <text x="170" y="56.5" text-anchor="end" font-family="Georgia, serif" font-size="12.3" fill="#7D3F1E">TabICLv2 Online <tspan font-size="10.2" fill="#9E252E">(TTA &gt;1.8ks)</tspan></text>
           <path d="M176,42 H379.8 Q383.8,42 383.8,46 V58 Q383.8,62 379.8,62 H176 Z" fill="url(#hatch-terra)" stroke="#9C5735" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="389.5" y="56.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#7D3F1E">0.358</text>
           <rect x="448" y="42.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="56.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">AC 62% ✕</text>
+          <text x="500" y="56.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#9E252E">AC 62% ✕</text>
 
-          <!-- Row 2: ★ Ours · Mode A (V34 CPU) · HO 0.3355 -> 370.6, Seed 0.2310 -> 310.0, AC 95% PASS -->
+          <!-- Row 2: ★ Ours · Mode A (V34 CPU) · HO 0.3355 -> 370.6, Seed 0.2310 -> 310.0, HO AC 95% PASS -->
           <use href="#evo-star" x="14" y="83" transform="translate(14,83) scale(0.9) translate(-14,-83)"/>
           <text x="170" y="87.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.9" fill="#154023">Ours · Mode A (CPU)</text>
           <path d="M176,73 H366.6 Q370.6,73 370.6,77 V89 Q370.6,93 366.6,93 H176 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.85"/>
@@ -150,7 +150,7 @@
           <rect x="448" y="73.5" width="104" height="19.5" rx="4" fill="#FDE88A" stroke="#1B4D2B" stroke-width="1.65"/>
           <text x="500" y="87.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.0" fill="#154023">AC 95% ✓</text>
 
-          <!-- Row 3: ★ Ours · Mode B (V39 L4) · HO 0.3295 -> 367.1, Seed 0.2431 -> 317.0, AC 95% PASS -->
+          <!-- Row 3: ★ Ours · Mode B (V39 L4) · HO 0.3295 -> 367.1, Seed 0.2431 -> 317.0, HO AC 95% PASS -->
           <use href="#evo-star" x="14" y="114" transform="translate(14,114) scale(0.88) translate(-14,-114)"/>
           <text x="170" y="118.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.9" fill="#154023">Ours · Mode B (L4)</text>
           <path d="M176,104 H363.1 Q367.1,104 367.1,108 V120 Q367.1,124 363.1,124 H176 Z" fill="#2E7D52" stroke="#0F2E19" stroke-width="1.7"/>
@@ -160,63 +160,63 @@
           <rect x="448" y="104.5" width="104" height="19.5" rx="4" fill="#FDE88A" stroke="#1B4D2B" stroke-width="1.55"/>
           <text x="500" y="118.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.0" fill="#154023">AC 95% ✓</text>
 
-          <!-- Row 4: ExtraTrees Online (TTA) · HO 0.3261 -> 365.1, AC 37% FAIL -->
+          <!-- Row 4: ExtraTrees Online (TTA) · HO 0.3261 -> 365.1, HO AC 44.4% FAIL -->
           <text x="170" y="149.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#7D3F1E">ExtraTrees Online <tspan font-size="11.5" fill="#7A6A5F">(TTA)</tspan></text>
           <path d="M176,135 H361.1 Q365.1,135 365.1,139 V151 Q365.1,155 361.1,155 H176 Z" fill="url(#hatch-terra)" stroke="#9C5735" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="371" y="149.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#7D3F1E">0.326</text>
           <rect x="448" y="135.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="149.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">AC 37% ✕</text>
+          <text x="500" y="149.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">AC 44% ✕</text>
 
-          <!-- Row 5: TabPFNv2 Pooled (FM) · HO 0.3239 -> 363.9, AC 62% FAIL -->
+          <!-- Row 5: TabPFNv2 Pooled (FM) · HO 0.3239 -> 363.9, HO AC 65.1% FAIL -->
           <text x="170" y="180.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#183D61">TabPFNv2 Pooled <tspan font-size="11.5" fill="#5A6B7A">(FM)</tspan></text>
           <path d="M176,166 H359.9 Q363.9,166 363.9,170 V182 Q363.9,186 359.9,186 H176 Z" fill="url(#hatch-navy)" stroke="#2A5885" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="370" y="180.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#183D61">0.324</text>
           <rect x="448" y="166.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="180.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">AC 62% ✕</text>
+          <text x="500" y="180.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">AC 65% ✕</text>
 
-          <!-- Row 6: CatBoost Online (TTA) · HO 0.3175 -> 360.2, AC 67% FAIL -->
+          <!-- Row 6: CatBoost Online (TTA) · HO 0.3175 -> 360.2, HO AC 61.9% FAIL -->
           <text x="170" y="211.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#7D3F1E">CatBoost Online <tspan font-size="11.5" fill="#7A6A5F">(TTA)</tspan></text>
           <path d="M176,197 H356.2 Q360.2,197 360.2,201 V213 Q360.2,217 356.2,217 H176 Z" fill="url(#hatch-terra)" stroke="#9C5735" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="366" y="211.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#7D3F1E">0.318</text>
           <rect x="448" y="197.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="211.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">AC 67% ✕</text>
+          <text x="500" y="211.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">AC 62% ✕</text>
 
-          <!-- Row 7: Huber a10 (GF HO #1) · HO 0.2952 -> 347.2, AC 87% PASS -->
+          <!-- Row 7: Huber a10 (GF HO #1) · HO 0.2952 -> 347.2, HO AC 95.2% PASS -->
           <text x="170" y="242.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.3" fill="#485224">Huber a10 <tspan font-weight="400" font-size="11.5">(Ext GF #1)</tspan></text>
           <path d="M176,228 H343.2 Q347.2,228 347.2,232 V244 Q347.2,248 343.2,248 H176 Z" fill="#6B773C" stroke="#485224" stroke-width="1.45"/>
           <text x="353" y="242.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#485224">0.295</text>
           <rect x="448" y="228.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="500" y="242.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 87% ✓</text>
+          <text x="500" y="242.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 95% ✓</text>
 
-          <!-- Row 8: Pooled Ridge (GF All #1) · HO 0.2871 -> 342.5, AC 92% PASS -->
+          <!-- Row 8: Pooled Ridge (GF All #1) · HO 0.2871 -> 342.5, HO AC 95.2% PASS -->
           <text x="170" y="273.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.3" fill="#485224">Pooled Ridge <tspan font-weight="400" font-size="11.5">(GF All #1)</tspan></text>
           <path d="M176,259 H338.5 Q342.5,259 342.5,263 V275 Q342.5,279 338.5,279 H176 Z" fill="#6B773C" stroke="#485224" stroke-width="1.45"/>
           <text x="348.5" y="273.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#485224">0.287</text>
           <rect x="448" y="259.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="500" y="273.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 92% ✓</text>
+          <text x="500" y="273.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 95% ✓</text>
 
-          <!-- Row 9: TabM Pooled (GF GPU) · HO 0.2853 -> 341.5, AC 87% PASS -->
+          <!-- Row 9: TabM Pooled (GF GPU) · HO 0.2857 -> 341.7, HO AC 93.7% PASS -->
           <text x="170" y="304.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#49334D">TabM Pooled <tspan font-size="11.5">(GF GPU)</tspan></text>
-          <path d="M176,290 H337.5 Q341.5,290 341.5,294 V306 Q341.5,310 337.5,310 H176 Z" fill="#7A4C72" stroke="#49334D" stroke-width="1.45"/>
-          <text x="347.5" y="304.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#49334D">0.285</text>
+          <path d="M176,290 H337.7 Q341.7,290 341.7,294 V306 Q341.7,310 337.7,310 H176 Z" fill="#7A4C72" stroke="#49334D" stroke-width="1.45"/>
+          <text x="347.7" y="304.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#49334D">0.286</text>
           <rect x="448" y="290.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="500" y="304.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 87% ✓</text>
+          <text x="500" y="304.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 94% ✓</text>
 
-          <!-- Row 10: Expert (Eq.) · HO 0.2820 -> 339.6, AC 100% PASS -->
+          <!-- Row 10: Expert (Eq.) · HO 0.2820 -> 339.6, HO AC 100.0% PASS -->
           <text x="170" y="335.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#785715">Expert (Eq.)</text>
           <path d="M176,321 H335.6 Q339.6,321 339.6,325 V337 Q339.6,341 335.6,341 H176 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.5"/>
           <text x="345.5" y="335.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#785715">0.282</text>
           <rect x="448" y="321.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.5"/>
           <text x="500" y="335.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 100% ✓</text>
 
-          <!-- Row 11: NSM-UDE Pulse (SciML) · HO 0.2537 -> 323.1, AC 83% PASS -->
+          <!-- Row 11: NSM-UDE Pulse (SciML) · HO 0.2537 -> 323.1, HO AC 90.5% PASS -->
           <text x="170" y="366.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#49334D">NSM-UDE Pulse <tspan font-size="11.5">(SciML)</tspan></text>
           <path d="M176,352 H319.1 Q323.1,352 323.1,356 V368 Q323.1,372 319.1,372 H176 Z" fill="#7A4C72" stroke="#49334D" stroke-width="1.45"/>
           <text x="329" y="366.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#49334D">0.254</text>
           <rect x="448" y="352.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="500" y="366.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 83% ✓</text>
+          <text x="500" y="366.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">AC 91% ✓</text>
 
-          <!-- Row 12: Past-Only Expert · HO 0.1529 -> 264.7, AC 57% FAIL -->
+          <!-- Row 12: Past-Only Expert · HO 0.1529 -> 264.7, HO AC 57.1% FAIL -->
           <text x="170" y="397.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#5A635D">Past-Only Expert</text>
           <path d="M176,383 H260.7 Q264.7,383 264.7,387 V399 Q264.7,403 260.7,403 H176 Z" fill="url(#hatch-grey)" stroke="#706A5E" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="270.5" y="397.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#5A635D">0.153</text>
@@ -235,8 +235,8 @@
           <!-- Takeaway Banner -->
           <rect x="8" y="444" width="544" height="63" rx="6" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.55"/>
           <text x="280" y="464.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.1" fill="#154023">Mode A (<tspan font-family="Menlo, monospace">0.336</tspan>) &amp; Dual-CUDA Mode B (<tspan font-family="Menlo, monospace">0.330</tspan>): #1–#2 Gate-Feasible</text>
-          <text x="280" y="484" text-anchor="middle" font-family="Georgia, serif" font-size="12.8" fill="#1E2A26">Both Beat <tspan font-weight="700">ALL 26/26 Static Baselines</tspan> &amp; <tspan font-family="Menlo, monospace" fill="#7D3F1E">ET_Online 0.326 ✕</tspan></text>
-          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="10.4" fill="#4A5550">V39 Mode B: +0.086 [+0.041,+0.136] · V39 Mode A: 0.326 (AC 100% ✓) · 0% viol</text>
+          <text x="280" y="484" text-anchor="middle" font-family="Georgia, serif" font-size="12.6" fill="#1E2A26">Both Beat <tspan font-weight="700">ALL 27/27 Static Baselines</tspan> &amp; <tspan font-family="Menlo, monospace" fill="#7D3F1E">ET_Online 0.326 ✕</tspan></text>
+          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="10.0" fill="#4A5550">TabICLv2_Online fails AC 62% ✕ &amp; 1888s&gt;1800s · V39 Mode A: 0.326 (AC 100% ✓)</text>
         </svg>
       </div>
     </div>
@@ -245,18 +245,18 @@
     <!-- PANEL (b): GREENHOUSE CONTROL v2 · EXACT HEAD 423be42+                 -->
     <!-- ====================================================================== -->
     <div class="stage stage-navy qpanel">
-      <div class="banner banner-navy">(b) Greenhouse Control v2 · HEAD 423be42+ <span class="sec">(Ours vs. 30 Baselines)</span></div>
+      <div class="banner banner-navy">(b) Greenhouse Control v2 · HEAD 423be42+ <span class="sec">(Ours vs. 33 Baselines)</span></div>
       <div class="plot-frame">
         <svg width="560" height="516" viewBox="0 0 560 516" style="display:block; width:100%; height:100%;">
           <!-- Scale: 0.00 -> x=176, 0.45 -> x=408 (515.56 px/unit). 12 rows: y_top = 42 + i*31, h=20 -->
-          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="12.6" fill="#4A5550">8 Train Compartments · Exact HEAD <tspan font-family="Menlo, monospace" font-style="normal" font-size="11.8">423be42+</tspan> parity (5/30 external feasible)</text>
+          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="12.0" fill="#4A5550">8 Train Compartments · Exact Train-8 Probe% (<tspan font-family="Menlo, monospace" font-style="normal" font-size="11.2">ps=32</tspan>) · +Action-Masked FM ablations</text>
 
           <!-- Column Headers -->
           <text x="176" y="34.5" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#183D61">Train Skill <tspan font-weight="400" fill="#5A635D">(higher is better)</tspan></text>
-          <text x="500" y="34.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.2" fill="#7A3642">Probe Gate</text>
+          <text x="500" y="34.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.0" fill="#7A3642">Train / HO Gate</text>
 
-          <!-- Hero Highlight Bands for Row 3 (Ours Mode B V39) & Row 8 (Ours Mode A V39 CPU) -->
-          <rect x="6" y="100" width="548" height="28" rx="4.5" fill="#E3F2E7" stroke="#1B4D2B" stroke-width="1.35"/>
+          <!-- Hero Highlight Bands for Row 4 (Ours Mode B V39) & Row 8 (Ours Mode A V39 CPU) -->
+          <rect x="6" y="131" width="548" height="28" rx="4.5" fill="#E3F2E7" stroke="#1B4D2B" stroke-width="1.35"/>
           <rect x="6" y="255" width="548" height="28" rx="4.5" fill="#EDF6EF" stroke="#2E7D52" stroke-width="1.15"/>
 
           <!-- Vertical Dashed Gridlines -->
@@ -270,57 +270,57 @@
           <!-- Expert (Eq.) Vertical Reference Line: 0.2346 -> x=297.0 -->
           <line x1="297.0" y1="39" x2="297.0" y2="416" stroke="#99721B" stroke-width="1.8" stroke-dasharray="4.5 3"/>
 
-          <!-- Row 1: Chronos-3 FutureCov · TR 0.4179 -> 391.5, Pr 55% FAIL -->
-          <text x="170" y="56.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#183D61">Chronos-3 FutureCov</text>
+          <!-- Row 1: Chronos-3 FutureCov · TR 0.4179 -> 391.5, Tr Pr 50.8% FAIL -->
+          <text x="170" y="56.5" text-anchor="end" font-family="Georgia, serif" font-size="13.2" fill="#183D61">Chronos-3 FutureCov</text>
           <path d="M176,42 H387.5 Q391.5,42 391.5,46 V58 Q391.5,62 387.5,62 H176 Z" fill="url(#hatch-navy)" stroke="#2A5885" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="397.5" y="56.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#183D61">0.418</text>
           <rect x="448" y="42.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="56.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">Pr 55% ✕</text>
+          <text x="500" y="56.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#9E252E">Pr 51% ✕</text>
 
-          <!-- Row 2: Chronos-2 FutureCov · TR 0.3701 -> 366.8, Pr 55% FAIL -->
-          <text x="170" y="87.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#183D61">Chronos-2 FutureCov</text>
-          <path d="M176,73 H362.8 Q366.8,73 366.8,77 V89 Q366.8,93 362.8,93 H176 Z" fill="url(#hatch-navy)" stroke="#2A5885" stroke-width="1.35" stroke-dasharray="4 2"/>
-          <text x="372.5" y="87.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#183D61">0.370</text>
-          <rect x="448" y="73.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="87.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">Pr 55% ✕</text>
+          <!-- Row 2: Chronos-3 ActionMasked (NEW Causal FM) · TR 0.3898 -> 377.0, Tr/HO Pr 100% PASS -->
+          <text x="170" y="87.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.9" fill="#035388">Chronos-3 ActionMask <tspan font-weight="400" font-size="10.2">(FM)</tspan></text>
+          <path d="M176,73 H373.0 Q377.0,73 377.0,77 V89 Q377.0,93 373.0,93 H176 Z" fill="#0284C7" stroke="#035388" stroke-width="1.45"/>
+          <text x="383.0" y="87.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#035388">0.390</text>
+          <rect x="448" y="73.5" width="104" height="19.5" rx="4" fill="#DFF4FF" stroke="#0284C7" stroke-width="1.45"/>
+          <text x="500" y="87.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#035388">Pr 100% ✓</text>
 
-          <!-- Row 3: ★ Ours · Mode B (V39 GPU) · TR 0.3232 -> 342.6, Seed 0.1542 -> 255.5, Pr 90% PASS -->
-          <use href="#evo-star" x="14" y="114" transform="translate(14,114) scale(0.9) translate(-14,-114)"/>
-          <text x="170" y="118.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.1" fill="#154023">Ours · Mode B (V39)</text>
-          <path d="M176,104 H338.6 Q342.6,104 342.6,108 V120 Q342.6,124 338.6,124 H176 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.85"/>
-          <line x1="255.5" y1="114" x2="337.6" y2="114" stroke="#FDE88A" stroke-width="2.1"/>
-          <circle cx="255.5" cy="114" r="4.5" fill="#FFFFFF" stroke="#0F2E19" stroke-width="1.75"/>
-          <text x="348.5" y="118.5" class="val-halo-pine" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#154023">0.323</text>
-          <rect x="448" y="104.5" width="104" height="19.5" rx="4" fill="#FDE88A" stroke="#1B4D2B" stroke-width="1.65"/>
-          <text x="500" y="118.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.0" fill="#154023">Pr 90% ✓</text>
+          <!-- Row 3: Chronos-2 ActionMasked (NEW Causal FM) · TR 0.3528 -> 357.9, Tr/HO Pr 100% PASS -->
+          <text x="170" y="118.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.9" fill="#035388">Chronos-2 ActionMask <tspan font-weight="400" font-size="10.2">(FM)</tspan></text>
+          <path d="M176,104 H353.9 Q357.9,104 357.9,108 V120 Q357.9,124 353.9,124 H176 Z" fill="#0284C7" stroke="#035388" stroke-width="1.45"/>
+          <text x="364.0" y="118.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#035388">0.353</text>
+          <rect x="448" y="104.5" width="104" height="19.5" rx="4" fill="#DFF4FF" stroke="#0284C7" stroke-width="1.45"/>
+          <text x="500" y="118.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#035388">Pr 100% ✓</text>
 
-          <!-- Row 4: Online Control Ridge · TR 0.3195 -> 340.7, Pr 68% FAIL -->
-          <text x="170" y="149.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#7D3F1E">Online Control Ridge</text>
-          <path d="M176,135 H336.7 Q340.7,135 340.7,139 V151 Q340.7,155 336.7,155 H176 Z" fill="url(#hatch-terra)" stroke="#9C5735" stroke-width="1.35" stroke-dasharray="4 2"/>
-          <text x="346.5" y="149.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#7D3F1E">0.320</text>
-          <rect x="448" y="135.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="149.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">Pr 68% ✕</text>
+          <!-- Row 4: ★ Ours · Mode B (V39 GPU) · TR 0.3232 -> 342.6, Seed 0.1542 -> 255.5, Pr 90% PASS -->
+          <use href="#evo-star" x="14" y="145" transform="translate(14,145) scale(0.9) translate(-14,-145)"/>
+          <text x="170" y="149.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.1" fill="#154023">Ours · Mode B (V39)</text>
+          <path d="M176,135 H338.6 Q342.6,135 342.6,139 V151 Q342.6,155 338.6,155 H176 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.85"/>
+          <line x1="255.5" y1="145" x2="337.6" y2="145" stroke="#FDE88A" stroke-width="2.1"/>
+          <circle cx="255.5" cy="145" r="4.5" fill="#FFFFFF" stroke="#0F2E19" stroke-width="1.75"/>
+          <text x="348.5" y="149.5" class="val-halo-pine" font-family="Menlo, monospace" font-weight="700" font-size="13.6" fill="#154023">0.323</text>
+          <rect x="448" y="135.5" width="104" height="19.5" rx="4" fill="#FDE88A" stroke="#1B4D2B" stroke-width="1.65"/>
+          <text x="500" y="149.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">Pr 90% ✓</text>
 
-          <!-- Row 5: TimesFM-2.5 XReg · TR 0.3173 -> 339.6, Pr 57% FAIL -->
-          <text x="170" y="180.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#183D61">TimesFM-2.5 XReg</text>
-          <path d="M176,166 H335.6 Q339.6,166 339.6,170 V182 Q339.6,186 335.6,186 H176 Z" fill="url(#hatch-navy)" stroke="#2A5885" stroke-width="1.35" stroke-dasharray="4 2"/>
-          <text x="345.5" y="180.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#183D61">0.317</text>
-          <rect x="448" y="166.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="180.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">Pr 57% ✕</text>
+          <!-- Row 5: Online Control Ridge (TTA) · TR 0.3195 -> 340.7, Tr 73% ✓ / HO 67% ✕ -->
+          <text x="170" y="180.5" text-anchor="end" font-family="Georgia, serif" font-size="12.6" fill="#7D3F1E">Online Ctrl Ridge <tspan font-size="10.8" fill="#7A6A5F">(TTA)</tspan></text>
+          <path d="M176,166 H336.7 Q340.7,166 340.7,170 V182 Q340.7,186 336.7,186 H176 Z" fill="#C4744A" stroke="#7D3F1E" stroke-width="1.35" stroke-dasharray="4 2"/>
+          <text x="346.5" y="180.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#7D3F1E">0.320</text>
+          <rect x="448" y="166.5" width="104" height="19.5" rx="4" fill="#FDF3D8" stroke="#B86D14" stroke-width="1.3"/>
+          <text x="500" y="180.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.3" fill="#8A4E0A">Tr 73%·HO✕</text>
 
-          <!-- Row 6: TiRex-2 Multivar · TR 0.3018 -> 331.6, Pr 64% FAIL -->
-          <text x="170" y="211.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#183D61">TiRex-2 Multivar</text>
+          <!-- Row 6: TiRex-2 Multivar · TR 0.3018 -> 331.6, Tr task-avg 69.2% FAIL (HO 78%) -->
+          <text x="170" y="211.5" text-anchor="end" font-family="Georgia, serif" font-size="13.2" fill="#183D61">TiRex-2 Multivar</text>
           <path d="M176,197 H327.6 Q331.6,197 331.6,201 V213 Q331.6,217 327.6,217 H176 Z" fill="url(#hatch-navy)" stroke="#2A5885" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="337.5" y="211.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#183D61">0.302</text>
           <rect x="448" y="197.5" width="104" height="19.5" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
-          <text x="500" y="211.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#9E252E">Pr 64% ✕</text>
+          <text x="500" y="211.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#9E252E">Pr 69% ✕</text>
 
-          <!-- Row 7: Online CatBoost (Ext GF #1 TTA) · TR 0.2830 -> 321.9, Pr 74% PASS -->
-          <text x="170" y="242.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.3" fill="#7D3F1E">Online CatBoost <tspan font-weight="400" font-size="11.4">(GF TTA)</tspan></text>
-          <path d="M176,228 H317.9 Q321.9,228 321.9,232 V244 Q321.9,248 317.9,248 H176 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.45"/>
+          <!-- Row 7: Online CatBoost (TTA) · TR 0.2830 -> 321.9, Tr 75% ✓ / HO 59% ✕ -->
+          <text x="170" y="242.5" text-anchor="end" font-family="Georgia, serif" font-size="12.7" fill="#7D3F1E">Online CatBoost <tspan font-size="10.8" fill="#7A6A5F">(TTA)</tspan></text>
+          <path d="M176,228 H317.9 Q321.9,228 321.9,232 V244 Q321.9,248 317.9,248 H176 Z" fill="#C4744A" stroke="#7D3F1E" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="328" y="242.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#7D3F1E">0.283</text>
-          <rect x="448" y="228.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="500" y="242.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">Pr 74% ✓</text>
+          <rect x="448" y="228.5" width="104" height="19.5" rx="4" fill="#FDF3D8" stroke="#B86D14" stroke-width="1.3"/>
+          <text x="500" y="242.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.3" fill="#8A4E0A">Tr 75%·HO✕</text>
 
           <!-- Row 8: ★ Ours · Mode A (V39 CPU 10/10) · TR 0.2654 -> 312.8, Seed 0.1610 -> 259.0, Pr 83% PASS -->
           <use href="#evo-star" x="14" y="269" transform="translate(14,269) scale(0.88) translate(-14,-269)"/>
@@ -332,21 +332,21 @@
           <rect x="448" y="259.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.65"/>
           <text x="500" y="273.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">Pr 83% ✓</text>
 
-          <!-- Row 9: Control Ridge (GF Static) · TR 0.2530 -> 306.5, Pr 70% PASS -->
-          <text x="170" y="304.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.3" fill="#485224">Control Ridge <tspan font-weight="400" font-size="11.4">(GF Static)</tspan></text>
-          <path d="M176,290 H302.5 Q306.5,290 306.5,294 V306 Q306.5,310 302.5,310 H176 Z" fill="#6B773C" stroke="#485224" stroke-width="1.45"/>
+          <!-- Row 9: Control Ridge (Static) · TR 0.2530 -> 306.5, Tr 71% ✓ / HO 67% ✕ -->
+          <text x="170" y="304.5" text-anchor="end" font-family="Georgia, serif" font-size="13.0" fill="#485224">Control Ridge <tspan font-size="11.0">(Static)</tspan></text>
+          <path d="M176,290 H302.5 Q306.5,290 306.5,294 V306 Q306.5,310 302.5,310 H176 Z" fill="#8D9860" stroke="#485224" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="312.5" y="304.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#485224">0.253</text>
-          <rect x="448" y="290.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="500" y="304.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">Pr 70% ✓</text>
+          <rect x="448" y="290.5" width="104" height="19.5" rx="4" fill="#FDF3D8" stroke="#B86D14" stroke-width="1.3"/>
+          <text x="500" y="304.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.3" fill="#8A4E0A">Tr 71%·HO✕</text>
 
-          <!-- Row 10: TabM Control (GF GPU) · TR 0.2510 -> 305.4, Pr 76% PASS -->
-          <text x="170" y="335.5" text-anchor="end" font-family="Georgia, serif" font-size="13.3" fill="#49334D">TabM Control <tspan font-size="11.4">(GF GPU)</tspan></text>
-          <path d="M176,321 H301.4 Q305.4,321 305.4,325 V337 Q305.4,341 301.4,341 H176 Z" fill="#7A4C72" stroke="#49334D" stroke-width="1.45"/>
+          <!-- Row 10: TabM Control (GPU) · TR 0.2510 -> 305.4, Tr 76% ✓ / HO Sonoma 47% ✕ -->
+          <text x="170" y="335.5" text-anchor="end" font-family="Georgia, serif" font-size="13.0" fill="#49334D">TabM Control <tspan font-size="11.0">(GPU)</tspan></text>
+          <path d="M176,321 H301.4 Q305.4,321 305.4,325 V337 Q305.4,341 301.4,341 H176 Z" fill="#9A7294" stroke="#49334D" stroke-width="1.35" stroke-dasharray="4 2"/>
           <text x="311.5" y="335.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#49334D">0.251</text>
-          <rect x="448" y="321.5" width="104" height="19.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="500" y="335.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#154023">Pr 76% ✓</text>
+          <rect x="448" y="321.5" width="104" height="19.5" rx="4" fill="#FDF3D8" stroke="#B86D14" stroke-width="1.3"/>
+          <text x="500" y="335.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.3" fill="#8A4E0A">Tr 76%·HO✕</text>
 
-          <!-- Row 11: Expert (Eq.) · TR 0.2346 -> 297.0, Pr 100% PASS -->
+          <!-- Row 11: Expert (Eq.) · TR 0.2346 -> 297.0, Tr/HO Pr 100% PASS -->
           <text x="170" y="366.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#785715">Expert (Eq.)</text>
           <path d="M176,352 H293.0 Q297.0,352 297.0,356 V368 Q297.0,372 293.0,372 H176 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.5"/>
           <text x="303" y="366.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.2" fill="#785715">0.235</text>
@@ -371,9 +371,9 @@
 
           <!-- Takeaway Banner -->
           <rect x="8" y="444" width="544" height="63" rx="6" fill="#E5EFF9" stroke="#1F4E79" stroke-width="1.55"/>
-          <text x="280" y="464.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#183D61">2/2 Holdouts PASS ✓: Mode A CPU <tspan font-family="Menlo, monospace" fill="#154023">0.308</tspan> &amp; Mode B GPU <tspan font-family="Menlo, monospace" fill="#154023">0.293</tspan></text>
-          <text x="280" y="484" text-anchor="middle" font-family="Georgia, serif" font-size="12.3" fill="#1E2A26"><tspan font-weight="700" fill="#154023">Mode A HO 0.308</tspan> (+0.110) Beats Mode B (<tspan font-family="Menlo, monospace">0.293</tspan>) &amp; #1 Ext GF (<tspan font-family="Menlo, monospace">0.304</tspan>)!</text>
-          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="10.0" fill="#4A5550">4/4 V39 Holdouts PASS ✓ · Mode B Tr 0.323 (All-10 0.317) · 0/9 FMs pass · 0% viol</text>
+          <text x="280" y="464.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.5" fill="#183D61">2/2 Holdouts PASS ✓: Mode A CPU <tspan font-family="Menlo, monospace" fill="#154023">0.308</tspan> &amp; Mode B GPU <tspan font-family="Menlo, monospace" fill="#154023">0.293</tspan></text>
+          <text x="280" y="484" text-anchor="middle" font-family="Georgia, serif" font-size="12.0" fill="#1E2A26">Beats <tspan font-weight="700" fill="#154023">ALL 30 Existing Baselines Passing Both Splits (2/30 ✓)</tspan></text>
+          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="9.7" fill="#4A5550">New Causal ActionMask FM (0.390/0.353 ✓) pins +0.067 Mode B broker gap · 0% viol</text>
         </svg>
       </div>
     </div>
@@ -439,32 +439,33 @@
 
     <!-- Visual Legend Card -->
     <div class="stage stage-paper" style="gap:5px; padding:6px 9px;">
-      <div class="banner banner-plum">Visual Key &amp; Gate Rule</div>
+      <div class="banner banner-plum">Visual Key &amp; Exact Gate Policy</div>
       <div class="plot-frame" style="padding:7px 9px; justify-content:space-between;">
         <svg width="365" height="92" viewBox="0 0 365 92" style="display:block; width:100%; height:100%;">
           <!-- Row 1: Ours -->
           <rect x="2" y="3" width="22" height="12" rx="2.5" fill="#1C542F" stroke="#0F2E19" stroke-width="1.4"/>
           <use href="#evo-star" x="13" y="9" transform="translate(13,9) scale(0.62) translate(-13,-9)"/>
-          <text x="30" y="13" font-family="Georgia, serif" font-weight="700" font-size="12.3" fill="#154023">Track IV · Ours (Self-Evolved, Gate-Feasible ✓)</text>
+          <text x="30" y="13" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#154023">Track IV · Ours (Self-Evolved, Tr+HO Feasible ✓)</text>
 
-          <!-- Row 2: Solid External Gate-Feasible -->
-          <rect x="2" y="21" width="10" height="12" rx="2" fill="#6B773C" stroke="#485224" stroke-width="1.1"/>
-          <rect x="14" y="21" width="10" height="12" rx="2" fill="#7A4C72" stroke="#49334D" stroke-width="1.1"/>
-          <text x="30" y="31" font-family="Georgia, serif" font-size="12.2" fill="#1E2A26"><tspan font-weight="700">Solid Bar</tspan> = External Gate-Feasible (✓)</text>
+          <!-- Row 2: Solid External + Causal FM -->
+          <rect x="2" y="21" width="7" height="12" rx="1.5" fill="#6B773C" stroke="#485224" stroke-width="1.0"/>
+          <rect x="10" y="21" width="7" height="12" rx="1.5" fill="#7A4C72" stroke="#49334D" stroke-width="1.0"/>
+          <rect x="18" y="21" width="7" height="12" rx="1.5" fill="#0284C7" stroke="#035388" stroke-width="1.0"/>
+          <text x="30" y="31" font-family="Georgia, serif" font-size="11.6" fill="#1E2A26"><tspan font-weight="700">Solid</tspan> = Tr+HO ✓ (<tspan fill="#035388" font-weight="700">Blue</tspan> = Causal ActionMask FM)</text>
 
-          <!-- Row 3: Hatched Infeasible -->
+          <!-- Row 3: Hatched Infeasible + Amber HO fail -->
           <rect x="2" y="39" width="10" height="12" rx="2" fill="url(#hatch-navy)" stroke="#2A5885" stroke-width="1.1" stroke-dasharray="2.5 1.5"/>
-          <rect x="14" y="39" width="10" height="12" rx="2" fill="url(#hatch-terra)" stroke="#9C5735" stroke-width="1.1" stroke-dasharray="2.5 1.5"/>
-          <text x="30" y="49" font-family="Georgia, serif" font-size="12.2" fill="#9E252E"><tspan font-weight="700">Hatched</tspan> = Gate-Infeasible (✕ Probes/AC &lt; 70%)</text>
+          <rect x="14" y="39" width="10" height="12" rx="2" fill="#FDF3D8" stroke="#B86D14" stroke-width="1.2"/>
+          <text x="30" y="49" font-family="Georgia, serif" font-size="11.4" fill="#9E252E"><tspan font-weight="700">Hatched</tspan> = Fail ✕ · <tspan fill="#8A4E0A" font-weight="700">Amber (HO✕)</tspan> = Fails Holdout</text>
 
           <!-- Row 4: Gen-0 dot + Expert line -->
           <circle cx="13" cy="65" r="4.0" fill="#FFFFFF" stroke="#0F2E19" stroke-width="1.5"/>
-          <text x="24" y="69" font-family="Georgia, serif" font-size="12.0" fill="#1E2A26">Gen-0 Seed start</text>
+          <text x="24" y="69" font-family="Georgia, serif" font-size="11.8" fill="#1E2A26">Gen-0 Seed start</text>
           <line x1="154" y1="59" x2="154" y2="72" stroke="#99721B" stroke-width="2" stroke-dasharray="3.5 2"/>
-          <text x="163" y="69" font-family="Georgia, serif" font-size="12.0" fill="#785715">Expert (Eq.) ref line</text>
+          <text x="163" y="69" font-family="Georgia, serif" font-size="11.8" fill="#785715">Expert (Eq.) ref line</text>
 
           <!-- Row 5: Gate Rule -->
-          <text x="2" y="87" font-family="Menlo, monospace" font-size="9.9" fill="#5A635D">Gate: Probes ≥ 70% · Active Ctrl ≥ 70% · Viol ≤ 5%</text>
+          <text x="2" y="87" font-family="Menlo, monospace" font-size="9.4" fill="#5A635D">Exact Gate: Pr≥70% · AC≥70% · Grp≥50% · ≤1800s</text>
         </svg>
       </div>
     </div>

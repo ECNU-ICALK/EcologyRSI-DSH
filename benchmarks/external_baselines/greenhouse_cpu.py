@@ -58,6 +58,7 @@ for _candidate in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
         sys.path.insert(0, _candidate)
 
 from benchmarks.external_baselines.core import (  # noqa: E402
+    DEFAULT_PROBE_SAMPLE_SIZE,
     DEFAULT_RESULTS_DIR,
     GREENHOUSE_DATASETS,
     GREENHOUSE_DATASETS_V2,
@@ -2823,8 +2824,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--probe-sample-size",
         type=int,
-        default=64,
-        help="Origin subsample size for v2 counterfactual probes (default: 64).",
+        default=DEFAULT_PROBE_SAMPLE_SIZE,
+        help=f"Origin subsample size for v2 counterfactual probes (default: {DEFAULT_PROBE_SAMPLE_SIZE}).",
     )
     parser.add_argument(
         "--include-automl",

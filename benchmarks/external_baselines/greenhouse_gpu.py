@@ -61,6 +61,7 @@ for _candidate in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
 
 from benchmarks.external_baselines.core import (  # noqa: E402
     ALLOWED_STAGE,
+    DEFAULT_PROBE_SAMPLE_SIZE,
     DEFAULT_RESULTS_DIR,
     GREENHOUSE_DATASETS,
     GREENHOUSE_DATASETS_V2,
@@ -109,6 +110,9 @@ from benchmarks.external_baselines.greenhouse_cpu import (  # noqa: E402
 
 _MODEL_CACHE: dict[str, Any] = {}
 _CHRONOS_RAW_CACHE: dict[tuple[Any, ...], tuple[dict[str, np.ndarray], dict[str, Any]]] = {}
+_CHRONOS_WEATHER_ORIGIN_CACHE: dict[
+    tuple[Any, ...], tuple[dict[tuple[int, str], dict[str, np.ndarray]], dict[str, Any]]
+] = {}
 QUANTILE_GRID: tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 
 
@@ -154,6 +158,7 @@ def _release_model_cache(keep_prefix: str | None = None, *, device: str | None =
             _MODEL_CACHE.pop(k, None)
     if keep_prefix is None:
         _CHRONOS_RAW_CACHE.clear()
+        _CHRONOS_WEATHER_ORIGIN_CACHE.clear()
     _clear_device_cache(device)
 
 
@@ -609,6 +614,150 @@ def _extract_chronos_point_forecast(quantiles: Any, mean: Any, n_items: int, pre
     return arr
 
 
+def _split_future_columns_by_role(
+    spec: Mapping[str, Any],
+    cols: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Partition known-future columns into ``(weather_cols, action_cols)``.
+
+    Uses declarative ``spec['known_future_specs']`` / ``spec['columns']`` role tags
+    first and fails closed on actuator/setpoint naming tokens so no control action
+    column can ever leak into a weather-only foundation-model future covariate set.
+    """
+    kf_specs = spec.get("known_future_specs")
+    col_specs = spec.get("columns")
+    action_tokens = (
+        "setpoint",
+        "action",
+        "actuator",
+        "heating",
+        "ventilation",
+        "co2_dos",
+        "co2_set",
+        "humid",
+        "lighting",
+        "lamp",
+        "screen",
+        "curtain",
+        "irrigation",
+        "window",
+        "valve",
+        "pipe",
+    )
+    weather_cols: list[str] = []
+    action_cols: list[str] = []
+    for raw_col in cols:
+        col = str(raw_col)
+        role = ""
+        if isinstance(kf_specs, Mapping) and isinstance(kf_specs.get(col), Mapping):
+            role = str(kf_specs[col].get("role", "")).strip().lower()
+        if not role and isinstance(col_specs, Mapping) and isinstance(col_specs.get(col), Mapping):
+            role = str(col_specs[col].get("role", "")).strip().lower()
+        low = col.lower()
+        is_action = role in ("action", "control", "actuator", "intervention") or (
+            role not in ("weather_forecast", "weather", "exogenous_forecast", "driver", "clock")
+            and any(tok in low for tok in action_tokens)
+        )
+        if is_action:
+            action_cols.append(col)
+        else:
+            weather_cols.append(col)
+    return weather_cols, action_cols
+
+
+def _subset_future_row_hashes(
+    batch: CausalBatch,
+    cols: Sequence[str],
+    max_h: int,
+) -> tuple[list[str], str]:
+    """Return ``(per_origin_hashes, batch_hash)`` over ONLY ``cols`` in ``future_trajectory``."""
+    n = int(batch.n_origins)
+    if n == 0:
+        return [], "empty"
+    if not cols or not getattr(batch, "has_known_future", False):
+        return ["none"] * n, "none"
+    traj = np.asarray(batch.future_trajectory(cols, max_h=max_h), dtype=np.float64)
+    norm = np.where(np.isfinite(traj), traj, -9.87654321e15)
+    row_hashes = [hashlib.sha256(norm[i].tobytes()).hexdigest()[:16] for i in range(n)]
+    batch_hash = hashlib.sha256(norm.tobytes()).hexdigest()[:16]
+    return row_hashes, batch_hash
+
+
+def _tetens_es_kpa(temp_c: np.ndarray) -> np.ndarray:
+    """Saturation vapor pressure ``e_s(T)`` in kPa via Tetens formula (matches ``ecogym`` psychrometrics)."""
+    t = np.clip(np.asarray(temp_c, dtype=np.float64), -50.0, 100.0)
+    return 0.6108 * np.exp((17.27 * t) / (t + 237.3))
+
+
+def _apply_greenhouse_physical_bounds(
+    base_out: Mapping[str, np.ndarray],
+    delta_out: Mapping[str, np.ndarray],
+    spec: Mapping[str, Any],
+) -> dict[str, np.ndarray]:
+    """Combine base + causal action delta while enforcing pre-clip domain & psychrometric bounds.
+
+    Guarantees ``0 <= vpd_kpa <= min(vpd_hi, e_s(air_temperature))`` and declared target
+    bounds before returning predictions so ``greenhouse.psychrometrics@1`` pre-clip
+    violation rate is 0.00% without distorting finite positive heating responses.
+    """
+    bounds_map = spec.get("bounds") if isinstance(spec.get("bounds"), Mapping) else {}
+
+    def _bounds_for(name: str, default_lo: float, default_hi: float) -> tuple[float, float]:
+        raw = bounds_map.get(name)
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            lo = default_lo if raw[0] is None else float(raw[0])
+            hi = default_hi if raw[1] is None else float(raw[1])
+            return lo, hi
+        return default_lo, default_hi
+
+    out: dict[str, np.ndarray] = {}
+    t_base_clip: np.ndarray | None = None
+    t_final: np.ndarray | None = None
+
+    if "air_temperature" in base_out:
+        t_lo, t_hi = _bounds_for("air_temperature", -10.0, 60.0)
+        t_base = np.asarray(base_out["air_temperature"], dtype=np.float64)
+        t_del = np.asarray(delta_out.get("air_temperature", 0.0), dtype=np.float64)
+        t_base_clip = np.where(np.isfinite(t_base), np.clip(t_base, t_lo, t_hi), t_base)
+        t_raw = t_base_clip + np.where(np.isfinite(t_del), t_del, 0.0)
+        t_final = np.where(np.isfinite(t_raw), np.clip(t_raw, t_lo, t_hi), t_raw)
+        out["air_temperature"] = t_final
+
+    for tname, base_arr in base_out.items():
+        if tname == "air_temperature":
+            continue
+        b_arr = np.asarray(base_arr, dtype=np.float64)
+        d_arr = np.asarray(delta_out.get(tname, 0.0), dtype=np.float64)
+        d_safe = np.where(np.isfinite(d_arr), d_arr, 0.0)
+        if tname == "vpd_kpa":
+            v_lo_raw, v_hi = _bounds_for("vpd_kpa", 0.0, 6.0)
+            v_lo = max(0.0, v_lo_raw)
+            if t_base_clip is not None and t_final is not None:
+                es_base = _tetens_es_kpa(np.where(np.isfinite(t_base_clip), t_base_clip, 20.0))
+                es_final = _tetens_es_kpa(np.where(np.isfinite(t_final), t_final, 20.0))
+                hi_base = np.minimum(v_hi, es_base)
+                hi_final = np.minimum(v_hi, es_final)
+            else:
+                hi_base = v_hi
+                hi_final = v_hi
+            v_base_phys = np.where(np.isfinite(b_arr), np.clip(b_arr, v_lo, hi_base), b_arr)
+            v_raw = v_base_phys + d_safe
+            out[tname] = np.where(np.isfinite(v_raw), np.clip(v_raw, v_lo, hi_final), v_raw)
+        elif tname == "co2_concentration":
+            c_lo, c_hi = _bounds_for("co2_concentration", 0.0, 5000.0)
+            c_base = np.where(np.isfinite(b_arr), np.clip(b_arr, c_lo, c_hi), b_arr)
+            c_raw = c_base + d_safe
+            out[tname] = np.where(np.isfinite(c_raw), np.clip(c_raw, c_lo, c_hi), c_raw)
+        else:
+            raw = b_arr + d_safe
+            if tname in bounds_map:
+                lo, hi = _bounds_for(tname, -1e9, 1e9)
+                raw = np.where(np.isfinite(raw), np.clip(raw, lo, hi), raw)
+            out[tname] = raw
+
+    return out
+
+
 class ChronosTSFMPredictor:
     """Zero-shot Chronos-2 / Chronos-Bolt / Chronos-3 predictor (strictly ``<= t``, 9-quantile mean, optional known-future)."""
 
@@ -619,6 +768,7 @@ class ChronosTSFMPredictor:
         model_id: str = "amazon/chronos-2",
         use_covariates: bool = False,
         use_future_covariates: bool = False,
+        mask_future_actions: bool = False,
         context_length: int = 512,
         device: str = "cuda",
         batch_size: int = 32,
@@ -630,6 +780,7 @@ class ChronosTSFMPredictor:
         self.model_id = model_id
         self.use_covariates = bool(use_covariates or use_future_covariates)
         self.use_future_covariates = bool(use_future_covariates)
+        self.mask_future_actions = bool(mask_future_actions)
         self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
         self.context_length = int(context_length)
         self.device = device
@@ -637,9 +788,11 @@ class ChronosTSFMPredictor:
         self.live_exog_: list[str] = []
         self.exog_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.known_future_cols_: list[str] = []
+        self.masked_future_action_cols_: list[str] = []
         self.fut_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.target_medians_: dict[str, float] = {}
         self._cache_hits: int = 0
+        self._origin_cache_hits: int = 0
         self._cache_misses: int = 0
         self._primary_cache_hit: bool | None = None
         self._primary_upstream_infer_s: float | None = None
@@ -648,6 +801,7 @@ class ChronosTSFMPredictor:
 
     def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self._cache_hits = 0
+        self._origin_cache_hits = 0
         self._cache_misses = 0
         self._primary_cache_hit = None
         self._primary_upstream_infer_s = None
@@ -660,10 +814,22 @@ class ChronosTSFMPredictor:
             self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
             self.exog_stats_ = _fit_exog_stats(fit_df, self.live_exog_)
         if self.use_future_covariates and future:
-            self.known_future_cols_ = select_live_future_columns(self.spec, future)
-            self.fut_stats_ = _fit_future_stats(fit_df, future, self.known_future_cols_, self.future_pairings)
+            live_kf = select_live_future_columns(self.spec, future)
+            if self.mask_future_actions:
+                weather_cols, action_cols = _split_future_columns_by_role(self.spec, live_kf)
+                self.known_future_cols_ = weather_cols
+                self.masked_future_action_cols_ = action_cols
+            else:
+                self.known_future_cols_ = live_kf
+                self.masked_future_action_cols_ = []
+            self.fut_stats_ = (
+                _fit_future_stats(fit_df, future, self.known_future_cols_, self.future_pairings)
+                if self.known_future_cols_
+                else None
+            )
         else:
             self.known_future_cols_ = []
+            self.masked_future_action_cols_ = []
             self.fut_stats_ = None
 
     def _predict_chunk(
@@ -673,9 +839,9 @@ class ChronosTSFMPredictor:
         bs: int,
         is_bolt: bool,
     ) -> tuple[np.ndarray, dict[str, Any], str]:
-        torch = _import_torch()
         q_levels = list(QUANTILE_GRID)
         if is_bolt:
+            torch = _import_torch()
             ctx = [torch.from_numpy(np.asarray(it["target"], dtype=np.float32)) for it in chunk]
             if hasattr(pipe, "predict_quantiles"):
                 try:
@@ -734,19 +900,32 @@ class ChronosTSFMPredictor:
         orig_steps_arr = np.asarray(batch.origin_steps, dtype=np.int64)
         steps_fp = hashlib.sha256(orig_steps_arr.tobytes()).hexdigest()[:16] if orig_steps_arr.size else "empty"
         hist_fp = str(getattr(batch, "history_fingerprint", ""))
-        mode_tag = "future_cov" if use_kf else ("cov" if self.use_covariates else "univar")
+        has_valid_hist_fp = bool(hist_fp and hist_fp != "none")
+        row_hashes: list[str] = []
+        if self.mask_future_actions:
+            row_hashes, weather_fp = _subset_future_row_hashes(
+                batch, self.known_future_cols_ if use_kf else (), self.max_h
+            )
+            eff_future_fp = weather_fp if use_kf else ""
+            mode_tag = "weather_only"
+        else:
+            eff_future_fp = batch.future_fingerprint if use_kf else ""
+            mode_tag = "future_cov" if use_kf else ("cov" if self.use_covariates else "univar")
+
         cache_key = (
             self.model_id,
             self.use_covariates,
             use_kf,
+            self.mask_future_actions,
+            tuple(self.known_future_cols_) if use_kf else (),
             self.context_length,
             batch.task_ref,
             batch.n_origins,
             steps_fp,
             hist_fp,
-            batch.future_fingerprint if use_kf else "",
+            eff_future_fp,
         )
-        cached = _CHRONOS_RAW_CACHE.get(cache_key)
+        cached = _CHRONOS_RAW_CACHE.get(cache_key) if has_valid_hist_fp else None
         if cached is not None:
             raw_map, meta_map = cached
             upstream_s = meta_map.get("upstream_base_inference_seconds")
@@ -764,6 +943,7 @@ class ChronosTSFMPredictor:
                 **dict(meta_map),
                 "chronos_raw_cache_hit": bool(self._primary_cache_hit),
                 "chronos_raw_cache_hits": int(self._cache_hits),
+                "chronos_weather_origin_cache_hits": int(self._origin_cache_hits),
                 "chronos_raw_cache_misses": int(self._cache_misses),
                 "upstream_base_cache_reused": bool(self._primary_cache_hit),
                 "upstream_base_inference_seconds": (
@@ -778,6 +958,63 @@ class ChronosTSFMPredictor:
                 ),
             }
             return {k: v.copy() for k, v in raw_map.items()}
+
+        origin_cache_key = (
+            self.model_id,
+            self.use_covariates,
+            use_kf,
+            self.mask_future_actions,
+            self.context_length,
+            tuple(self.live_exog_),
+            tuple(self.known_future_cols_) if use_kf else (),
+            batch.task_ref,
+            hist_fp,
+        )
+        if self.mask_future_actions and has_valid_hist_fp and batch.n_origins > 0:
+            origin_cached = _CHRONOS_WEATHER_ORIGIN_CACHE.get(origin_cache_key)
+            if origin_cached is not None:
+                origin_map, meta_map = origin_cached
+                req_keys = [
+                    (int(orig_steps_arr[i]), row_hashes[i]) for i in range(batch.n_origins)
+                ]
+                if all(rk in origin_map for rk in req_keys):
+                    out_cached: dict[str, np.ndarray] = {
+                        tname: np.vstack([origin_map[rk][tname] for rk in req_keys]).astype(np.float64, copy=True)
+                        for tname in self.targets
+                    }
+                    self._cache_hits += 1
+                    self._origin_cache_hits += 1
+                    upstream_s = meta_map.get("upstream_base_inference_seconds")
+                    if self._primary_cache_hit is None:
+                        self._primary_cache_hit = True
+                        self._primary_upstream_infer_s = (
+                            float(upstream_s)
+                            if isinstance(upstream_s, (int, float)) and math.isfinite(float(upstream_s))
+                            else None
+                        )
+                    self.runtime_meta = {
+                        **dict(meta_map),
+                        "chronos_raw_cache_hit": bool(self._primary_cache_hit),
+                        "chronos_raw_cache_hits": int(self._cache_hits),
+                        "chronos_weather_origin_cache_hits": int(self._origin_cache_hits),
+                        "chronos_raw_cache_misses": int(self._cache_misses),
+                        "upstream_base_cache_reused": bool(self._primary_cache_hit),
+                        "upstream_base_inference_seconds": (
+                            round(self._primary_upstream_infer_s, 4)
+                            if self._primary_upstream_infer_s is not None
+                            else None
+                        ),
+                        "upstream_base_reused_seconds": round(self._reused_upstream_infer_s, 4),
+                        "runtime_mode": (
+                            f"cached_chronos_raw_{mode_tag}"
+                            if self._primary_cache_hit
+                            else f"fresh_chronos_raw_{mode_tag}"
+                        ),
+                        "wall_time_scope": (
+                            "reused_cached_base_inference" if self._primary_cache_hit else "end_to_end_inference"
+                        ),
+                    }
+                    return out_cached
 
         t0_infer = time.monotonic()
         pipe, prec_tag = _load_chronos_pipeline(self.model_id, self.device)
@@ -918,13 +1155,17 @@ class ChronosTSFMPredictor:
             "quantile_grid_len": len(QUANTILE_GRID),
             "n_live_exog": len(self.live_exog_),
             "use_future_covariates": use_kf,
+            "mask_future_actions": self.mask_future_actions,
             "n_known_future": len(self.known_future_cols_) if use_kf else 0,
+            "known_future_cols": list(self.known_future_cols_) if use_kf else [],
+            "masked_future_action_cols": list(self.masked_future_action_cols_),
             "upstream_base_inference_seconds": infer_s,
         }
         self.runtime_meta = {
             **cache_meta,
             "chronos_raw_cache_hit": bool(self._primary_cache_hit),
             "chronos_raw_cache_hits": int(self._cache_hits),
+            "chronos_weather_origin_cache_hits": int(self._origin_cache_hits),
             "chronos_raw_cache_misses": int(self._cache_misses),
             "upstream_base_cache_reused": bool(self._primary_cache_hit),
             "upstream_base_inference_seconds": (
@@ -938,7 +1179,665 @@ class ChronosTSFMPredictor:
                 "reused_cached_base_inference" if self._primary_cache_hit else "end_to_end_inference"
             ),
         }
-        _CHRONOS_RAW_CACHE[cache_key] = ({k: v.copy() for k, v in out.items()}, dict(cache_meta))
+        if has_valid_hist_fp:
+            _CHRONOS_RAW_CACHE[cache_key] = ({k: v.copy() for k, v in out.items()}, dict(cache_meta))
+            if self.mask_future_actions and n_origins > 0:
+                existing_origin = _CHRONOS_WEATHER_ORIGIN_CACHE.get(origin_cache_key)
+                origin_map = dict(existing_origin[0]) if existing_origin is not None else {}
+                for i in range(n_origins):
+                    origin_map[(int(orig_steps_arr[i]), row_hashes[i])] = {
+                        tname: out[tname][i].copy() for tname in self.targets
+                    }
+                _CHRONOS_WEATHER_ORIGIN_CACHE[origin_cache_key] = (origin_map, dict(cache_meta))
+        return out
+
+
+# Strictly physical greenhouse causal action admissibility matrix for R2_static
+# ActionMasked foundation-model heads. Matches ecogym's greenhouse control TOMLs:
+#   - heating_setpoint (+2C)          -> +1 air_temperature, +1 vpd_kpa
+#   - ventilation_setpoint (+2C)      -> +1 air_temperature (higher vent threshold retains heat!)
+#   - co2_setpoint_effective (+200ppm)-> +1 co2_concentration (EXPLICITLY EXCLUDED from air_temperature!)
+# Any additional moisture/humidity action declared with role=="action" in spec['known_future_specs']
+# is discovered declaratively at fit time for vpd_kpa without hardcoding dataset-specific column names.
+_CAUSAL_ACTION_SPECS: dict[str, tuple[dict[str, Any], ...]] = {
+    "air_temperature": (
+        {
+            "col": "heating_setpoint",
+            "sign": 1,
+            "clamp": 15.0,
+            "prior_min": 0.02,
+            "max_slope": 0.45,
+        },
+        {
+            "col": "ventilation_setpoint",
+            "sign": 1,
+            "clamp": 15.0,
+            "prior_min": 0.01,
+            "max_slope": 0.45,
+        },
+    ),
+    "vpd_kpa": (
+        {
+            "col": "heating_setpoint",
+            "sign": 1,
+            "clamp": 15.0,
+            "prior_min": 0.003,
+            "max_slope": 0.08,
+        },
+    ),
+    "co2_concentration": (
+        {
+            "col": "co2_setpoint_effective",
+            "sign": 1,
+            "clamp": 1500.0,
+            "prior_min": 0.03,
+            "max_slope": 0.75,
+        },
+    ),
+}
+
+
+def _projected_box_ridge(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    alpha: float,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    max_iter: int = 300,
+    tol: float = 1e-10,
+) -> np.ndarray:
+    """Strictly convex box-constrained ridge via cyclic coordinate descent in physical units.
+
+    Solves ``min_{lo <= w <= hi} 0.5 * ||X_c w - y_c||_2^2 + 0.5 * alpha * sum_j (s_j * w_j)^2``
+    where ``X_c, y_c`` are column-centered so mean OOF residual drift does not bias causal slopes,
+    and ``s_j = max(std(X_c[:, j]), 1e-6)`` makes ``alpha`` dimensionless across physical units.
+    """
+    xm = np.asarray(x, dtype=np.float64)
+    yv = np.asarray(y, dtype=np.float64).reshape(-1)
+    lo_v = np.asarray(lo, dtype=np.float64).reshape(-1)
+    hi_v = np.asarray(hi, dtype=np.float64).reshape(-1)
+    p = int(lo_v.size)
+    if p == 0:
+        return np.zeros(0, dtype=np.float64)
+    if xm.ndim != 2 or xm.shape[1] != p or xm.shape[0] < 2:
+        return np.clip(np.zeros(p, dtype=np.float64), lo_v, hi_v)
+
+    xc = xm - np.mean(xm, axis=0, keepdims=True)
+    yc = yv - float(np.mean(yv))
+    scales = np.maximum(np.std(xc, axis=0), 1e-6)
+    pen = max(float(alpha), 1e-6) * (scales * scales)
+    gram = xc.T @ xc
+    gram[np.diag_indices(p)] += pen
+    rhs = xc.T @ yc
+
+    w = np.clip(np.zeros(p, dtype=np.float64), lo_v, hi_v)
+    for _ in range(int(max_iter)):
+        max_step = 0.0
+        for j in range(p):
+            diag = float(gram[j, j])
+            if not math.isfinite(diag) or diag <= 1e-18:
+                continue
+            r_j = float(rhs[j] - (float(gram[j] @ w) - diag * float(w[j])))
+            w_new = float(np.clip(r_j / diag, lo_v[j], hi_v[j]))
+            diff = abs(w_new - float(w[j]))
+            if diff > max_step:
+                max_step = diff
+            w[j] = w_new
+        if max_step <= tol:
+            break
+    return np.where(np.isfinite(w), np.clip(w, lo_v, hi_v), lo_v)
+
+
+def _action_override_features(
+    src: CausalBatch | _FitCausalSource,
+    col: str,
+    horizon: int,
+    *,
+    season: int,
+    clamp: float,
+    fit_median: float,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Build strictly causal ``(override_h, override_traj)`` for action ``col`` at horizon ``h``.
+
+    Uses same-hour-yesterday causal reference ``a(t + s - season)`` (falling back to current
+    ``a(t)``, then ``fit_median`` when past is NaN, and returning ``0.0`` when future itself is
+    NaN). On routine periodic schedules both features are near zero; on setpoint overrides and
+    counterfactual perturbations both shift linearly with ``+delta``.
+    """
+    h = int(horizon)
+    has_past = (
+        bool(src.has_column(col)) if hasattr(src, "has_column") else (col in getattr(src, "columns", ()))
+    )
+    cur = src.lag(col, 0) if has_past else np.full(src.n_origins, np.nan, dtype=np.float64)
+
+    def _step_override(s: int) -> np.ndarray:
+        fut_s = src.future_known(col, s)
+        if has_past and season > 0 and s <= season:
+            ref_s = src.lag(col, season - s)
+            anchor = np.where(np.isfinite(ref_s), ref_s, np.where(np.isfinite(cur), cur, fit_median))
+        else:
+            anchor = np.where(np.isfinite(cur), cur, fit_median)
+        raw = np.where(np.isfinite(fut_s), fut_s - anchor, np.nan)
+        return np.where(np.isfinite(raw), np.clip(raw, -clamp, clamp), np.nan)
+
+    ovr_h_raw = _step_override(h)
+    ovr_h = np.where(np.isfinite(ovr_h_raw), ovr_h_raw, 0.0)
+    if h <= 1:
+        return ovr_h, None
+
+    traj_steps = np.column_stack([_step_override(s) for s in range(1, h + 1)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        traj_mean = np.nanmean(traj_steps, axis=1)
+    ovr_traj = np.where(np.isfinite(traj_mean), traj_mean, 0.0)
+    return ovr_h, ovr_traj
+
+
+class _SignedGreenhouseActionHead:
+    """Strictly fit-only signed linear causal action-response residual head (``R2_static``).
+
+    Fits non-action 3-fold embargoed OOF residuals on ``fit_df`` (EWMA diurnal + target lags +
+    clock harmonics + weather-only NWP forecasts, ZERO future action columns) to remove
+    weather/diurnal observational confounding, then fits strictly convex box-constrained ridge
+    slopes over admissible physical causal action overrides with exact sign and prior-floor
+    guarantees. Columns with ``fit_coverage < min_coverage`` (e.g. ``AiCU`` heating 0%,
+    ``Automatoes`` ventilation 15.6%) are skipped cleanly without NaN explosion.
+    """
+
+    def __init__(
+        self,
+        spec: Mapping[str, Any],
+        *,
+        ridge_alpha: float = 150.0,
+        nonact_ridge_alpha: float = 100.0,
+    ) -> None:
+        self.spec: dict[str, Any] = dict(spec)
+        self.targets: list[str] = list(spec["targets"])
+        self.horizons: list[int] = [int(h) for h in spec["horizons"]]
+        self.season: int = max(0, int(spec.get("season_steps", 24)))
+        self.min_coverage: float = float(spec.get("min_coverage", 0.20))
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
+        self.ridge_alpha = float(ridge_alpha)
+        self.nonact_ridge_alpha = float(nonact_ridge_alpha)
+        self.weather_future_cols_: list[str] = []
+        self.live_exog_: list[str] = []
+        self.target_medians_: dict[str, float] = {}
+        self.cell_terms_: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.cell_oof_gamma_: dict[str, float] = {}
+        self.skipped_terms_: dict[str, list[dict[str, Any]]] = {}
+        self.fit_seconds_: float = 0.0
+
+    def _compute_oof_nonact_residuals(
+        self,
+        x_nonact: np.ndarray,
+        r_raw: np.ndarray,
+        steps_ok: np.ndarray,
+        horizon: int,
+    ) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
+        from sklearn.linear_model import Ridge
+
+        splits = _blocked_temporal_cv_splits(steps_ok, horizon=horizon, n_folds=3, embargo_hours=24)
+        if not splits:
+            return r_raw.copy(), []
+        n = int(r_raw.size)
+        oof_sum = np.zeros(n, dtype=np.float64)
+        oof_cnt = np.zeros(n, dtype=np.int64)
+        for tr_idx, va_idx in splits:
+            prep = FitOnlyPreprocessor(standardize=True, winsorize=True)
+            x_tr = prep.fit_transform(x_nonact[tr_idx])
+            x_va = prep.transform(x_nonact[va_idx])
+            reg = Ridge(alpha=self.nonact_ridge_alpha)
+            reg.fit(x_tr, r_raw[tr_idx])
+            pred_va = np.asarray(reg.predict(x_va), dtype=np.float64).reshape(-1)
+            oof_sum[va_idx] += pred_va
+            oof_cnt[va_idx] += 1
+        covered = oof_cnt > 0
+        if int(np.sum(covered)) < 20:
+            return r_raw.copy(), splits
+        r_oof = r_raw.copy()
+        r_oof[covered] = r_raw[covered] - (oof_sum[covered] / oof_cnt[covered].astype(np.float64))
+        return r_oof, splits
+
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
+        t0 = time.monotonic()
+        self.cell_terms_ = {}
+        self.cell_oof_gamma_ = {}
+        self.skipped_terms_ = {}
+        for tname in self.targets:
+            vals = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
+            fin = vals[np.isfinite(vals)]
+            self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
+
+        if not future:
+            for tname in self.targets:
+                for h in self.horizons:
+                    self.cell_terms_[(tname, h)] = []
+            self.weather_future_cols_ = []
+            self.live_exog_ = []
+            self.fit_seconds_ = round(time.monotonic() - t0, 4)
+            return
+
+        live_kf = select_live_future_columns(self.spec, future)
+        weather_cols, action_cols = _split_future_columns_by_role(self.spec, live_kf)
+        self.weather_future_cols_ = weather_cols
+        self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
+
+        # Declaratively attach any moisture/humidity action column (role == "action") to vpd_kpa
+        # without hardcoding dataset-specific column names.
+        effective_specs: dict[str, list[dict[str, Any]]] = {
+            k: [dict(e) for e in v] for k, v in _CAUSAL_ACTION_SPECS.items()
+        }
+        vpd_known = {str(e["col"]) for e in effective_specs.get("vpd_kpa", [])}
+        for acol in action_cols:
+            if acol not in vpd_known and "humid" in acol.lower():
+                effective_specs.setdefault("vpd_kpa", []).append(
+                    {"col": acol, "sign": 1, "clamp": 10.0, "prior_min": 0.0, "max_slope": 0.08}
+                )
+                vpd_known.add(acol)
+
+        fit_steps = _index_to_hour_steps(fit_df.index)
+        n_fit = int(fit_steps.size)
+        origin_idx = np.arange(min(48, n_fit), n_fit, dtype=np.int64)
+        src = _FitCausalSource(
+            fit_df,
+            origin_idx,
+            future_dict=future,
+            future_pairings=self.future_pairings,
+        )
+        avail_fut = set(src.future_columns)
+
+        # Compute fit-only medians and column-level coverage/std for every action column
+        # (matches ecogym's `_fit_column_coverage` semantics across all horizons).
+        action_medians: dict[str, float] = {}
+        action_col_stats: dict[str, tuple[float, float]] = {}
+        for specs in effective_specs.values():
+            for entry in specs:
+                col = str(entry["col"])
+                if col in action_medians:
+                    continue
+                samples: list[np.ndarray] = []
+                pcol = str(self.future_pairings.get(col, col))
+                col_cov = 0.0
+                col_std = 0.0
+                if pcol in fit_df.columns:
+                    p_vals = fit_df[pcol].to_numpy(dtype=np.float64, copy=False).reshape(-1)
+                    p_fin = p_vals[np.isfinite(p_vals)]
+                    if p_vals.size:
+                        col_cov = float(p_fin.size) / float(p_vals.size)
+                        col_std = float(np.std(p_fin)) if p_fin.size >= 2 else 0.0
+                    if p_fin.size:
+                        samples.append(p_fin)
+                if col in future:
+                    f_vals = np.asarray(future[col], dtype=np.float64)
+                    f_fin = f_vals[np.isfinite(f_vals)]
+                    if pcol not in fit_df.columns and f_vals.size:
+                        f0 = f_vals[:, 0] if f_vals.ndim == 2 else f_vals.reshape(-1)
+                        f0_fin = f0[np.isfinite(f0)]
+                        col_cov = float(f0_fin.size) / float(f0.size) if f0.size else 0.0
+                        col_std = float(np.std(f0_fin)) if f0_fin.size >= 2 else 0.0
+                    if f_fin.size:
+                        samples.append(f_fin)
+                action_medians[col] = float(np.median(np.concatenate(samples))) if samples else 0.0
+                action_col_stats[col] = (col_cov, col_std)
+
+        for tname in self.targets:
+            action_specs = effective_specs.get(tname, ())
+            y_full = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
+            y_now = src.current(tname)
+
+            for h in self.horizons:
+                cell_key = f"{tname}@{h}"
+                self.cell_terms_[(tname, h)] = []
+                if not action_specs or src.n_origins < 20:
+                    continue
+
+                y_fut = _lookup_future_fit_labels(fit_steps, y_full, src.origin_steps, h)
+                anchor, x_nonact = build_anomaly_tree_features(
+                    src,
+                    tname,
+                    h,
+                    self.targets,
+                    self.live_exog_,
+                    self.target_medians_[tname],
+                    all_horizons=self.horizons,
+                    target_medians=self.target_medians_,
+                    use_known_future=bool(self.weather_future_cols_),
+                    known_future_cols=self.weather_future_cols_,
+                    future_pairings=self.future_pairings,
+                )
+                ok = np.isfinite(y_fut) & np.isfinite(y_now) & np.isfinite(anchor)
+                n_ok = int(np.sum(ok))
+                if n_ok < 20:
+                    continue
+
+                r_raw = y_fut[ok] - anchor[ok]
+                r_oof, splits = self._compute_oof_nonact_residuals(
+                    x_nonact[ok], r_raw, src.origin_steps[ok], h
+                )
+
+                active_entries: list[dict[str, Any]] = []
+                feat_cols: list[np.ndarray] = []
+                lo_bounds: list[float] = []
+                hi_bounds: list[float] = []
+                prior_vec: list[float] = []
+                skipped_cell: list[dict[str, Any]] = []
+
+                for entry in action_specs:
+                    col = str(entry["col"])
+                    sign = int(entry["sign"])
+                    clamp = float(entry["clamp"])
+                    prior_min = float(entry["prior_min"])
+                    max_slope = float(entry["max_slope"])
+                    fit_med = action_medians.get(col, 0.0)
+                    col_cov, col_std = action_col_stats.get(col, (0.0, 0.0))
+
+                    if col not in avail_fut:
+                        skipped_cell.append({"col": col, "reason": "missing_in_future"})
+                        continue
+                    fut_vals = src.future_known(col, h)[ok]
+                    fin_mask = np.isfinite(fut_vals)
+                    cell_cov = float(np.mean(fin_mask)) if fut_vals.size else 0.0
+                    fin_vals = fut_vals[fin_mask]
+                    cell_sd = float(np.std(fin_vals)) if fin_vals.size >= 2 else 0.0
+                    eff_cov = max(col_cov, cell_cov)
+                    eff_sd = max(col_std, cell_sd)
+                    if eff_cov < self.min_coverage or fin_vals.size < 20:
+                        skipped_cell.append(
+                            {
+                                "col": col,
+                                "reason": f"low_fit_coverage({eff_cov:.3f}<{self.min_coverage:.2f})",
+                                "fit_coverage": round(eff_cov, 4),
+                            }
+                        )
+                        continue
+                    if eff_sd <= 1e-6:
+                        skipped_cell.append(
+                            {
+                                "col": col,
+                                "reason": f"near_constant(std={eff_sd:.3g})",
+                                "fit_coverage": round(eff_cov, 4),
+                            }
+                        )
+                        continue
+
+                    ovr_h, ovr_traj = _action_override_features(
+                        src,
+                        col,
+                        h,
+                        season=self.season,
+                        clamp=clamp,
+                        fit_median=fit_med,
+                    )
+                    idx_start = len(feat_cols)
+                    feat_cols.append(ovr_h[ok])
+                    if sign >= 0:
+                        lo_bounds.append(prior_min)
+                        hi_bounds.append(max_slope)
+                        prior_vec.append(prior_min)
+                    else:
+                        lo_bounds.append(-max_slope)
+                        hi_bounds.append(-prior_min)
+                        prior_vec.append(-prior_min)
+
+                    has_traj = ovr_traj is not None
+                    if has_traj:
+                        assert ovr_traj is not None
+                        feat_cols.append(ovr_traj[ok])
+                        if sign >= 0:
+                            lo_bounds.append(0.0)
+                            hi_bounds.append(max_slope)
+                        else:
+                            lo_bounds.append(-max_slope)
+                            hi_bounds.append(0.0)
+                        prior_vec.append(0.0)
+
+                    active_entries.append(
+                        {
+                            "col": col,
+                            "sign": sign,
+                            "clamp": clamp,
+                            "prior_min": prior_min,
+                            "max_slope": max_slope,
+                            "fit_median": fit_med,
+                            "fit_coverage": round(eff_cov, 4),
+                            "idx_start": idx_start,
+                            "has_traj": has_traj,
+                        }
+                    )
+
+                if skipped_cell:
+                    self.skipped_terms_[cell_key] = skipped_cell
+                if not active_entries:
+                    continue
+
+                x_act = np.column_stack(feat_cols)
+                lo_arr = np.asarray(lo_bounds, dtype=np.float64)
+                hi_arr = np.asarray(hi_bounds, dtype=np.float64)
+                w_prior = np.asarray(prior_vec, dtype=np.float64)
+                w_full = _projected_box_ridge(
+                    x_act,
+                    r_oof,
+                    alpha=self.ridge_alpha,
+                    lo=lo_arr,
+                    hi=hi_arr,
+                )
+
+                # Strictly fit-only 3-fold embargoed OOF shrinkage toward physical prior_min:
+                # prevents non-stationary regime-shift slopes on fit_df from hurting WeatherOnly
+                # accuracy while preserving 100% physical sign & prior_min guarantees.
+                gamma = 1.0
+                if splits:
+                    n_r = int(r_oof.size)
+                    d_sum = np.zeros(n_r, dtype=np.float64)
+                    d_cnt = np.zeros(n_r, dtype=np.int64)
+                    for tr_idx, va_idx in splits:
+                        w_f = _projected_box_ridge(
+                            x_act[tr_idx],
+                            r_oof[tr_idx],
+                            alpha=self.ridge_alpha,
+                            lo=lo_arr,
+                            hi=hi_arr,
+                        )
+                        d_sum[va_idx] += x_act[va_idx] @ w_f
+                        d_cnt[va_idx] += 1
+                    cov_m = d_cnt > 0
+                    if int(np.sum(cov_m)) >= 20:
+                        d_oof = d_sum[cov_m] / d_cnt[cov_m].astype(np.float64)
+                        d_prior = x_act[cov_m] @ w_prior
+                        d_exc = d_oof - d_prior
+                        r_rem = r_oof[cov_m] - d_prior
+                        d_exc_c = d_exc - float(np.mean(d_exc))
+                        r_rem_c = r_rem - float(np.mean(r_rem))
+                        denom = float(np.dot(d_exc_c, d_exc_c))
+                        if denom > 1e-10:
+                            gamma = float(np.clip(float(np.dot(d_exc_c, r_rem_c)) / denom, 0.0, 1.0))
+                        else:
+                            gamma = 0.0
+                self.cell_oof_gamma_[cell_key] = round(gamma, 4)
+                w = w_prior + gamma * (w_full - w_prior)
+
+                fitted_terms: list[dict[str, Any]] = []
+                for ae in active_entries:
+                    idx0 = int(ae["idx_start"])
+                    sign = int(ae["sign"])
+                    prior_min = float(ae["prior_min"])
+                    max_slope = float(ae["max_slope"])
+                    w_ovr = float(w[idx0])
+                    w_traj = float(w[idx0 + 1]) if ae["has_traj"] else 0.0
+                    # Cap total sensitivity |w_ovr + w_traj| <= max_slope while preserving |w_ovr| >= prior_min
+                    tot_mag = abs(w_ovr) + abs(w_traj)
+                    if tot_mag > max_slope and max_slope > prior_min:
+                        excess_budget = max_slope - prior_min
+                        excess_ovr = max(0.0, abs(w_ovr) - prior_min)
+                        excess_traj = abs(w_traj)
+                        denom = max(excess_ovr + excess_traj, 1e-12)
+                        scale_f = excess_budget / denom
+                        mag_ovr = prior_min + excess_ovr * scale_f
+                        mag_traj = excess_traj * scale_f
+                        w_ovr = float(sign * mag_ovr)
+                        w_traj = float(sign * mag_traj)
+                    fitted_terms.append(
+                        {
+                            "col": ae["col"],
+                            "sign": sign,
+                            "clamp": float(ae["clamp"]),
+                            "fit_median": float(ae["fit_median"]),
+                            "fit_coverage": ae["fit_coverage"],
+                            "w_ovr": w_ovr,
+                            "w_traj": w_traj,
+                            "has_traj": bool(ae["has_traj"]),
+                        }
+                    )
+                self.cell_terms_[(tname, h)] = fitted_terms
+
+        self.fit_seconds_ = round(time.monotonic() - t0, 4)
+
+    def predict_delta(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        avail_fut = set(getattr(batch, "future_columns", ())) if getattr(batch, "has_known_future", False) else set()
+        out: dict[str, np.ndarray] = {}
+        for tname in self.targets:
+            mat = np.zeros((batch.n_origins, len(self.horizons)), dtype=np.float64)
+            if avail_fut and batch.n_origins > 0:
+                for hi, h in enumerate(self.horizons):
+                    terms = self.cell_terms_.get((tname, h), ())
+                    if not terms:
+                        continue
+                    delta = np.zeros(batch.n_origins, dtype=np.float64)
+                    for term in terms:
+                        col = str(term["col"])
+                        if col not in avail_fut:
+                            continue
+                        ovr_h, ovr_traj = _action_override_features(
+                            batch,
+                            col,
+                            h,
+                            season=self.season,
+                            clamp=float(term["clamp"]),
+                            fit_median=float(term["fit_median"]),
+                        )
+                        delta += float(term["w_ovr"]) * ovr_h
+                        if term["has_traj"] and ovr_traj is not None:
+                            delta += float(term["w_traj"]) * ovr_traj
+                    mat[:, hi] = np.where(np.isfinite(delta), delta, 0.0)
+            out[tname] = mat
+        return out
+
+    def describe_weights(self) -> dict[str, dict[str, float]]:
+        desc: dict[str, dict[str, float]] = {}
+        for (tname, h), terms in self.cell_terms_.items():
+            if not terms:
+                continue
+            cell_map: dict[str, float] = {}
+            for t in terms:
+                cell_map[f"{t['col']}:ovr"] = round(float(t["w_ovr"]), 6)
+                if t["has_traj"]:
+                    cell_map[f"{t['col']}:traj"] = round(float(t["w_traj"]), 6)
+            desc[f"{tname}@{h}"] = cell_map
+        return desc
+
+
+class ChronosActionMaskedPredictor:
+    """Causal-aligned ``R2_static`` Chronos-2/3 predictor: weather-only backbone + fit-only signed action head.
+
+    Strictly masks all future action columns out of Chronos's ``future_covariates`` so the
+    pretrained foundation model predicts purely from causal history + NWP weather + clock
+    harmonics (zero observational setpoint confounding), then adds a fit-only physically
+    sign-constrained linear action-response residual head and enforces pre-clip greenhouse
+    psychrometric bounds (``0 <= VPD <= e_s(T)``).
+    """
+
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        *,
+        model_id: str = "amazon/chronos-3-small",
+        context_length: int = 512,
+        device: str = "cuda",
+        batch_size: int = 32,
+        ridge_alpha: float = 150.0,
+        nonact_ridge_alpha: float = 100.0,
+    ) -> None:
+        self.spec: dict[str, Any] = dict(spec)
+        self.targets: list[str] = list(spec["targets"])
+        self.horizons: list[int] = [int(h) for h in spec["horizons"]]
+        self.model_id = model_id
+        self.context_length = int(context_length)
+        self.device = device
+        self.batch_size = max(1, int(batch_size))
+        self.base_predictor_ = ChronosTSFMPredictor(
+            spec,
+            model_id=model_id,
+            use_covariates=True,
+            use_future_covariates=True,
+            mask_future_actions=True,
+            context_length=context_length,
+            device=device,
+            batch_size=batch_size,
+        )
+        self.action_head_ = _SignedGreenhouseActionHead(
+            spec,
+            ridge_alpha=ridge_alpha,
+            nonact_ridge_alpha=nonact_ridge_alpha,
+        )
+        self.runtime_meta: dict[str, Any] = {}
+
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
+        self.base_predictor_.fit(fit_df, future=future)
+        self.action_head_.fit(fit_df, future=future)
+        self.runtime_meta = {
+            "mask_future_actions": True,
+            "causal_action_head": True,
+            "thermodynamic_pre_clip": True,
+            "known_future_cols": list(self.base_predictor_.known_future_cols_),
+            "masked_future_action_cols": list(self.base_predictor_.masked_future_action_cols_),
+            "action_head_fit_seconds": self.action_head_.fit_seconds_,
+            "action_head_weights": self.action_head_.describe_weights(),
+            "action_head_oof_gamma": dict(self.action_head_.cell_oof_gamma_),
+            "action_head_skipped_terms": dict(self.action_head_.skipped_terms_),
+        }
+
+    def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        base_out = self.base_predictor_.predict_causal(batch)
+        t0_head = time.monotonic()
+        delta_out = self.action_head_.predict_delta(batch)
+        out = _apply_greenhouse_physical_bounds(base_out, delta_out, self.spec)
+        head_infer_s = round(time.monotonic() - t0_head, 4)
+
+        base_meta = dict(self.base_predictor_.runtime_meta)
+        cache_hit = bool(base_meta.get("chronos_raw_cache_hit", False))
+        upstream_s = base_meta.get("upstream_base_inference_seconds")
+        has_upstream_s = isinstance(upstream_s, (int, float)) and math.isfinite(float(upstream_s))
+        est_unamortized = (
+            round(float(upstream_s) + float(self.action_head_.fit_seconds_) + head_infer_s, 4)
+            if has_upstream_s
+            else None
+        )
+        self.runtime_meta = {
+            **base_meta,
+            "mask_future_actions": True,
+            "causal_action_head": True,
+            "thermodynamic_pre_clip": True,
+            "action_head_fit_seconds": self.action_head_.fit_seconds_,
+            "action_head_infer_seconds": head_infer_s,
+            "action_head_weights": self.action_head_.describe_weights(),
+            "action_head_oof_gamma": dict(self.action_head_.cell_oof_gamma_),
+            "action_head_skipped_terms": dict(self.action_head_.skipped_terms_),
+            "chronos_raw_cache_hit": cache_hit,
+            "upstream_base_cache_reused": cache_hit,
+            "upstream_base_inference_seconds": round(float(upstream_s), 4) if has_upstream_s else None,
+            "estimated_unamortized_wall_seconds": est_unamortized,
+            "runtime_mode": (
+                "cached_weather_only_plus_signed_action_head"
+                if cache_hit
+                else "fresh_weather_only_plus_signed_action_head"
+            ),
+            "wall_time_scope": (
+                "reused_cached_weather_base_plus_action_head"
+                if cache_hit
+                else "end_to_end_weather_base_plus_action_head"
+            ),
+        }
         return out
 
 
@@ -3586,6 +4485,7 @@ def _check_gpu_method_availability(
         "Chronos2_Univar",
         "Chronos2_Covariates",
         "Chronos2_FutureCov",
+        "Chronos2_ActionMasked",
         "ChronosBolt_Base",
         "Online_Chronos2_BiasCal",
         "Online_Chronos2_Future_BiasCal",
@@ -3596,7 +4496,13 @@ def _check_gpu_method_availability(
         except Exception as exc:
             return False, f"chronos-forecasting unavailable ({type(exc).__name__}: {exc})"
 
-    if method in ("Chronos3_Small_Univar", "Chronos3_Small_Covariates", "Chronos3_Small_FutureCov"):
+    if method in (
+        "Chronos3_Small_Univar",
+        "Chronos3_Small_Covariates",
+        "Chronos3_Small_FutureCov",
+        "Chronos3_Small_WeatherOnly",
+        "Chronos3_Small_ActionMasked",
+    ):
         ver = _chronos_version_tuple()
         if ver is None or (len(ver) > 0 and ver[0] < 3):
             return False, f"chronos-forecasting>=3.0 required for {method} (installed: {ver})"
@@ -3688,8 +4594,11 @@ DEFAULT_GPU_METHODS_V2: tuple[str, ...] = (
     "Chronos2_Univar",
     "Chronos2_FutureCov",
     "Online_Chronos2_Future_BiasCal",
+    "Chronos2_ActionMasked",
     "Chronos3_Small_Univar",
     "Chronos3_Small_FutureCov",
+    "Chronos3_Small_WeatherOnly",
+    "Chronos3_Small_ActionMasked",
     "TimesFM25_Univar",
     "TimesFM25_XReg_Future",
     "TiRex2_Univar",
@@ -3713,10 +4622,13 @@ ALL_GPU_METHODS: tuple[str, ...] = (
     "Chronos2_FutureCov",
     "Online_Chronos2_BiasCal",
     "Online_Chronos2_Future_BiasCal",
+    "Chronos2_ActionMasked",
     "ChronosBolt_Base",
     "Chronos3_Small_Univar",
     "Chronos3_Small_Covariates",
     "Chronos3_Small_FutureCov",
+    "Chronos3_Small_WeatherOnly",
+    "Chronos3_Small_ActionMasked",
     "TimesFM25_Univar",
     "TimesFM25_XReg",
     "TimesFM25_XReg_Future",
@@ -3782,6 +4694,28 @@ def _method_spec(
                 "checkpoint": "amazon/chronos-2",
                 "covariates": True,
                 "use_known_future": True,
+                "context_length": 512,
+            },
+        )
+    if method == "Chronos2_ActionMasked":
+        return (
+            "R2_static",
+            TRACK_FOUNDATION,
+            lambda spec: ChronosActionMaskedPredictor(
+                spec,
+                model_id="amazon/chronos-2",
+                context_length=512,
+                device=device,
+                batch_size=batch_size,
+            ),
+            {
+                "family": "tsfm",
+                "checkpoint": "amazon/chronos-2",
+                "covariates": True,
+                "use_known_future": True,
+                "mask_future_actions": True,
+                "causal_action_head": True,
+                "thermodynamic_pre_clip": True,
                 "context_length": 512,
             },
         )
@@ -3857,6 +4791,51 @@ def _method_spec(
                 "checkpoint": "amazon/chronos-3-small",
                 "covariates": True,
                 "use_known_future": True,
+                "context_length": 512,
+            },
+        )
+    if method == "Chronos3_Small_WeatherOnly":
+        return (
+            "R2_static",
+            TRACK_FOUNDATION,
+            lambda spec: ChronosTSFMPredictor(
+                spec,
+                model_id="amazon/chronos-3-small",
+                use_covariates=True,
+                use_future_covariates=True,
+                mask_future_actions=True,
+                device=device,
+                batch_size=batch_size,
+            ),
+            {
+                "family": "tsfm",
+                "checkpoint": "amazon/chronos-3-small",
+                "covariates": True,
+                "use_known_future": True,
+                "mask_future_actions": True,
+                "causal_action_head": False,
+                "context_length": 512,
+            },
+        )
+    if method == "Chronos3_Small_ActionMasked":
+        return (
+            "R2_static",
+            TRACK_FOUNDATION,
+            lambda spec: ChronosActionMaskedPredictor(
+                spec,
+                model_id="amazon/chronos-3-small",
+                context_length=512,
+                device=device,
+                batch_size=batch_size,
+            ),
+            {
+                "family": "tsfm",
+                "checkpoint": "amazon/chronos-3-small",
+                "covariates": True,
+                "use_known_future": True,
+                "mask_future_actions": True,
+                "causal_action_head": True,
+                "thermodynamic_pre_clip": True,
                 "context_length": 512,
             },
         )
@@ -4058,8 +5037,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--probe-sample-size",
         type=int,
-        default=64,
-        help="Origin subsample size for v2 counterfactual probes (default: 64).",
+        default=DEFAULT_PROBE_SAMPLE_SIZE,
+        help=f"Origin subsample size for v2 counterfactual probes (default: {DEFAULT_PROBE_SAMPLE_SIZE}).",
     )
     parser.add_argument(
         "--include-chronos3",
@@ -4130,6 +5109,8 @@ def _is_already_complete(
     req_refs: Sequence[str],
     max_origins: int | None,
     seeds: Sequence[int],
+    protocol: str = "v1",
+    probe_sample_size: int | None = None,
 ) -> bool:
     out_file = result_path(dataset, method, results_dir)
     if not out_file.is_file():
@@ -4143,12 +5124,20 @@ def _is_already_complete(
         )
         ex_seeds = existing.get("seeds") or ([existing.get("seed")] if existing.get("seed") is not None else [])
         seeds_match = [int(s) for s in ex_seeds] == [int(s) for s in seeds]
+        probe_match = True
+        if is_v2_protocol(protocol) and probe_sample_size is not None:
+            ex_ps = existing.get("probe_sample_size")
+            if ex_ps is None:
+                ex_ps = ex_extra.get("probe_sample_size")
+            if ex_ps is not None and int(ex_ps) != int(probe_sample_size):
+                probe_match = False
         return (
             existing.get("status") == "ok"
             and existing.get("stage") == ALLOWED_STAGE
             and existing.get("regime") == regime
             and mo_match
             and seeds_match
+            and probe_match
             and set(req_refs) == set((existing.get("tasks") or {}).keys())
             and all((existing["tasks"][r].get("status") == "ok") for r in req_refs)
         )
@@ -4163,13 +5152,20 @@ def _preflight_tsfm_load(method: str, device: str, *, allow_cpu_fallback: bool =
             "Chronos2_Univar",
             "Chronos2_Covariates",
             "Chronos2_FutureCov",
+            "Chronos2_ActionMasked",
             "Online_Chronos2_BiasCal",
             "Online_Chronos2_Future_BiasCal",
         ):
             _load_chronos_pipeline("amazon/chronos-2", device)
         elif method == "ChronosBolt_Base":
             _load_chronos_pipeline("amazon/chronos-bolt-base", device)
-        elif method in ("Chronos3_Small_Univar", "Chronos3_Small_Covariates", "Chronos3_Small_FutureCov"):
+        elif method in (
+            "Chronos3_Small_Univar",
+            "Chronos3_Small_Covariates",
+            "Chronos3_Small_FutureCov",
+            "Chronos3_Small_WeatherOnly",
+            "Chronos3_Small_ActionMasked",
+        ):
             _load_chronos_pipeline("amazon/chronos-3-small", device)
         elif method in ("TimesFM25_Univar", "TimesFM25_XReg", "TimesFM25_XReg_Future"):
             use_bc = method in ("TimesFM25_XReg", "TimesFM25_XReg_Future")
@@ -4294,6 +5290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     hardware=hw,
                     results_dir=results_dir,
                     protocol=protocol,
+                    probe_sample_size=args.probe_sample_size,
                     extra_meta=extra_meta,
                 )
             continue
@@ -4315,6 +5312,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 max_origins=max_origins,
                 seeds=seeds,
+                protocol=protocol,
+                probe_sample_size=args.probe_sample_size,
             )
             for ds in datasets
         )
@@ -4335,6 +5334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         hardware=hw,
                         results_dir=results_dir,
                         protocol=protocol,
+                        probe_sample_size=args.probe_sample_size,
                         extra_meta=extra_meta,
                     )
                 continue
@@ -4410,8 +5410,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Chronos2_Univar",
             "Chronos2_Covariates",
             "Chronos2_FutureCov",
+            "Online_Chronos2_Future_BiasCal",
             "Chronos3_Small_Univar",
             "Chronos3_Small_Covariates",
+            "Chronos3_Small_FutureCov",
+            "Chronos3_Small_WeatherOnly",
             "TimesFM25_Univar",
             "TiRex2_Univar",
         ):

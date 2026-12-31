@@ -2,7 +2,7 @@
   "ok": true,
   "protocol": "v2_disjoint",
   "mode": "standard",
-  "domain": "all",
+  "domain": "microcosm",
   "device": "cuda",
   "smart_seeds_active": true,
   "hardware_probe": {
@@ -17,49 +17,11 @@
     ]
   },
   "synthetic_smoke": false,
-  "results_dir": "benchmarks/external_baselines/results_v2_control_disjoint",
-  "summary_md": "benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md",
-  "summary_json": "benchmarks/external_baselines/results_v2_control_disjoint/benchmark_summary.json",
-  "plots_dir": "benchmarks/external_baselines/results_v2_control_disjoint/plots",
+  "results_dir": "/content/drive/MyDrive/ecogym_bench/results_v2_control_disjoint",
+  "summary_md": "/content/drive/MyDrive/ecogym_bench/results_v2_control_disjoint/BENCHMARK_SUMMARY.md",
+  "summary_json": "/content/drive/MyDrive/ecogym_bench/results_v2_control_disjoint/benchmark_summary.json",
+  "plots_dir": "/content/drive/MyDrive/ecogym_bench/results_v2_control_disjoint/plots",
   "data_report": {
-    "greenhouse": {
-      "tier": "tier2_real_agc_staged",
-      "ok": true,
-      "data_root": "$ECOGYM_DATA_ROOT",
-      "synthetic_smoke": false,
-      "datasets": {
-        "agc_cucumber_2018_v2": {
-          "dataset": "agc_cucumber_2018_v2",
-          "ok": true,
-          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_cucumber_2018",
-          "file_count": 37,
-          "episodes_found": [
-            "AiCU",
-            "Croperators",
-            "DeepGreens",
-            "Reference(Growers)",
-            "Sonoma",
-            "iGrow"
-          ],
-          "synthetic_smoke": false
-        },
-        "agc_tomato_2019_v2": {
-          "dataset": "agc_tomato_2019_v2",
-          "ok": true,
-          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_tomato_2019",
-          "file_count": 43,
-          "episodes_found": [
-            "AICU",
-            "Automatoes",
-            "Digilog",
-            "IUACAAS",
-            "Reference",
-            "TheAutomators"
-          ],
-          "synthetic_smoke": false
-        }
-      }
-    },
     "microcosm": {
       "tier": "tier1_bundled_microcosm",
       "protocol": "v2_disjoint",
@@ -68,7 +30,7 @@
         "microcosm_algae_b1_2026_v2_disjoint": {
           "dataset": "microcosm_algae_b1_2026_v2_disjoint",
           "ok": true,
-          "path": "src/ecogym/domains/microcosm/data",
+          "path": "/content/ecogym_bench/src/ecogym/domains/microcosm/data",
           "file_count": 3,
           "episodes_found": [
             "data"
@@ -78,7 +40,7 @@
         "microcosm_algae_b2_2026_v2_disjoint": {
           "dataset": "microcosm_algae_b2_2026_v2_disjoint",
           "ok": true,
-          "path": "src/ecogym/domains/microcosm/data",
+          "path": "/content/ecogym_bench/src/ecogym/domains/microcosm/data",
           "file_count": 3,
           "episodes_found": [
             "data"
@@ -88,62 +50,52 @@
       }
     }
   },
-  "total_wall_seconds": 21323.3,
-  "timestamp_utc": "2026-12-28T10:50:23Z",
+  "total_wall_seconds": 2595.2,
+  "timestamp_utc": "2026-12-30T21:53:38Z",
   "steps": [
     {
-      "label": "Suite: greenhouse_cpu (standard, deterministic 1-seed)",
+      "label": "Suite: microcosm_cpu (standard, deterministic 1-seed)",
       "cmd": [
-        "python3",
+        "/usr/bin/python3",
         "-u",
-        "benchmarks/external_baselines/greenhouse_cpu.py",
+        "/content/ecogym_bench/benchmarks/external_baselines/microcosm_cpu.py",
         "--results-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "/content/drive/MyDrive/ecogym_bench/results_v2_control_disjoint",
         "--protocol",
         "v2_disjoint",
         "--probe-sample-size",
-        "64",
+        "32",
         "--mode",
         "standard",
-        "--data-root",
-        "$ECOGYM_DATA_ROOT",
         "--n-jobs",
         "8",
         "--seed",
         "0",
         "--methods",
-        "naive",
-        "recipe_seed_eq",
-        "past_only_expert_equal_history",
+        "Pooled_Ridge",
+        "Huber_a10",
         "expert_equal_history",
-        "EWMA_Diurnal_StaticAR",
-        "Anomaly-Ridge",
-        "Control_Ridge",
-        "DLinear_Proxy",
-        "StatsForecast_MSTL_ARIMA",
-        "Online_EW4d_AdaptiveAR",
-        "Online_Control_Ridge"
+        "past_only_expert_equal_history",
+        "--force"
       ],
       "status": "ok",
       "rc": 0,
-      "wall_seconds": 616.89
+      "wall_seconds": 19.03
     },
     {
-      "label": "Suite: greenhouse_cpu (standard, stochastic 3-seed)",
+      "label": "Suite: microcosm_cpu (standard, stochastic 3-seed)",
       "cmd": [
-        "python3",
+        "/usr/bin/python3",
         "-u",
-        "benchmarks/external_baselines/greenhouse_cpu.py",
+        "/content/ecogym_bench/benchmarks/external_baselines/microcosm_cpu.py",
         "--results-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "/content/drive/MyDrive/ecogym_bench/results_v2_control_disjoint",
         "--protocol",
         "v2_disjoint",
         "--probe-sample-size",
-        "64",
+        "32",
         "--mode",
         "standard",
-        "--data-root",
-        "$ECOGYM_DATA_ROOT",
         "--n-jobs",
         "8",
         "--seed",
@@ -153,69 +105,31 @@
         "1",
         "2",
         "--methods",
-        "ExtraTrees_Control",
-        "LightGBM_Control",
-        "CatBoost_Control",
-        "XGBoost_Control",
-        "Online_ExtraTrees_Refit",
-        "Online_CatBoost"
+        "ExtraTrees_Online",
+        "CatBoost_Online",
+        "Pooled_ET_Residual",
+        "Pooled_ET_Direct",
+        "XGBoost_Pooled",
+        "--force"
       ],
       "status": "ok",
       "rc": 0,
-      "wall_seconds": 6373.12
+      "wall_seconds": 742.01
     },
     {
-      "label": "Suite: greenhouse_gpu (standard, deterministic 1-seed)",
+      "label": "Suite: microcosm_gpu (standard, stochastic 3-seed)",
       "cmd": [
-        "python3",
+        "/usr/bin/python3",
         "-u",
-        "benchmarks/external_baselines/greenhouse_gpu.py",
+        "/content/ecogym_bench/benchmarks/external_baselines/microcosm_gpu.py",
         "--results-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "/content/drive/MyDrive/ecogym_bench/results_v2_control_disjoint",
         "--protocol",
         "v2_disjoint",
         "--probe-sample-size",
-        "64",
+        "32",
         "--mode",
         "standard",
-        "--data-root",
-        "$ECOGYM_DATA_ROOT",
-        "--device",
-        "cuda",
-        "--seed",
-        "0",
-        "--methods",
-        "Chronos2_Univar",
-        "Chronos2_FutureCov",
-        "Online_Chronos2_Future_BiasCal",
-        "Chronos3_Small_Univar",
-        "Chronos3_Small_FutureCov",
-        "TimesFM25_Univar",
-        "TimesFM25_XReg_Future",
-        "TiRex2_Univar",
-        "TiRex2_Multivar",
-        "--include-chronos3"
-      ],
-      "status": "ok",
-      "rc": 0,
-      "wall_seconds": 10174.48
-    },
-    {
-      "label": "Suite: greenhouse_gpu (standard, stochastic 3-seed)",
-      "cmd": [
-        "python3",
-        "-u",
-        "benchmarks/external_baselines/greenhouse_gpu.py",
-        "--results-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint",
-        "--protocol",
-        "v2_disjoint",
-        "--probe-sample-size",
-        "64",
-        "--mode",
-        "standard",
-        "--data-root",
-        "$ECOGYM_DATA_ROOT",
         "--device",
         "cuda",
         "--seed",
@@ -225,53 +139,15 @@
         "1",
         "2",
         "--methods",
-        "TabICLv2_Control",
-        "DLinear_RevIN_Exog",
-        "TimeXer_RevIN_Future",
-        "TabM_Control",
-        "--include-chronos3"
+        "TabPFNv2_Pooled",
+        "TabICLv2_Pooled",
+        "TabM_Pooled",
+        "RealMLP_Pooled",
+        "--force"
       ],
       "status": "ok",
       "rc": 0,
-      "wall_seconds": 4093.72
-    },
-    {
-      "label": "Aggregate Four-Track Summary",
-      "cmd": [
-        "python3",
-        "-u",
-        "-m",
-        "benchmarks.external_baselines.aggregate",
-        "--protocol",
-        "v2_disjoint",
-        "--results-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint",
-        "--output-md",
-        "benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md",
-        "--output-json",
-        "benchmarks/external_baselines/results_v2_control_disjoint/benchmark_summary.json"
-      ],
-      "status": "ok",
-      "rc": 0,
-      "wall_seconds": 51.96
-    },
-    {
-      "label": "Generate Diagnostic Plots",
-      "cmd": [
-        "python3",
-        "-u",
-        "benchmarks/external_baselines/plot_benchmarks.py",
-        "--summary-json",
-        "benchmarks/external_baselines/results_v2_control_disjoint/benchmark_summary.json",
-        "--out-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint/plots",
-        "--lang",
-        "en"
-      ],
-      "status": "ok",
-      "rc": 0,
-      "wall_seconds": 6.41
+      "wall_seconds": 1829.63
     }
-  ],
-  "provenance_note": "Full 120/120 valid_ok v2_disjoint benchmark (30 greenhouse on HEAD 423be42+ via Google Colab NVIDIA L4 sm_89 12-vCPU + 30 microcosm @2 physically_well_disjoint via Google Colab Tesla T4 2-vCPU, bit-for-bit identical between 0073529 and HEAD; plus 2 expected HF-gated TabPFN25_Pooled skips)."
+  ]
 }

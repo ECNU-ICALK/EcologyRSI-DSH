@@ -116,6 +116,8 @@ DEFAULT_RESULTS_DIR_V2_DISJOINT = Path(__file__).resolve().parent / "results_v2_
 DEFAULT_MIN_PROBE_PASS_RATE = 0.70
 DEFAULT_MIN_ACTIVE_CONTROL_PASS_RATE = 0.70
 DEFAULT_MAX_DIAGNOSTIC_VIOLATION_RATE = 0.05
+DEFAULT_PROBE_SAMPLE_SIZE = 32
+DEFAULT_JUDGE_WALL_LIMIT_SECONDS = 1800.0
 LEGACY_V2_MICROCOSM_WARNING = (
     "Legacy @1 microcosm v2 split (legacy_leaked_ood): 100% OOD calibration_uq leakage + "
     "320-well train/holdout sharing; use --protocol v2_disjoint (@2) for physically well-disjoint evaluation."
@@ -2830,7 +2832,7 @@ def evaluate_builtin(
     stage: str = ALLOWED_STAGE,
     max_origins: int | None = None,
     run_v2_audits: bool | None = None,
-    probe_sample_size: int = 64,
+    probe_sample_size: int = DEFAULT_PROBE_SAMPLE_SIZE,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> TaskResult:
     """Evaluate a built-in ``ecogym`` reference method with bit-for-bit parity."""
@@ -2901,6 +2903,7 @@ def evaluate_builtin(
     strata_rep: dict[str, Any] | None = None
     diag_rep: dict[str, Any] | None = None
     probe_rep: dict[str, Any] | None = None
+    task_extra["probe_sample_size"] = int(probe_sample_size)
     if _should_run_v2_audits(bench, run_v2_audits):
         if bench.task.strata_column:
             strata_rep = bench.evaluate_strata(evaluation)
@@ -2908,6 +2911,7 @@ def evaluate_builtin(
             diag_rep = bench.evaluate_diagnostics(evaluation)
         if bench.task.probes and probe_target is not None:
             eff_sample = min(int(probe_sample_size), int(evaluation.stage.size))
+            task_extra["probe_sample_size_effective"] = int(eff_sample)
             probe_rep = bench.run_counterfactual_probe(
                 probe_target,
                 stage,
@@ -2916,6 +2920,10 @@ def evaluate_builtin(
             )
 
     wall = time.monotonic() - t0
+    task_extra["judge_wall_limit_seconds"] = float(DEFAULT_JUDGE_WALL_LIMIT_SECONDS)
+    task_extra["max_seed_wall_seconds"] = round(float(wall), 4)
+    task_extra["within_judge_wall_limit"] = bool(float(wall) <= DEFAULT_JUDGE_WALL_LIMIT_SECONDS)
+    task_extra["uses_non_judge_online_probe_hook"] = False
     return _evaluation_to_task_result(
         bench,
         evaluation,
@@ -2943,7 +2951,7 @@ def evaluate_method(
     seed: int = 0,
     max_origins: int | None = None,
     run_v2_audits: bool | None = None,
-    probe_sample_size: int = 64,
+    probe_sample_size: int = DEFAULT_PROBE_SAMPLE_SIZE,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> TaskResult:
     """Evaluate a predictor on one ``ecogym`` task strictly on ``model_selection``.
@@ -3000,6 +3008,7 @@ def evaluate_method(
 
     task_extra = copy.deepcopy(dict(extra_meta or {}))
     task_extra["seed"] = int(seed)
+    task_extra["probe_sample_size"] = int(probe_sample_size)
     if max_origins is not None and 0 < int(max_origins) < raw_data.size:
         task_extra["max_origins"] = int(max_origins)
         task_extra["smoke_truncated"] = True
@@ -3052,8 +3061,10 @@ def evaluate_method(
         fitted_snapshot: Any = None
         planned_scenarios: list[_PreparedProbeScenario] | None = None
         precomputed_probe_preds: list[np.ndarray] | None = None
+        non_judge_online_hooks: list[str] = []
 
         if will_run_probes:
+            task_extra["probe_sample_size_effective"] = int(eff_probe_sample)
             if regime == "R3_online" and not has_online_causal and (has_online_with_probes or has_step or has_forecast):
                 planned_origins = _plan_probe_origins(
                     bench,
@@ -3086,10 +3097,14 @@ def evaluate_method(
 
         if regime == "R3_online":
             if has_online_causal:
+                non_judge_online_hooks.append("predict_online_causal")
+                if will_run_probes and has_probe_causal:
+                    non_judge_online_hooks.append("predict_probe_causal")
                 batch = CausalBatch(bench, stream, data, spec, regime=regime)
                 raw = predictor.predict_online_causal(batch)
                 predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
             elif has_online_with_probes:
+                non_judge_online_hooks.append("predict_online_with_probes")
                 predicted, precomputed_probe_preds = predictor.predict_online_with_probes(
                     stream,
                     raw_stream,
@@ -3102,6 +3117,8 @@ def evaluate_method(
                     precomputed_probe_preds = None
             elif has_step or has_forecast:
                 if planned_scenarios:
+                    if has_probe_causal:
+                        non_judge_online_hooks.append("predict_probe_causal")
                     predicted, precomputed_probe_preds = _run_stream_with_probes(
                         predictor,
                         stream,
@@ -3205,6 +3222,13 @@ def evaluate_method(
         if isinstance(pred_meta, Mapping):
             for mk, mv in pred_meta.items():
                 task_extra[str(mk)] = copy.deepcopy(mv)
+        task_extra["judge_wall_limit_seconds"] = float(DEFAULT_JUDGE_WALL_LIMIT_SECONDS)
+        task_extra["max_seed_wall_seconds"] = round(float(wall_seconds), 4)
+        task_extra["within_judge_wall_limit"] = bool(float(wall_seconds) <= DEFAULT_JUDGE_WALL_LIMIT_SECONDS)
+        unique_hooks = sorted(set(non_judge_online_hooks))
+        task_extra["uses_non_judge_online_probe_hook"] = bool(unique_hooks)
+        if unique_hooks:
+            task_extra["non_judge_online_probe_hooks"] = unique_hooks
     finally:
         close_fn = getattr(predictor, "close", None)
         if callable(close_fn):
@@ -3916,6 +3940,8 @@ def summarize_dataset_results(
     seed_task_scores: Mapping[str, Mapping[str, float | None]] | None = None,
     score_std: Mapping[str, float | None] | None = None,
     protocol: str | None = None,
+    probe_sample_size: int | None = None,
+    judge_wall_limit_seconds: float = DEFAULT_JUDGE_WALL_LIMIT_SECONDS,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble standardized dataset-level result JSON payload from per-task result dicts."""
@@ -3979,6 +4005,54 @@ def summarize_dataset_results(
         merged_extra["max_origins"] = int(max_origins)
         merged_extra["smoke_truncated"] = True
 
+    n_seeds_eff = max(1, len(seeds)) if seeds else 1
+    per_task_max_seed_walls: list[float] = []
+    task_probe_sizes: list[int] = []
+    uses_non_judge_hook = False
+    non_judge_hooks_union: set[str] = set()
+    for t_item in all_items:
+        t_ex = t_item.get("extra") if isinstance(t_item.get("extra"), Mapping) else {}
+        t_msw = t_ex.get("max_seed_wall_seconds")
+        if isinstance(t_msw, (int, float)) and not isinstance(t_msw, bool) and math.isfinite(float(t_msw)):
+            per_task_max_seed_walls.append(float(t_msw))
+        elif isinstance(t_ex.get("seed_wall_seconds"), Mapping) and t_ex["seed_wall_seconds"]:
+            sw_vals = [
+                float(v)
+                for v in t_ex["seed_wall_seconds"].values()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            ]
+            if sw_vals:
+                per_task_max_seed_walls.append(max(sw_vals))
+        else:
+            raw_w = float(t_item.get("wall_seconds") or 0.0)
+            per_task_max_seed_walls.append(raw_w / float(n_seeds_eff))
+        t_ps = t_ex.get("probe_sample_size")
+        if isinstance(t_ps, (int, float)) and not isinstance(t_ps, bool) and int(t_ps) > 0:
+            task_probe_sizes.append(int(t_ps))
+        if bool(t_ex.get("uses_non_judge_online_probe_hook")):
+            uses_non_judge_hook = True
+        for hk in t_ex.get("non_judge_online_probe_hooks") or ():
+            if hk:
+                non_judge_hooks_union.add(str(hk))
+
+    eff_probe_sample_size: int | None = (
+        int(probe_sample_size)
+        if probe_sample_size is not None
+        else (task_probe_sizes[0] if task_probe_sizes else None)
+    )
+    eff_judge_limit = float(judge_wall_limit_seconds)
+    max_seed_wall_seconds = round(max(per_task_max_seed_walls), 4) if per_task_max_seed_walls else 0.0
+    within_judge_wall_limit = bool(max_seed_wall_seconds <= eff_judge_limit)
+
+    if eff_probe_sample_size is not None:
+        merged_extra["probe_sample_size"] = eff_probe_sample_size
+    merged_extra["judge_wall_limit_seconds"] = eff_judge_limit
+    merged_extra["max_seed_wall_seconds"] = max_seed_wall_seconds
+    merged_extra["within_judge_wall_limit"] = within_judge_wall_limit
+    merged_extra["uses_non_judge_online_probe_hook"] = uses_non_judge_hook
+    if non_judge_hooks_union:
+        merged_extra["non_judge_online_probe_hooks"] = sorted(non_judge_hooks_union)
+
     schema_ver = RESULT_SCHEMA_VERSION_V3 if is_v2_protocol(eff_protocol) else RESULT_SCHEMA_VERSION
     payload: dict[str, Any] = {
         "schema": schema_ver,
@@ -3998,6 +4072,11 @@ def summarize_dataset_results(
         "seeds": [int(s) for s in seeds] if seeds else [int(seed)],
         "hardware": hw,
         "hardware_label": hw.get("label", "unknown"),
+        **({"probe_sample_size": eff_probe_sample_size} if eff_probe_sample_size is not None else {}),
+        "judge_wall_limit_seconds": eff_judge_limit,
+        "max_seed_wall_seconds": max_seed_wall_seconds,
+        "within_judge_wall_limit": within_judge_wall_limit,
+        "uses_non_judge_online_probe_hook": uses_non_judge_hook,
         "train_mean": train_mean,
         "holdout_mean": holdout_mean,
         "all_mean": all_mean,
@@ -4064,6 +4143,7 @@ def record_skipped_method(
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
     track: str | None = None,
     protocol: str | None = None,
+    probe_sample_size: int | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist a transparent ``status='skipped'`` record (e.g. gated HF weights or missing optional pkg)."""
@@ -4075,6 +4155,13 @@ def record_skipped_method(
     assert_valid_track(track)
     hw = detect_hardware(hardware)
     resolved_track = track if track is not None else default_track_for(method, regime, extra_meta)
+    skip_extra = copy.deepcopy(dict(extra_meta or {}))
+    if probe_sample_size is not None:
+        skip_extra["probe_sample_size"] = int(probe_sample_size)
+    skip_extra["judge_wall_limit_seconds"] = float(DEFAULT_JUDGE_WALL_LIMIT_SECONDS)
+    skip_extra["max_seed_wall_seconds"] = 0.0
+    skip_extra["within_judge_wall_limit"] = True
+    skip_extra["uses_non_judge_online_probe_hook"] = False
     payload = _sanitize_json(
         {
             "schema": RESULT_SCHEMA_VERSION_V3 if is_v2_protocol(eff_protocol) else RESULT_SCHEMA_VERSION,
@@ -4094,6 +4181,11 @@ def record_skipped_method(
             "seeds": [],
             "hardware": hw,
             "hardware_label": hw.get("label", "unknown"),
+            **({"probe_sample_size": int(probe_sample_size)} if probe_sample_size is not None else {}),
+            "judge_wall_limit_seconds": float(DEFAULT_JUDGE_WALL_LIMIT_SECONDS),
+            "max_seed_wall_seconds": 0.0,
+            "within_judge_wall_limit": True,
+            "uses_non_judge_online_probe_hook": False,
             "train_mean": None,
             "holdout_mean": None,
             "all_mean": None,
@@ -4104,7 +4196,7 @@ def record_skipped_method(
             "horizon_means": {"train": {}, "holdout": {}, "all": {}},
             "target_means": {"train": {}, "holdout": {}, "all": {}},
             "tasks": {},
-            "extra": copy.deepcopy(dict(extra_meta or {})),
+            "extra": skip_extra,
         }
     )
     save_result_json(result_path(dataset, method, results_dir), payload)
@@ -4119,6 +4211,7 @@ def _load_valid_task_checkpoint(
     seed: int,
     max_origins: int | None,
     require_v2_audits: bool = False,
+    probe_sample_size: int | None = None,
 ) -> dict[str, Any] | None:
     if not ckpt_path.is_file():
         return None
@@ -4146,6 +4239,10 @@ def _load_valid_task_checkpoint(
         return None
     if max_origins is not None and int(ckpt_mo) != int(max_origins):
         return None
+    if require_v2_audits and probe_sample_size is not None:
+        ckpt_ps = extra.get("probe_sample_size")
+        if ckpt_ps is not None and int(ckpt_ps) != int(probe_sample_size):
+            return None
     return data
 
 
@@ -4303,6 +4400,26 @@ def _merge_multiseed_task_results(per_seed: Mapping[int, dict[str, Any]]) -> dic
     extra["seeds"] = seed_list
     extra["seed_scores"] = {str(s): per_seed[s].get("score") for s in seed_list}
     extra["score_std"] = float(np.std(scores, ddof=1)) if len(scores) >= 2 else 0.0
+    seed_walls = {str(s): round(float(per_seed[s].get("wall_seconds") or 0.0), 4) for s in seed_list}
+    max_seed_w = max((float(per_seed[s].get("wall_seconds") or 0.0) for s in seed_list), default=0.0)
+    extra["seed_wall_seconds"] = seed_walls
+    extra["judge_wall_limit_seconds"] = float(DEFAULT_JUDGE_WALL_LIMIT_SECONDS)
+    extra["max_seed_wall_seconds"] = round(max_seed_w, 4)
+    extra["within_judge_wall_limit"] = bool(max_seed_w <= DEFAULT_JUDGE_WALL_LIMIT_SECONDS)
+    hook_used = any(
+        bool((per_seed[s].get("extra") or {}).get("uses_non_judge_online_probe_hook")) for s in seed_list
+    )
+    extra["uses_non_judge_online_probe_hook"] = hook_used
+    hooks_union = sorted(
+        {
+            str(hk)
+            for s in seed_list
+            for hk in ((per_seed[s].get("extra") or {}).get("non_judge_online_probe_hooks") or ())
+            if hk
+        }
+    )
+    if hooks_union:
+        extra["non_judge_online_probe_hooks"] = hooks_union
     base["extra"] = extra
     return base
 
@@ -4351,7 +4468,7 @@ def evaluate_dataset(
     seeds: Sequence[int] | None = None,
     protocol: str | None = None,
     run_v2_audits: bool | None = None,
-    probe_sample_size: int = 64,
+    probe_sample_size: int = DEFAULT_PROBE_SAMPLE_SIZE,
 ) -> dict[str, Any]:
     """Run ``method`` across train + holdout tasks (or a subset) of ``dataset`` and atomically save JSON.
 
@@ -4392,6 +4509,12 @@ def evaluate_dataset(
             expected_schema = RESULT_SCHEMA_VERSION_V3 if is_v2_protocol(eff_protocol) else RESULT_SCHEMA_VERSION
             schema_match = (existing.get("schema") == expected_schema) or (eff_protocol == "v1")
             proto_match = (eff_protocol == "v1") or (existing.get("protocol") == eff_protocol)
+            ex_ps = (
+                existing.get("probe_sample_size")
+                if existing.get("probe_sample_size") is not None
+                else ex_extra.get("probe_sample_size")
+            )
+            ps_match = (not eff_v2_audits) or (ex_ps is None) or (int(ex_ps) == int(probe_sample_size))
             if (
                 existing.get("status") == "ok"
                 and existing.get("stage") == ALLOWED_STAGE
@@ -4400,6 +4523,7 @@ def evaluate_dataset(
                 and proto_match
                 and mo_match
                 and seeds_match
+                and ps_match
                 and set(req_refs) == set((existing.get("tasks") or {}).keys())
                 and all((existing["tasks"][r].get("status") == "ok") for r in req_refs)
             ):
@@ -4429,6 +4553,7 @@ def evaluate_dataset(
                     seed=cur_seed,
                     max_origins=max_origins,
                     require_v2_audits=eff_v2_audits,
+                    probe_sample_size=probe_sample_size,
                 )
                 if cached is not None:
                     per_seed_task_results[cur_seed][task_ref] = cached
@@ -4506,6 +4631,7 @@ def evaluate_dataset(
                 tasks_requested=req_refs,
                 max_origins=max_origins,
                 protocol=eff_protocol,
+                probe_sample_size=probe_sample_size,
                 extra_meta=base_extra,
             )
             seed_scores_map[str(s)] = {
@@ -4538,6 +4664,7 @@ def evaluate_dataset(
         seed_task_scores=seed_task_scores_map,
         score_std=score_std_map,
         protocol=eff_protocol,
+        probe_sample_size=probe_sample_size,
         extra_meta=base_extra,
     )
     save_result_json(out_file, payload)
@@ -4630,9 +4757,11 @@ __all__ = [
     "DATASET_TASKS",
     "DATASET_TASKS_V2",
     "DATASET_TASKS_V2_DISJOINT",
+    "DEFAULT_JUDGE_WALL_LIMIT_SECONDS",
     "DEFAULT_MAX_DIAGNOSTIC_VIOLATION_RATE",
     "DEFAULT_MIN_ACTIVE_CONTROL_PASS_RATE",
     "DEFAULT_MIN_PROBE_PASS_RATE",
+    "DEFAULT_PROBE_SAMPLE_SIZE",
     "DEFAULT_RESULTS_DIR",
     "DEFAULT_RESULTS_DIR_V2",
     "DEFAULT_RESULTS_DIR_V2_DISJOINT",

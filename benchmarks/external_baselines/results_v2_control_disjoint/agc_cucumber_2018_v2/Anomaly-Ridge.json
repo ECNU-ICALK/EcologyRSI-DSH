@@ -10,7 +10,7 @@
   "track": "track2_r2_scratch",
   "status": "ok",
   "error": null,
-  "timestamp_utc": "2026-12-28T04:55:31Z",
+  "timestamp_utc": "2026-12-30T18:47:19Z",
   "seed": 0,
   "seeds": [
     0
@@ -31,13 +31,18 @@
     "label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores)"
   },
   "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores)",
+  "probe_sample_size": 32,
+  "judge_wall_limit_seconds": 1800.0,
+  "max_seed_wall_seconds": 0.186,
+  "within_judge_wall_limit": true,
+  "uses_non_judge_online_probe_hook": false,
   "train_mean": 0.1668618732671645,
   "holdout_mean": 0.16686115332363052,
   "all_mean": 0.16686172927845772,
   "coverage_min": 1.0,
   "coverage_mean": 1.0,
-  "fit_seconds": 0.2876,
-  "wall_seconds": 0.9327,
+  "fit_seconds": 0.2628,
+  "wall_seconds": 0.8934,
   "horizon_means": {
     "train": {
       "1": 0.22839996264352552,
@@ -87,8 +92,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.0733,
-      "wall_seconds": 0.183,
+      "fit_seconds": 0.0499,
+      "wall_seconds": 0.1568,
       "horizons": {
         "1": 0.3024279683799787,
         "6": 0.09186706751409086,
@@ -330,7 +335,10 @@
           "active_control_pass_rate": 0.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 0.3333,
+          "active_control_mean_compliance_rate": 0.0,
+          "min_compliance_margin": -0.85
         },
         "probes": [
           {
@@ -381,7 +389,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -398,7 +406,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -415,7 +423,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -518,10 +526,16 @@
         "ewma_anchor": true,
         "fit_only_safe_exog": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_safe_setpoints": 2,
         "n_known_future": 0,
         "use_known_future": false,
-        "shared_scale": false
+        "shared_scale": false,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.1568,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens": {
@@ -538,8 +552,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.0537,
-      "wall_seconds": 0.1884,
+      "fit_seconds": 0.0532,
+      "wall_seconds": 0.1844,
       "horizons": {
         "1": 0.1103256688370771,
         "6": 0.2803957574125619,
@@ -783,7 +797,10 @@
           "active_control_pass_rate": 0.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 0.2,
+          "active_control_mean_compliance_rate": 0.0,
+          "min_compliance_margin": -0.85
         },
         "probes": [
           {
@@ -800,7 +817,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -817,7 +834,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -834,7 +851,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -851,7 +868,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -868,7 +885,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -971,10 +988,16 @@
         "ewma_anchor": true,
         "fit_only_safe_exog": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_safe_setpoints": 3,
         "n_known_future": 0,
         "use_known_future": false,
-        "shared_scale": false
+        "shared_scale": false,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.1844,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:Croperators": {
@@ -991,8 +1014,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.0538,
-      "wall_seconds": 0.1876,
+      "fit_seconds": 0.0535,
+      "wall_seconds": 0.1841,
       "horizons": {
         "1": 0.30525812764706206,
         "6": 0.09560004530047284,
@@ -1236,7 +1259,10 @@
           "active_control_pass_rate": 0.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 0.2,
+          "active_control_mean_compliance_rate": 0.0,
+          "min_compliance_margin": -0.85
         },
         "probes": [
           {
@@ -1253,7 +1279,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1270,7 +1296,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1287,7 +1313,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1304,7 +1330,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1321,7 +1347,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -1424,10 +1450,16 @@
         "ewma_anchor": true,
         "fit_only_safe_exog": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_safe_setpoints": 3,
         "n_known_future": 0,
         "use_known_future": false,
-        "shared_scale": false
+        "shared_scale": false,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.1841,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:iGrow": {
@@ -1444,8 +1476,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.0538,
-      "wall_seconds": 0.1864,
+      "fit_seconds": 0.0526,
+      "wall_seconds": 0.1821,
       "horizons": {
         "1": 0.1955880857099842,
         "6": 0.131342276077117,
@@ -1689,7 +1721,10 @@
           "active_control_pass_rate": 0.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 0.2,
+          "active_control_mean_compliance_rate": 0.0,
+          "min_compliance_margin": -0.85
         },
         "probes": [
           {
@@ -1706,7 +1741,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1723,7 +1758,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1740,7 +1775,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1757,7 +1792,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -1774,7 +1809,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -1877,10 +1912,16 @@
         "ewma_anchor": true,
         "fit_only_safe_exog": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_safe_setpoints": 3,
         "n_known_future": 0,
         "use_known_future": false,
-        "shared_scale": false
+        "shared_scale": false,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.1821,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:Sonoma": {
@@ -1897,8 +1938,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 2,
-      "fit_seconds": 0.053,
-      "wall_seconds": 0.1873,
+      "fit_seconds": 0.0536,
+      "wall_seconds": 0.186,
       "horizons": {
         "1": 0.3155514854376774,
         "6": 0.07663543315398796,
@@ -2142,7 +2183,10 @@
           "active_control_pass_rate": 0.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 0.2,
+          "active_control_mean_compliance_rate": 0.0,
+          "min_compliance_margin": -0.85
         },
         "probes": [
           {
@@ -2159,7 +2203,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -2176,7 +2220,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -2193,7 +2237,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -2210,7 +2254,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           },
           {
@@ -2227,7 +2271,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -2330,10 +2374,16 @@
         "ewma_anchor": true,
         "fit_only_safe_exog": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_safe_setpoints": 3,
         "n_known_future": 0,
         "use_known_future": false,
-        "shared_scale": false
+        "shared_scale": false,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.186,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     }
   },
@@ -2341,7 +2391,12 @@
     "family": "linear_anomaly",
     "alpha": 50.0,
     "ewma_anchor": true,
-    "fit_only_safe_exog": true
+    "fit_only_safe_exog": true,
+    "probe_sample_size": 32,
+    "judge_wall_limit_seconds": 1800.0,
+    "max_seed_wall_seconds": 0.186,
+    "within_judge_wall_limit": true,
+    "uses_non_judge_online_probe_hook": false
   },
   "strata_means": {
     "train": {

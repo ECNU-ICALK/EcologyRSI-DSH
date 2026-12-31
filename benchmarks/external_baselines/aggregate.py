@@ -101,11 +101,32 @@ else:
         suites_for_protocol,
     )
 
+from ecogym.domains import load_domains as _load_ecogym_domains  # noqa: E402
+from ecogym.evaluation.gates import (  # noqa: E402
+    AUTO_MIN_GROUP_PROBE_FLOOR,
+    GatePolicy,
+    evaluate_candidate_gates,
+)
+from ecogym.task.suite import suite_spec as _ecogym_suite_spec  # noqa: E402
+
 TRACK_BUILTIN: str = getattr(_core, "TRACK_BUILTIN", "builtin")
 TRACK_FOUNDATION: str = getattr(_core, "TRACK_FOUNDATION", "track1_foundation")
 TRACK_R2_SCRATCH: str = getattr(_core, "TRACK_R2_SCRATCH", "track2_r2_scratch")
 TRACK_R3_ONLINE: str = getattr(_core, "TRACK_R3_ONLINE", "track3_r3_online")
 TRACK_EVO: str = getattr(_core, "TRACK_EVO", "track4_evo")
+
+JUDGE_WALL_LIMIT_SECONDS: float = 1800.0
+TRACK_LABEL_CAUSAL_FM: str = "Track I (Foundation Model — Causal Action-Masked)"
+
+_CAUSAL_FM_METHODS = frozenset(
+    {
+        "Chronos3_Small_WeatherOnly",
+        "Chronos3_Small_ActionMasked",
+        "Chronos2_ActionMasked",
+    }
+)
+_ECOGYM_DOMAINS_LOADED: bool = False
+_GATE_POLICY_CACHE: dict[str, GatePolicy] = {}
 
 TRACK_LABELS: dict[str, str] = {
     TRACK_FOUNDATION: "Track I · Foundation (Zero-Shot/ICL)",
@@ -229,8 +250,33 @@ def detect_protocol(results_dir: str | Path, protocol: str = "auto") -> str:
     return "v1"
 
 
+def is_causal_action_masked_fm(method: str, payload: Mapping[str, Any] | None = None) -> bool:
+    """True for causal action-masked / weather-only foundation models (Track I, R2_static)."""
+    if method in _CAUSAL_FM_METHODS:
+        return True
+    low = method.lower()
+    if any(method.startswith(pref) for pref in _FOUNDATION_PREFIXES) and (
+        "actionmasked" in low or "action_masked" in low or "weatheronly" in low or "weather_only" in low
+    ):
+        return True
+    if payload:
+        extra = payload.get("extra") or {}
+        if extra.get("causal_action_masked") or extra.get("action_masked") or extra.get("mask_future_actions"):
+            return True
+    return False
+
+
+def resolve_track_label(method: str, track: str, payload: Mapping[str, Any] | None = None) -> str:
+    """Return human-readable track label, distinguishing causal action-masked FMs under Track I."""
+    if track == TRACK_FOUNDATION and is_causal_action_masked_fm(method, payload):
+        return TRACK_LABEL_CAUSAL_FM
+    return TRACK_SHORT.get(track, track)
+
+
 def infer_track(method: str, regime: str, payload: Mapping[str, Any] | None = None) -> str:
     """Resolve the canonical Four-Track ID from payload metadata or method/regime conventions."""
+    if is_causal_action_masked_fm(method, payload):
+        return TRACK_R3_ONLINE if regime == "R3_online" else TRACK_FOUNDATION
     if payload:
         explicit = payload.get("track") or (payload.get("extra") or {}).get("track")
         if isinstance(explicit, str) and explicit in TRACK_LABELS:
@@ -238,7 +284,7 @@ def infer_track(method: str, regime: str, payload: Mapping[str, Any] | None = No
         family = str((payload.get("extra") or {}).get("family") or "").lower()
         if family in ("builtin",):
             return TRACK_BUILTIN
-        if family in ("tsfm", "tabfm", "foundation"):
+        if family in ("tsfm", "tabfm", "foundation", "causal_tsfm"):
             return TRACK_R3_ONLINE if regime == "R3_online" else TRACK_FOUNDATION
 
     if method in _BUILTIN_NAMES:
@@ -905,6 +951,311 @@ def _task_dicts_for_refs(
     return [merged[r] for r in refs if r in merged]
 
 
+def _task_entries_for_refs(
+    payloads: Sequence[Mapping[str, Any]],
+    refs: Sequence[str],
+) -> dict[str, tuple[str, Mapping[str, Any]]]:
+    """Map ``task_ref -> (dataset_group, task_dict)`` in ``refs`` order for exact ``ecogym`` gate evaluation."""
+    merged: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for p in payloads:
+        p_ds = str(p.get("dataset") or "")
+        for ref, td in (p.get("tasks") or {}).items():
+            if isinstance(td, Mapping):
+                ds_grp = str(td.get("dataset") or p_ds)
+                merged[str(ref)] = (ds_grp, td)
+    return {r: merged[r] for r in refs if r in merged}
+
+
+def resolve_ecogym_gate_policy(suite_id: str | None) -> GatePolicy:
+    """Resolve the exact ``ecogym.evaluation.gates.GatePolicy`` from the registered suite TOML."""
+    global _ECOGYM_DOMAINS_LOADED
+    key = str(suite_id or "__default_v2__")
+    cached = _GATE_POLICY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if suite_id:
+        try:
+            if not _ECOGYM_DOMAINS_LOADED:
+                _load_ecogym_domains()
+                _ECOGYM_DOMAINS_LOADED = True
+            sp = _ecogym_suite_spec(suite_id)
+            policy = GatePolicy.from_suite_gates(sp.gates)
+            _GATE_POLICY_CACHE[key] = policy
+            return policy
+        except Exception:
+            pass
+    fallback = GatePolicy(
+        require_probes=True,
+        min_probe_pass_rate=0.70,
+        max_diagnostic_violation_rate=0.05,
+        probe_regression_tol=0.02,
+    )
+    _GATE_POLICY_CACHE[key] = fallback
+    return fallback
+
+
+def evaluate_ecogym_gates_for_tasks(
+    task_entries: Mapping[str, tuple[str, Mapping[str, Any]]],
+    *,
+    suite_id: str | None = None,
+    min_active_control_pass_rate: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate exact ``ecogym.evaluation.gates.evaluate_candidate_gates`` parity on a split's tasks.
+
+    Uses ``GatePolicy.from_suite_gates(...)`` with ``incumbent_is_naive_template=True`` (enforcing
+    unweighted per-task probe averaging, ``AUTO_MIN_GROUP_PROBE_FLOOR=0.50`` across dataset groups,
+    zero-task active-control collapse veto, and pre-clip diagnostic cap ``<= 5%``), plus the
+    benchmark active-control protocol floor (``active_control_pass_rate >= min_probe_pass_rate``,
+    default ``0.70``) so invariance probes cannot mask active-control failure (e.g., ``AC=61.9%``).
+    """
+    policy = resolve_ecogym_gate_policy(suite_id)
+    eff_min_ac = (
+        float(min_active_control_pass_rate)
+        if min_active_control_pass_rate is not None
+        else (float(policy.min_probe_pass_rate) if policy.min_probe_pass_rate is not None else 0.70)
+    )
+    eps = 1e-9
+
+    task_probes: dict[str, dict[str, Any]] = {}
+    task_diagnostics: dict[str, Mapping[str, Any]] = {}
+    task_groups: dict[str, str] = {}
+
+    for tid, (ds_grp, td) in task_entries.items():
+        if ds_grp:
+            task_groups[tid] = ds_grp
+        raw_pr = td.get("probes")
+        if isinstance(raw_pr, Mapping):
+            sm = raw_pr.get("summary")
+            if isinstance(sm, Mapping):
+                entry = dict(sm)
+                if isinstance(raw_pr.get("probes"), Sequence) and not isinstance(raw_pr.get("probes"), (str, bytes)):
+                    entry["probes"] = list(raw_pr["probes"])
+                task_probes[tid] = entry
+            else:
+                task_probes[tid] = dict(raw_pr)
+        raw_dg = td.get("diagnostics")
+        if isinstance(raw_dg, Mapping):
+            task_diagnostics[tid] = raw_dg
+
+    verdict = evaluate_candidate_gates(
+        task_probes,
+        task_diagnostics,
+        policy,
+        task_groups=task_groups or None,
+        incumbent_is_naive_template=True,
+        mode="outer",
+    )
+
+    reasons: list[str] = list(verdict.blockers)
+    if policy.require_probes and (not task_probes or verdict.probe_pass_rate is None):
+        if "probes_missing" not in reasons:
+            reasons.append("probes_missing")
+
+    ac_rate = verdict.active_control_pass_rate
+    ac_floor_ok = True
+    if policy.require_probes and ac_rate is not None and (float(ac_rate) + eps < eff_min_ac):
+        ac_floor_ok = False
+        ac_reason = f"active_control_floor_failed:{float(ac_rate):.2f}<{eff_min_ac:.2f}"
+        if ac_reason not in reasons:
+            reasons.append(ac_reason)
+
+    feasible = bool(verdict.ok) and ac_floor_ok and (not policy.require_probes or (bool(task_probes) and verdict.probe_pass_rate is not None))
+    return {
+        "gate_feasible": feasible,
+        "gate_status": "Gate-Feasible" if feasible else "Infeasible",
+        "gate_reasons": reasons,
+        "ecogym_gate_ok": bool(verdict.ok),
+        "ecogym_blockers": list(verdict.blockers),
+        "ecogym_warnings": list(verdict.warnings),
+        "task_avg_probe_pass_rate": verdict.probe_pass_rate,
+        "task_avg_active_control_pass_rate": verdict.active_control_pass_rate,
+        "required_probe_pass_rate": verdict.required_probe_pass_rate,
+        "required_active_control_pass_rate": round(eff_min_ac, 4),
+        "min_group_probe_pass_rate": verdict.min_group_probe_pass_rate,
+        "required_group_probe_floor": AUTO_MIN_GROUP_PROBE_FLOOR if len(verdict.group_probe_pass_rates) >= 2 else None,
+        "group_probe_pass_rates": dict(verdict.group_probe_pass_rates),
+        "min_group_active_control_pass_rate": verdict.min_group_active_control_pass_rate,
+        "group_active_control_pass_rates": dict(verdict.group_active_control_pass_rates),
+        "diag_passed": bool(verdict.diag_passed),
+        "max_diagnostic_violation_rate": verdict.max_diagnostic_violation_rate,
+    }
+
+
+def _extract_compliance_metadata(
+    payloads: Sequence[Mapping[str, Any]],
+    task_refs: Sequence[str],
+) -> dict[str, Any]:
+    """Extract judge wall-time limit compliance (<=1800s/seed), probe_sample_size, and online-probe hook flags."""
+    max_seed_wall: float | None = None
+    max_seed_wall_task: str | None = None
+    used_cached_base = False
+    explicit_wall_limit_fail = False
+    explicit_wall_limit: float = JUDGE_WALL_LIMIT_SECONDS
+    explicit_probe_sizes: set[int] = set()
+    inferred_probe_sizes: set[int] = set()
+    uses_non_judge_hook = False
+
+    ref_set = set(task_refs)
+    for p in payloads:
+        p_extra = p.get("extra") or {}
+        if isinstance(p.get("judge_wall_limit_seconds"), (int, float)) and math.isfinite(float(p["judge_wall_limit_seconds"])):
+            explicit_wall_limit = float(p["judge_wall_limit_seconds"])
+        elif isinstance(p_extra.get("judge_wall_limit_seconds"), (int, float)) and math.isfinite(float(p_extra["judge_wall_limit_seconds"])):
+            explicit_wall_limit = float(p_extra["judge_wall_limit_seconds"])
+
+        if p.get("within_judge_wall_limit") is False or p_extra.get("within_judge_wall_limit") is False:
+            explicit_wall_limit_fail = True
+
+        for hook_k in ("uses_non_judge_online_probe_hook", "used_online_probe_hook"):
+            if p.get(hook_k) is True or p_extra.get(hook_k) is True:
+                uses_non_judge_hook = True
+
+        for ps_src in (p.get("probe_sample_size"), p_extra.get("probe_sample_size")):
+            if isinstance(ps_src, (int, float)) and not isinstance(ps_src, bool) and int(ps_src) > 0:
+                explicit_probe_sizes.add(int(ps_src))
+
+        p_seeds = p.get("seeds")
+        n_payload_seeds = len(p_seeds) if isinstance(p_seeds, Sequence) and not isinstance(p_seeds, (str, bytes)) and len(p_seeds) > 0 else 1
+
+        tasks_map = p.get("tasks") or {}
+        for ref, td in tasks_map.items():
+            if ref_set and str(ref) not in ref_set:
+                continue
+            if not isinstance(td, Mapping):
+                continue
+            t_extra = td.get("extra") or {}
+
+            for hook_k in ("uses_non_judge_online_probe_hook", "used_online_probe_hook"):
+                if td.get(hook_k) is True or t_extra.get(hook_k) is True:
+                    uses_non_judge_hook = True
+
+            for ps_src in (td.get("probe_sample_size"), t_extra.get("probe_sample_size")):
+                if isinstance(ps_src, (int, float)) and not isinstance(ps_src, bool) and int(ps_src) > 0:
+                    explicit_probe_sizes.add(int(ps_src))
+
+            # Infer legacy probe_sample_size from probe n_total / n_horizons when not explicitly recorded
+            if not explicit_probe_sizes:
+                pr_obj = td.get("probes")
+                if isinstance(pr_obj, Mapping):
+                    p_list = pr_obj.get("probes")
+                    hz_map = td.get("horizons")
+                    n_hz = len(hz_map) if isinstance(hz_map, Mapping) and len(hz_map) > 0 else 3
+                    if isinstance(p_list, Sequence) and not isinstance(p_list, (str, bytes)):
+                        max_origins = 0
+                        for item in p_list:
+                            if not isinstance(item, Mapping):
+                                continue
+                            nt = item.get("n_total")
+                            if isinstance(nt, (int, float)) and not isinstance(nt, bool) and nt > 0:
+                                max_origins = max(max_origins, int(round(float(nt) / float(n_hz))))
+                        if max_origins > 0:
+                            if max_origins > 32:
+                                inferred_probe_sizes.add(64 if max_origins <= 64 else max_origins)
+                            elif max_origins == 32:
+                                inferred_probe_sizes.add(32)
+
+            # Determine max single-seed wall time for this task
+            task_seed_wall: float | None = None
+            per_seed_w = t_extra.get("per_seed_wall_seconds") or td.get("per_seed_wall_seconds")
+            if isinstance(per_seed_w, Mapping):
+                vals = [
+                    float(v)
+                    for v in per_seed_w.values()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                ]
+                if vals:
+                    task_seed_wall = max(vals)
+            elif isinstance(per_seed_w, Sequence) and not isinstance(per_seed_w, (str, bytes)):
+                vals = [
+                    float(v)
+                    for v in per_seed_w
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                ]
+                if vals:
+                    task_seed_wall = max(vals)
+
+            if task_seed_wall is None:
+                direct_max = t_extra.get("max_seed_wall_seconds")
+                if direct_max is None:
+                    direct_max = td.get("max_seed_wall_seconds")
+                if isinstance(direct_max, (int, float)) and not isinstance(direct_max, bool) and math.isfinite(float(direct_max)):
+                    task_seed_wall = float(direct_max)
+
+            if task_seed_wall is None:
+                raw_w = td.get("wall_seconds")
+                if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool) and math.isfinite(float(raw_w)):
+                    t_seeds = t_extra.get("seeds")
+                    if isinstance(t_seeds, Sequence) and not isinstance(t_seeds, (str, bytes)) and len(t_seeds) > 0:
+                        n_s = len(t_seeds)
+                    elif isinstance(t_extra.get("seed_scores"), Mapping) and len(t_extra["seed_scores"]) > 0:
+                        n_s = len(t_extra["seed_scores"])
+                    else:
+                        n_s = n_payload_seeds
+                    task_seed_wall = float(raw_w) / float(max(1, n_s))
+
+            # If a model reused a cached upstream TSFM base (e.g. Chronos3_Small_ActionMasked or
+            # Online_Chronos2_Future_BiasCal), report honest unamortized single-seed wall time.
+            if t_extra.get("upstream_base_cache_reused") is True:
+                used_cached_base = True
+                est_unam = t_extra.get("estimated_unamortized_wall_seconds")
+                if isinstance(est_unam, (int, float)) and not isinstance(est_unam, bool) and math.isfinite(float(est_unam)):
+                    task_seed_wall = max(float(task_seed_wall or 0.0), float(est_unam))
+                else:
+                    reused_s = t_extra.get("upstream_base_reused_seconds")
+                    if isinstance(reused_s, (int, float)) and not isinstance(reused_s, bool) and math.isfinite(float(reused_s)):
+                        task_seed_wall = float(task_seed_wall or 0.0) + float(reused_s)
+
+            if task_seed_wall is not None and (max_seed_wall is None or task_seed_wall > max_seed_wall):
+                max_seed_wall = round(task_seed_wall, 4)
+                max_seed_wall_task = str(ref)
+
+        # Also check payload-level max_seed_wall_seconds if task-level wasn't larger (or tasks empty)
+        for p_max in (p.get("max_seed_wall_seconds"), p_extra.get("max_seed_wall_seconds")):
+            if isinstance(p_max, (int, float)) and not isinstance(p_max, bool) and math.isfinite(float(p_max)):
+                pv = round(float(p_max), 4)
+                if max_seed_wall is None or pv > max_seed_wall:
+                    max_seed_wall = pv
+
+    within_limit = (not explicit_wall_limit_fail) and (
+        max_seed_wall is None or max_seed_wall <= explicit_wall_limit + 1e-9
+    )
+
+    if explicit_probe_sizes:
+        probe_ss: int | str | None = (
+            next(iter(explicit_probe_sizes))
+            if len(explicit_probe_sizes) == 1
+            else "/".join(str(x) for x in sorted(explicit_probe_sizes))
+        )
+        probe_ss_source = "explicit"
+    elif inferred_probe_sizes:
+        # Since n_total per task is capped by min(sample_size, n_eligible_origins), the suite cap is max().
+        probe_ss = max(inferred_probe_sizes)
+        probe_ss_source = "inferred_legacy"
+    else:
+        probe_ss = None
+        probe_ss_source = "unknown"
+
+    return {
+        "judge_wall_limit_seconds": round(explicit_wall_limit, 1),
+        "max_single_seed_wall_seconds": max_seed_wall,
+        "max_single_seed_wall_task": max_seed_wall_task,
+        "used_cached_base": bool(used_cached_base),
+        "within_judge_wall_limit": bool(within_limit),
+        "probe_sample_size": probe_ss,
+        "probe_sample_size_source": probe_ss_source,
+        "uses_non_judge_online_probe_hook": bool(uses_non_judge_hook),
+    }
+
+
+def _classify_tier(regime: str, gate_feasible: bool | None, within_wall_limit: bool) -> str:
+    """Classify a v2 method into Tier 1 (R2_static Feasible), Tier 2 (R3_online TTA), or Tier 3 (Infeasible)."""
+    if regime == "R3_online":
+        return "tier2_r3_online_tta"
+    if gate_feasible is True and within_wall_limit:
+        return "tier1_r2_static_feasible"
+    return "tier3_gate_infeasible"
+
+
 def _aggregate_strata_from_tasks(task_items: Sequence[Mapping[str, Any]]) -> dict[str, float]:
     buckets: dict[str, list[float]] = {}
     for td in task_items:
@@ -984,10 +1335,86 @@ def _fmt_regime_cell(regime: str) -> str:
     return f"`{regime}`"
 
 
-def _fmt_gate_cell(row: Mapping[str, Any]) -> str:
-    if row.get("gate_feasible") is True:
+def _fmt_gate_cell(row: Mapping[str, Any], *, split: str = "all") -> str:
+    if split == "holdout":
+        feasible = row.get("gate_feasible_holdout")
+    elif split == "train":
+        feasible = row.get("gate_feasible_train")
+    else:
+        feasible = row.get("gate_feasible")
+    within_wall = row.get("within_judge_wall_limit", True)
+    if feasible is True:
+        if within_wall is False:
+            return "`Wall>1800s`"
         return "**Gate-Feasible**"
+    if within_wall is False:
+        return "`Infeasible · >1800s`"
     return "`Infeasible`"
+
+
+def _fmt_split_gates_cell(row: Mapping[str, Any]) -> str:
+    """Compact `Tr:✓ / HO:✗ / All:✓` split gate status badge."""
+    def _mark(flag: Any) -> str:
+        if flag is True:
+            return "✓"
+        if flag is False:
+            return "✗"
+        return "—"
+
+    return f"Tr:{_mark(row.get('gate_feasible_train'))} / HO:{_mark(row.get('gate_feasible_holdout'))} / All:{_mark(row.get('gate_feasible'))}"
+
+
+def _fmt_wall_limit_cell(row: Mapping[str, Any]) -> str:
+    w = row.get("max_single_seed_wall_seconds")
+    if not isinstance(w, (int, float)) or not math.isfinite(float(w)):
+        return _fmt_sec(row.get("wall_seconds"))
+    base = _fmt_sec(float(w))
+    if row.get("within_judge_wall_limit") is False:
+        return f"**{base} (>1800s)**"
+    if row.get("used_cached_base") is True:
+        return f"{base} *(cached base)*"
+    return base
+
+
+def _fmt_probe_n_cell(row: Mapping[str, Any]) -> str:
+    ps = row.get("probe_sample_size")
+    if ps is None:
+        return "—"
+    src = row.get("probe_sample_size_source")
+    if src == "inferred_legacy":
+        return f"`{ps}` *(legacy)*"
+    return f"`{ps}`"
+
+
+def _fmt_gate_reasons_cell(reasons: Sequence[str] | None, *, max_len: int = 120) -> str:
+    if not reasons:
+        return "—"
+    cleaned: list[str] = []
+    for raw in reasons:
+        txt = str(raw).strip()
+        if not txt:
+            continue
+        # Compact verbose task prefixes so table rows remain readable
+        if txt.startswith("probe_gate_failed:"):
+            tids = [t.split(":")[-1] for t in txt.split(":", 1)[1].split(",") if t]
+            if len(tids) > 3:
+                txt = f"probe_gate_failed:{','.join(tids[:3])}(+{len(tids) - 3})"
+            else:
+                txt = f"probe_gate_failed:{','.join(tids)}"
+        cleaned.append(txt)
+    joined = "; ".join(cleaned).replace("|", "\\|")
+    if len(joined) > max_len:
+        return f"`{joined[: max_len - 1]}…`"
+    return f"`{joined}`"
+
+
+def _fmt_tier_cell(row: Mapping[str, Any], *, split: str = "all") -> str:
+    tier = row.get("holdout_tier") if split == "holdout" else row.get("tier")
+    if tier == "tier1_r2_static_feasible":
+        return "**Tier 1 · R2 Feasible**"
+    if tier == "tier2_r3_online_tta":
+        return "`Tier 2 · R3 TTA`"
+    return "`Tier 3 · Infeasible`"
 
 
 def _fmt_viol_cell(diag_obj: Mapping[str, Any] | None) -> str:
@@ -1173,11 +1600,15 @@ def build_summary(
             else:
                 wall_sec = round(sum(float(p.get("wall_seconds") or 0.0) for p in payloads), 4)
 
+            compliance = _extract_compliance_metadata(payloads, all_refs)
+            track_label = resolve_track_label(method, track, payloads[0])
+
             row_obj: dict[str, Any] = {
                 "method": method,
                 "regime": r0,
                 "track": track,
-                "track_label": TRACK_SHORT.get(track, track),
+                "track_label": track_label,
+                "is_causal_action_masked_fm": is_causal_action_masked_fm(method, payloads[0]),
                 "hardware_label": hw_combined,
                 "train_mean": float(np.mean(list(tr_scores.values()))) if len(tr_scores) == len(train_refs) else None,
                 "train_std": train_std,
@@ -1194,19 +1625,27 @@ def build_summary(
                 "wall_seconds": wall_sec,
                 "coverage_min": min(float(p.get("coverage_min") or 0.0) for p in payloads),
                 "is_online_tta": r0 == "R3_online",
+                **compliance,
             }
             if is_v2:
                 tr_tds = _task_dicts_for_refs(payloads, train_refs)
                 ho_tds = _task_dicts_for_refs(payloads, holdout_refs)
+                all_entries = _task_entries_for_refs(payloads, all_refs)
+                tr_entries = _task_entries_for_refs(payloads, train_refs)
+                ho_entries = _task_entries_for_refs(payloads, holdout_refs)
+
                 pr_all = _aggregate_probes_from_tasks(suite_task_dicts)
                 pr_tr = _aggregate_probes_from_tasks(tr_tds)
                 pr_ho = _aggregate_probes_from_tasks(ho_tds)
                 dg_all = _aggregate_diagnostics_from_tasks(suite_task_dicts)
                 dg_tr = _aggregate_diagnostics_from_tasks(tr_tds)
                 dg_ho = _aggregate_diagnostics_from_tasks(ho_tds)
-                gate_all = evaluate_gate_feasibility(pr_all, dg_all)
-                gate_tr = evaluate_gate_feasibility(pr_tr, dg_tr)
-                gate_ho = evaluate_gate_feasibility(pr_ho, dg_ho)
+
+                gate_all = evaluate_ecogym_gates_for_tasks(all_entries, suite_id=suite_id)
+                gate_tr = evaluate_ecogym_gates_for_tasks(tr_entries, suite_id=suite_id)
+                gate_ho = evaluate_ecogym_gates_for_tasks(ho_entries, suite_id=suite_id)
+                within_wall = bool(compliance["within_judge_wall_limit"])
+
                 row_obj["strata_train"] = _aggregate_strata_from_tasks(tr_tds)
                 row_obj["strata_holdout"] = _aggregate_strata_from_tasks(ho_tds)
                 row_obj["strata_all"] = _aggregate_strata_from_tasks(suite_task_dicts)
@@ -1214,6 +1653,11 @@ def build_summary(
                 row_obj["probes_train"] = pr_tr
                 row_obj["probes_holdout"] = pr_ho
                 row_obj["probe_pass_rate"] = pr_all.get("pass_rate") if isinstance(pr_all, Mapping) else None
+                row_obj["probe_pass_rate_train"] = pr_tr.get("pass_rate") if isinstance(pr_tr, Mapping) else None
+                row_obj["probe_pass_rate_holdout"] = pr_ho.get("pass_rate") if isinstance(pr_ho, Mapping) else None
+                row_obj["task_avg_probe_pass_rate"] = gate_all["task_avg_probe_pass_rate"]
+                row_obj["task_avg_probe_pass_rate_train"] = gate_tr["task_avg_probe_pass_rate"]
+                row_obj["task_avg_probe_pass_rate_holdout"] = gate_ho["task_avg_probe_pass_rate"]
                 row_obj["active_control_passed"] = (
                     pr_all.get("active_control_passed") if isinstance(pr_all, Mapping) else None
                 )
@@ -1223,18 +1667,41 @@ def build_summary(
                 row_obj["active_control_pass_rate"] = (
                     pr_all.get("active_control_pass_rate") if isinstance(pr_all, Mapping) else None
                 )
+                row_obj["active_control_pass_rate_train"] = (
+                    pr_tr.get("active_control_pass_rate") if isinstance(pr_tr, Mapping) else None
+                )
+                row_obj["active_control_pass_rate_holdout"] = (
+                    pr_ho.get("active_control_pass_rate") if isinstance(pr_ho, Mapping) else None
+                )
+                row_obj["task_avg_active_control_pass_rate"] = gate_all["task_avg_active_control_pass_rate"]
+                row_obj["task_avg_active_control_pass_rate_train"] = gate_tr["task_avg_active_control_pass_rate"]
+                row_obj["task_avg_active_control_pass_rate_holdout"] = gate_ho["task_avg_active_control_pass_rate"]
                 row_obj["diagnostics_all"] = dg_all
+                row_obj["diagnostics_train"] = dg_tr
+                row_obj["diagnostics_holdout"] = dg_ho
                 row_obj["diagnostic_violation_rate"] = (
                     dg_all.get("mean_violation_rate") if isinstance(dg_all, Mapping) else None
                 )
                 row_obj["diagnostic_max_violation_rate"] = (
                     dg_all.get("max_violation_rate") if isinstance(dg_all, Mapping) else None
                 )
+                row_obj["gate_all"] = gate_all
+                row_obj["gate_train"] = gate_tr
+                row_obj["gate_holdout"] = gate_ho
                 row_obj["gate_feasible"] = gate_all["gate_feasible"]
                 row_obj["gate_status"] = gate_all["gate_status"]
                 row_obj["gate_reasons"] = gate_all["gate_reasons"]
                 row_obj["gate_feasible_train"] = gate_tr["gate_feasible"]
+                row_obj["gate_status_train"] = gate_tr["gate_status"]
+                row_obj["gate_reasons_train"] = gate_tr["gate_reasons"]
                 row_obj["gate_feasible_holdout"] = gate_ho["gate_feasible"]
+                row_obj["gate_status_holdout"] = gate_ho["gate_status"]
+                row_obj["gate_reasons_holdout"] = gate_ho["gate_reasons"]
+                row_obj["gate_feasible_both_splits"] = bool(
+                    gate_tr["gate_feasible"] and gate_ho["gate_feasible"] and gate_all["gate_feasible"]
+                )
+                row_obj["tier"] = _classify_tier(r0, gate_all["gate_feasible"], within_wall)
+                row_obj["holdout_tier"] = _classify_tier(r0, gate_ho["gate_feasible"], within_wall)
             rows.append(row_obj)
 
         rows.sort(key=lambda r: (r["train_mean"] if r["train_mean"] is not None else -999.0), reverse=True)
@@ -1311,6 +1778,26 @@ def build_summary(
                 key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
                 reverse=True,
             )
+            suite_blk["tier1_r2_static_gate_feasible"] = sorted(
+                [r for r in rows if r.get("tier") == "tier1_r2_static_feasible"],
+                key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
+                reverse=True,
+            )
+            suite_blk["tier2_r3_online_tta"] = sorted(
+                [r for r in rows if r.get("tier") == "tier2_r3_online_tta"],
+                key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
+                reverse=True,
+            )
+            suite_blk["tier3_gate_infeasible"] = sorted(
+                [r for r in rows if r.get("tier") == "tier3_gate_infeasible"],
+                key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
+                reverse=True,
+            )
+            suite_blk["tier1_r2_static_holdout_gate_feasible"] = sorted(
+                [r for r in rows if r.get("holdout_tier") == "tier1_r2_static_feasible" and r.get("holdout_mean") is not None],
+                key=lambda r: float(r["holdout_mean"]),
+                reverse=True,
+            )
         suite_summaries[suite_id] = suite_blk
 
     # Per-dataset tables (full complete + partial/smoke subset rows)
@@ -1339,11 +1826,14 @@ def build_summary(
             tr_std, n_seeds = _extract_seed_stats(payload, "train")
             ho_std, _ = _extract_seed_stats(payload, "holdout")
             all_std, _ = _extract_seed_stats(payload, "all")
+            ds_track = infer_track(method, reg, payload)
+            ds_compliance = _extract_compliance_metadata([payload], list(ts.keys()))
             row_dict: dict[str, Any] = {
                 "method": method,
                 "regime": reg,
-                "track": infer_track(method, reg, payload),
-                "track_label": TRACK_SHORT.get(infer_track(method, reg, payload), reg),
+                "track": ds_track,
+                "track_label": resolve_track_label(method, ds_track, payload),
+                "is_causal_action_masked_fm": is_causal_action_masked_fm(method, payload),
                 "hardware_label": payload.get("hardware_label", "unknown"),
                 "train_mean": train_mean,
                 "train_std": tr_std,
@@ -1371,20 +1861,46 @@ def build_summary(
                 "wall_seconds": payload.get("wall_seconds"),
                 "task_scores": ts,
                 "is_online_tta": reg == "R3_online",
+                **ds_compliance,
             }
             if is_v2:
                 tds_all = _task_dicts_for_refs([payload], list(ts.keys()))
+                tr_ok_refs = [r for r in tr_refs if r in ts]
+                ho_ok_refs = [r for r in ho_refs if r in ts]
+                tds_tr = _task_dicts_for_refs([payload], tr_ok_refs)
+                tds_ho = _task_dicts_for_refs([payload], ho_ok_refs)
+                entries_all = _task_entries_for_refs([payload], list(ts.keys()))
+                entries_tr = _task_entries_for_refs([payload], tr_ok_refs)
+                entries_ho = _task_entries_for_refs([payload], ho_ok_refs)
+
                 pr_cached = (payload.get("probe_summary") or {}).get("all")
                 pr_all = _aggregate_probes_from_tasks(tds_all) or pr_cached
+                pr_tr = _aggregate_probes_from_tasks(tds_tr) if tds_tr else None
+                pr_ho = _aggregate_probes_from_tasks(tds_ho) if tds_ho else None
                 dg_all = _aggregate_diagnostics_from_tasks(tds_all) or (payload.get("diagnostic_summary") or {}).get(
                     "all"
                 )
-                gate_all = evaluate_gate_feasibility(pr_all, dg_all)
+                dg_tr = _aggregate_diagnostics_from_tasks(tds_tr) if tds_tr else None
+                dg_ho = _aggregate_diagnostics_from_tasks(tds_ho) if tds_ho else None
+
+                ds_suite_id = str(dinfo.get("suite") or "")
+                gate_all = (
+                    evaluate_ecogym_gates_for_tasks(entries_all, suite_id=ds_suite_id)
+                    if entries_all
+                    else evaluate_gate_feasibility(pr_all, dg_all)
+                )
+                gate_tr = evaluate_ecogym_gates_for_tasks(entries_tr, suite_id=ds_suite_id) if entries_tr else None
+                gate_ho = evaluate_ecogym_gates_for_tasks(entries_ho, suite_id=ds_suite_id) if entries_ho else None
+                within_wall = bool(ds_compliance["within_judge_wall_limit"])
+
                 row_dict["strata_all"] = (payload.get("strata_means") or {}).get("all") or _aggregate_strata_from_tasks(
                     tds_all
                 )
                 row_dict["probes_all"] = pr_all
+                row_dict["probes_train"] = pr_tr
+                row_dict["probes_holdout"] = pr_ho
                 row_dict["probe_pass_rate"] = pr_all.get("pass_rate") if isinstance(pr_all, Mapping) else None
+                row_dict["task_avg_probe_pass_rate"] = gate_all.get("task_avg_probe_pass_rate")
                 row_dict["active_control_passed"] = (
                     pr_all.get("active_control_passed") if isinstance(pr_all, Mapping) else None
                 )
@@ -1394,16 +1910,28 @@ def build_summary(
                 row_dict["active_control_pass_rate"] = (
                     pr_all.get("active_control_pass_rate") if isinstance(pr_all, Mapping) else None
                 )
+                row_dict["task_avg_active_control_pass_rate"] = gate_all.get("task_avg_active_control_pass_rate")
                 row_dict["diagnostics_all"] = dg_all
+                row_dict["diagnostics_train"] = dg_tr
+                row_dict["diagnostics_holdout"] = dg_ho
                 row_dict["diagnostic_violation_rate"] = (
                     dg_all.get("mean_violation_rate") if isinstance(dg_all, Mapping) else None
                 )
                 row_dict["diagnostic_max_violation_rate"] = (
                     dg_all.get("max_violation_rate") if isinstance(dg_all, Mapping) else None
                 )
+                row_dict["gate_all"] = gate_all
+                row_dict["gate_train"] = gate_tr
+                row_dict["gate_holdout"] = gate_ho
                 row_dict["gate_feasible"] = gate_all["gate_feasible"]
                 row_dict["gate_status"] = gate_all["gate_status"]
                 row_dict["gate_reasons"] = gate_all["gate_reasons"]
+                row_dict["gate_feasible_train"] = gate_tr["gate_feasible"] if gate_tr else None
+                row_dict["gate_feasible_holdout"] = gate_ho["gate_feasible"] if gate_ho else None
+                row_dict["tier"] = _classify_tier(reg, gate_all["gate_feasible"], within_wall)
+                row_dict["holdout_tier"] = (
+                    _classify_tier(reg, gate_ho["gate_feasible"], within_wall) if gate_ho else None
+                )
                 row_dict["delta_vs_past_only_all"] = (
                     float(all_mean) - float(past_all_mean)
                     if all_mean is not None and past_all_mean is not None
@@ -1543,18 +2071,17 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
     lines.append("")
 
     # Section 2: Control World Model Suite Leaderboards
-    lines.append("## 2. Control World Model Suite Leaderboards (Gate-Feasible First, Accuracy, Active Control & Physics)")
+    lines.append("## 2. Control World Model Suite Leaderboards (3-Tier Exact `ecogym` GatePolicy Parity)")
     lines.append("")
     lines.append(
-        "> **Evaluation Axes & Gate-Feasibility**: "
-        "**Bounded Symmetric RMSE Skill** (Train / Holdout / All) · "
-        "**Δ vs `past_only_eq`** (Known-Future Conditioning Lift over past-only expert) · "
-        "**Strata** (`routine` vs `override` on Greenhouse; `routine` vs `override` dilution-shock on Microcosm) · "
-        "**Total Probes** & **Active Control Probes (`expected_sign != 0`)** · "
-        "**Pre-Clip Violation Rate** · "
-        "**Gate Status**: `Gate-Feasible` requires `probe_pass_rate >= 70%`, `active_control_pass_rate >= 70%` "
-        "(zero per-task collapse), and `max pre-clip violation <= 5%`. "
-        "Test-time adaptation (`R3_online`) models are explicitly tagged `` `R3_online` *(TTA)* ``."
+        "> **Exact `ecogym` GatePolicy & 3-Tier Evaluation Protocol**: "
+        "Every suite and split (**Train**, **Holdout**, **All**) is gated separately using "
+        "`ecogym.evaluation.gates.evaluate_candidate_gates(GatePolicy.from_suite_gates(...), incumbent_is_naive_template=True)` "
+        "(unweighted per-task `probe_pass_rate >= 70%`, automatic `50%` per-dataset-group floor when `>= 2` groups exist, "
+        "zero-task active-control collapse veto, and `max pre-clip violation <= 5%`), plus the `70%` Active-Control protocol floor "
+        "(`active_control_pass_rate >= 70%`) and `judge.Limits.total_seconds <= 1800s` per task per seed. "
+        "Leaderboards are strictly separated into **Tier 1 (`R2_static` Gate-Feasible)**, "
+        "**Tier 2 (`R3_online` TTA / test-time refitting)**, and **Tier 3 (Gate-Infeasible passive-only reference)**."
     )
     lines.append("")
 
@@ -1592,7 +2119,21 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
             reverse=True,
         )
-        gf_rows = list(s.get("gate_feasible_methods") or [r for r in sorted_all if r.get("gate_feasible") is True])
+        tier1_rows = list(s.get("tier1_r2_static_gate_feasible") or [])
+        tier2_rows = list(s.get("tier2_r3_online_tta") or [])
+        tier3_rows = list(s.get("tier3_gate_infeasible") or [])
+        if not tier1_rows and not tier2_rows and not tier3_rows:
+            tier1_rows = [
+                r
+                for r in sorted_all
+                if r.get("regime") != "R3_online" and r.get("gate_feasible") is True and r.get("within_judge_wall_limit", True)
+            ]
+            tier2_rows = [r for r in sorted_all if r.get("regime") == "R3_online"]
+            tier3_rows = [
+                r
+                for r in sorted_all
+                if r.get("regime") != "R3_online" and not (r.get("gate_feasible") is True and r.get("within_judge_wall_limit", True))
+            ]
 
         if is_gh:
             stratum_hdr = "Routine / Override"
@@ -1604,19 +2145,19 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             stratum_hdr = "Routine / Override-Shock"
             s_keys = ("routine", "override")
 
-        # 2.x.A: Dedicated Gate-Feasible Leaderboard
+        # 2.x.A: Tier 1 — R2_static Gate-Feasible Leaderboard (Primary Apples-to-Apples)
         lines.append(
-            f"#### 2.{idx_num}.A Gate-Feasible Leaderboard ({len(gf_rows)}/{len(sorted_all)} models pass "
-            "Probes >= 70%, Active Control >= 70%, Pre-Clip Viol <= 5%)"
+            f"#### 2.{idx_num}.A Tier 1 · `R2_static` Gate-Feasible Leaderboard — Primary Apples-to-Apples "
+            f"({len(tier1_rows)}/{len(sorted_all)} static models pass exact `ecogym` GatePolicy, AC >= 70%, Wall <= 1800s)"
         )
         lines.append("")
-        if gf_rows:
+        if tier1_rows:
             lines.append(
                 f"| # | Method | Track | Regime | Train ({s['n_train']}) | Holdout ({s['n_holdout']}) | All | "
-                f"Δ vs `past_only_eq` | Total Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Wall |"
+                f"Δ vs `past_only_eq` | Total Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Split Gates (Tr/HO/All) | Max 1-Seed Wall | Probe N |"
             )
-            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|")
-            for rank, row in enumerate(gf_rows, start=1):
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---|")
+            for rank, row in enumerate(tier1_rows, start=1):
                 lines.append(
                     f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
                     f"{_fmt_score_pm(row.get('train_mean'), row.get('train_std'))} | "
@@ -1626,78 +2167,147 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
                     f"{_fmt_probe_cell(row.get('probes_all'))} | "
                     f"{_fmt_active_control_cell(row.get('probes_all'))} | "
                     f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
-                    f"{_fmt_sec(row.get('wall_seconds'))} |"
+                    f"{_fmt_split_gates_cell(row)} | {_fmt_wall_limit_cell(row)} | {_fmt_probe_n_cell(row)} |"
+                )
+            ho_fail_t1 = [r for r in tier1_rows if r.get("gate_feasible_holdout") is False]
+            if ho_fail_t1:
+                names_txt = ", ".join(
+                    f"`{r['method']}` ({_fmt_gate_reasons_cell(r.get('gate_reasons_holdout'), max_len=70)})"
+                    for r in ho_fail_t1
+                )
+                lines.append("")
+                lines.append(
+                    f"> [!NOTE]\n"
+                    f"> **Holdout Gate Caveat**: Among Tier 1 All-task feasible models above, {names_txt} "
+                    f"**FAIL** exact `ecogym` Holdout-only gates (`HO:✗`; see Table `2.{idx_num}.D` for strict Holdout-split gating)."
                 )
         else:
-            lines.append("*No methods satisfied all causal and physical feasibility gates on this suite.*")
+            lines.append("*No `R2_static` methods satisfied exact `ecogym` causal, physical, and wall-time gates on this suite.*")
         lines.append("")
 
-        # 2.x.B: Full Leaderboard (including Gate-Infeasible and R3_online TTA)
-        lines.append(f"#### 2.{idx_num}.B Full Leaderboard (All {len(sorted_all)} Methods incl. Gate-Infeasible & `R3_online` TTA)")
-        lines.append("")
+        # 2.x.B: Tier 2 — R3_online (Test-Time Adaptation / Refitting)
         lines.append(
-            f"| # | Method | Track | Regime | Train ({s['n_train']}) | Holdout ({s['n_holdout']}) | All | "
-            f"Δ vs `past_only_eq` | {stratum_hdr} | Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Wall |"
+            f"#### 2.{idx_num}.B Tier 2 · `R3_online` Test-Time Adaptation / Refitting — Separate Protocol ({len(tier2_rows)} methods)"
         )
-        lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---:|")
-        for rank, row in enumerate(sorted_all, start=1):
-            st_all = row.get("strata_all") or {}
-            st_txt = f"{_fmt_score(st_all.get(s_keys[0]))} / {_fmt_score(st_all.get(s_keys[1]))}"
+        lines.append("")
+        if is_mc and is_disjoint:
             lines.append(
-                f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
-                f"{_fmt_score_pm(row.get('train_mean'), row.get('train_std'))} | "
-                f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
-                f"{_fmt_score_pm(row.get('all_mean'), row.get('all_std'))} | "
-                f"{_fmt_score(row.get('delta_vs_past_only_all'), signed=True)} | "
-                f"{st_txt} | {_fmt_probe_cell(row.get('probes_all'))} | "
-                f"{_fmt_active_control_cell(row.get('probes_all'))} | "
-                f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
-                f"{_fmt_sec(row.get('wall_seconds'))} |"
+                "> [!WARNING]\n"
+                "> **Microcosm `@2` Online TTA Well-Ordering & Wall-Time Disclosure**: In `control_loader.py` (`ms_pairs`), "
+                "the first `4/20` (B1) and `8/40` (B2) evaluation wells already cover `100%` of the unseen test environments, "
+                "so `R3_online` test-time refitting converts the remaining **80% of OOD test wells into in-distribution data**. "
+                "Moreover, single-seed wall times exceeding `judge.Limits.total_seconds = 1800s` (e.g., `TabICLv2_Online` up to `1888s/seed`) "
+                "are non-compliant with the `ecogym` judge budget."
             )
+            lines.append("")
+        if tier2_rows:
+            lines.append(
+                f"| # | Method | Track | Regime | Train ({s['n_train']}) | Holdout ({s['n_holdout']}) | All | "
+                f"Probes (All) | Active Ctrl (All) | Pre-Clip Viol | Gate Status | Split Gates (Tr/HO/All) | Max 1-Seed Wall | Online Hook | Gate Failure Reason(s) |"
+            )
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---:|---|---|")
+            for rank, row in enumerate(tier2_rows, start=1):
+                hook_txt = "`non-judge`" if row.get("uses_non_judge_online_probe_hook") else "`stream`"
+                lines.append(
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
+                    f"{_fmt_score_pm(row.get('train_mean'), row.get('train_std'))} | "
+                    f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
+                    f"{_fmt_score_pm(row.get('all_mean'), row.get('all_std'))} | "
+                    f"{_fmt_probe_cell(row.get('probes_all'))} | "
+                    f"{_fmt_active_control_cell(row.get('probes_all'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
+                    f"{_fmt_split_gates_cell(row)} | {_fmt_wall_limit_cell(row)} | {hook_txt} | "
+                    f"{_fmt_gate_reasons_cell(row.get('gate_reasons'))} |"
+                )
+        else:
+            lines.append("*No `R3_online` (TTA) methods evaluated on this suite.*")
         lines.append("")
 
-        # Holdout-only ranking
+        # 2.x.C: Tier 3 — Gate-Infeasible (Passive-Only Upper Reference)
+        lines.append(
+            f"#### 2.{idx_num}.C Tier 3 · Gate-Infeasible — Passive-Only Upper Reference ({len(tier3_rows)} disqualified static methods)"
+        )
+        lines.append("")
+        if tier3_rows:
+            lines.append(
+                f"| # | Method | Track | Regime | Train ({s['n_train']}) | Holdout ({s['n_holdout']}) | All | "
+                f"{stratum_hdr} | Probes (All) | Active Ctrl (All) | Pre-Clip Viol | Gate Status | Max 1-Seed Wall | Gate Failure Reason(s) |"
+            )
+            lines.append("|---:|---|---|---|---:|---:|---:|---|---:|---:|---:|---|---:|---|")
+            for rank, row in enumerate(tier3_rows, start=1):
+                st_all = row.get("strata_all") or {}
+                st_txt = f"{_fmt_score(st_all.get(s_keys[0]))} / {_fmt_score(st_all.get(s_keys[1]))}"
+                lines.append(
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
+                    f"{_fmt_score_pm(row.get('train_mean'), row.get('train_std'))} | "
+                    f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
+                    f"{_fmt_score_pm(row.get('all_mean'), row.get('all_std'))} | "
+                    f"{st_txt} | {_fmt_probe_cell(row.get('probes_all'))} | "
+                    f"{_fmt_active_control_cell(row.get('probes_all'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
+                    f"{_fmt_wall_limit_cell(row)} | {_fmt_gate_reasons_cell(row.get('gate_reasons'))} |"
+                )
+        else:
+            lines.append("*No gate-infeasible static methods on this suite.*")
+        lines.append("")
+
+        # 2.x.D: Unseen Holdout Ranking (STRICT Holdout-only probes, Active Ctrl, Viol & exact ecogym Holdout Gate)
         ho_rows = sorted(
             [r for r in s["methods"] if r.get("holdout_mean") is not None],
             key=lambda r: float(r["holdout_mean"]),
             reverse=True,
         )
         if ho_rows:
-            lines.append(f"#### 2.{idx_num}.C Unseen Holdout Ranking ({s['n_holdout']} holdout tasks)")
+            ho_t1 = [r for r in ho_rows if r.get("holdout_tier") == "tier1_r2_static_feasible"]
+            lines.append(
+                f"#### 2.{idx_num}.D Unseen Holdout Ranking ({s['n_holdout']} holdout tasks · Strict Holdout-Split `ecogym` Gate; "
+                f"{len(ho_t1)}/{len(ho_rows)} `R2_static` Holdout-Feasible)"
+            )
             lines.append("")
             lines.append(
-                "| Rank | Method | Track | Regime | Holdout | Δ vs `past_only_eq` (ho) | Δ vs `expert_eq` (ho) | Probes (All) | Active Ctrl (All) | Pre-Clip Viol | Gate Status |"
+                "| Rank | Method | Track | Regime | Holdout | Δ vs `past_only_eq` (HO) | Δ vs `expert_eq` (HO) | "
+                "Probes (HO) | Active Ctrl (HO) | Pre-Clip Viol (HO) | Gate Status (HO) | Tier (HO) | Holdout Failure Reason(s) |"
             )
-            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|")
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---|")
             for rank, row in enumerate(ho_rows, start=1):
                 lines.append(
                     f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
                     f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
                     f"{_fmt_score(row.get('delta_vs_past_only_holdout'), signed=True)} | "
                     f"{_fmt_score(row.get('delta_vs_expert_holdout'), signed=True)} | "
-                    f"{_fmt_probe_cell(row.get('probes_all'))} | {_fmt_active_control_cell(row.get('probes_all'))} | "
-                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} |"
+                    f"{_fmt_probe_cell(row.get('probes_holdout'))} | {_fmt_active_control_cell(row.get('probes_holdout'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_holdout'))} | {_fmt_gate_cell(row, split='holdout')} | "
+                    f"{_fmt_tier_cell(row, split='holdout')} | {_fmt_gate_reasons_cell(row.get('gate_reasons_holdout'))} |"
                 )
             lines.append("")
 
-        # Track champions
-        lines.append(f"#### 2.{idx_num}.D Best Method per Evaluation Track")
+        # 2.x.E: Track champions
+        lines.append(f"#### 2.{idx_num}.E Best Method per Evaluation Track")
         lines.append("")
-        lines.append("| Evaluation Track | Best Gate-Feasible (All) | Best Overall (All) | Best on Holdout | Best Active Control Probes |")
+        lines.append(
+            "| Evaluation Track | Best Gate-Feasible (All, <=1800s) | Best Holdout Gate-Feasible (HO, <=1800s) | Best Overall Passive (All) | Best Active Control Probes (All) |"
+        )
         lines.append("|---|---|---|---|---|")
         for t_id in (TRACK_FOUNDATION, TRACK_R2_SCRATCH, TRACK_R3_ONLINE, TRACK_BUILTIN):
             t_rows = list((s.get("tracks") or {}).get(t_id) or [])
             if not t_rows:
                 lines.append(f"| {TRACK_LABELS[t_id]} | — | — | — | — |")
                 continue
-            gf_t = [r for r in t_rows if r.get("gate_feasible") is True]
+            gf_t = [r for r in t_rows if r.get("gate_feasible") is True and r.get("within_judge_wall_limit", True)]
+            gf_ho_t = [
+                r
+                for r in t_rows
+                if r.get("gate_feasible_holdout") is True
+                and r.get("within_judge_wall_limit", True)
+                and r.get("holdout_mean") is not None
+            ]
             b_gf = (
                 max(gf_t, key=lambda r: float(r["all_mean"]) if r.get("all_mean") is not None else -999.0)
                 if gf_t
                 else None
             )
+            b_gf_ho = max(gf_ho_t, key=lambda r: float(r["holdout_mean"])) if gf_ho_t else None
             b_all = max(t_rows, key=lambda r: float(r["all_mean"]) if r.get("all_mean") is not None else -999.0)
-            b_ho = max(t_rows, key=lambda r: float(r["holdout_mean"]) if r.get("holdout_mean") is not None else -999.0)
             ac_candidates = [r for r in t_rows if isinstance(r.get("active_control_pass_rate"), (int, float))]
             if ac_candidates:
                 b_pr = max(
@@ -1725,9 +2335,14 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
                 if b_gf
                 else "*None feasible*"
             )
+            gf_ho_txt = (
+                f"`{b_gf_ho['method']}` (`{_fmt_score_pm(b_gf_ho.get('holdout_mean'), b_gf_ho.get('holdout_std'))}`)"
+                if b_gf_ho
+                else "*None feasible*"
+            )
             lines.append(
-                f"| {TRACK_LABELS[t_id]} | {gf_txt} | `{b_all['method']}` (`{_fmt_score_pm(b_all.get('all_mean'), b_all.get('all_std'))}`) | "
-                f"`{b_ho['method']}` (`{_fmt_score_pm(b_ho.get('holdout_mean'), b_ho.get('holdout_std'))}`) | {pr_txt} |"
+                f"| {TRACK_LABELS[t_id]} | {gf_txt} | {gf_ho_txt} | "
+                f"`{b_all['method']}` (`{_fmt_score_pm(b_all.get('all_mean'), b_all.get('all_std'))}`) | {pr_txt} |"
             )
         lines.append("")
 
@@ -1787,9 +2402,9 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             s_keys = ("routine", "override")
             s_hdr = "Routine / Override" if d["domain"] == "greenhouse" else "Routine / Dilution"
             lines.append(
-                f"| # | Method | Track | Regime | Train | Holdout | All | Δ vs `past_only_eq` | {s_hdr} | Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Horizons ({h_label}) | Wall |"
+                f"| # | Method | Track | Regime | Train | Holdout | All | Δ vs `past_only_eq` | {s_hdr} | Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Split Gates (Tr/HO/All) | Horizons ({h_label}) | Max 1-Seed Wall | Probe N |"
             )
-            lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---|---:|")
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---|---|---:|---|")
             for rank, row in enumerate(d["methods"], start=1):
                 st_all = row.get("strata_all") or {}
                 st_txt = f"{_fmt_score(st_all.get(s_keys[0]))} / {_fmt_score(st_all.get(s_keys[1]))}"
@@ -1802,7 +2417,8 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
                     f"{st_txt} | {_fmt_probe_cell(row.get('probes_all'))} | "
                     f"{_fmt_active_control_cell(row.get('probes_all'))} | "
                     f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
-                    f"{_fmt_horizons(row['horizons_all'], horizons)} | {_fmt_sec(row['wall_seconds'])} |"
+                    f"{_fmt_split_gates_cell(row)} | {_fmt_horizons(row['horizons_all'], horizons)} | "
+                    f"{_fmt_wall_limit_cell(row)} | {_fmt_probe_n_cell(row)} |"
                 )
             lines.append("")
 

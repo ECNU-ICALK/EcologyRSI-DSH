@@ -10,7 +10,7 @@
   "track": "builtin",
   "status": "ok",
   "error": null,
-  "timestamp_utc": "2026-12-28T04:55:26Z",
+  "timestamp_utc": "2026-12-30T18:47:21Z",
   "seed": 0,
   "seeds": [
     0
@@ -31,13 +31,18 @@
     "label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores)"
   },
   "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores)",
+  "probe_sample_size": 32,
+  "judge_wall_limit_seconds": 1800.0,
+  "max_seed_wall_seconds": 0.3623,
+  "within_judge_wall_limit": true,
+  "uses_non_judge_online_probe_hook": false,
   "train_mean": 0.21466191804311444,
   "holdout_mean": 0.25572695601473133,
   "all_mean": 0.22287492563743783,
   "coverage_min": 1.0,
   "coverage_mean": 1.0,
-  "fit_seconds": 1.7142,
-  "wall_seconds": 1.7142,
+  "fit_seconds": 1.6965,
+  "wall_seconds": 1.6965,
   "horizon_means": {
     "train": {
       "1": 0.2516426913978863,
@@ -87,8 +92,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.3111,
-      "wall_seconds": 0.3111,
+      "fit_seconds": 0.3124,
+      "wall_seconds": 0.3124,
       "horizons": {
         "1": 0.3132085825262566,
         "6": 0.1966892713892228,
@@ -327,7 +332,10 @@
           "active_control_pass_rate": 1.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 1.0,
+          "active_control_mean_compliance_rate": 1.0,
+          "min_compliance_margin": 0.05
         },
         "probes": [
           {
@@ -374,11 +382,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.5986893677774541,
+            "mean_delta": 0.598689367777454,
             "median_delta": 0.5914454984261823,
             "p10_delta": 0.44740332779318237,
             "p90_delta": 0.7572192771129984,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -391,11 +399,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 58.00850703164176,
+            "mean_delta": 57.97671177383294,
             "median_delta": 57.301474660877716,
             "p10_delta": 44.32917021337937,
             "p90_delta": 72.49026199409468,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -412,7 +420,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -510,7 +518,13 @@
         }
       },
       "extra": {
-        "family": "builtin"
+        "family": "builtin",
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.3124,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens": {
@@ -527,8 +541,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.3616,
-      "wall_seconds": 0.3616,
+      "fit_seconds": 0.3545,
+      "wall_seconds": 0.3545,
       "horizons": {
         "1": 0.16240442912038494,
         "6": 0.30113592168413506,
@@ -767,7 +781,10 @@
           "active_control_pass_rate": 1.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 1.0,
+          "active_control_mean_compliance_rate": 1.0,
+          "min_compliance_margin": 0.05
         },
         "probes": [
           {
@@ -780,11 +797,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.41085956639559634,
+            "mean_delta": 0.4114731306748112,
             "median_delta": 0.41687442597979185,
             "p10_delta": 0.3947814124820965,
             "p90_delta": 0.42276355356254314,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -797,11 +814,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.055391463200238224,
+            "mean_delta": 0.05543967199239743,
             "median_delta": 0.061181397298303075,
             "p10_delta": 0.04207848356458188,
             "p90_delta": 0.06305913511430727,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -812,13 +829,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9947916666666666,
-            "strict_sign_rate": 0.9947916666666666,
-            "mean_delta": 0.0198958333333335,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 0.020000000000000167,
             "median_delta": 0.019999999999999574,
             "p10_delta": 0.019999999999999574,
             "p90_delta": 0.020000000000003126,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -831,11 +848,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 44.793872742531754,
+            "mean_delta": 44.70183427172316,
             "median_delta": 45.02066833104834,
             "p10_delta": 42.33317187699663,
             "p90_delta": 47.30896084030189,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -852,7 +869,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -950,7 +967,13 @@
         }
       },
       "extra": {
-        "family": "builtin"
+        "family": "builtin",
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.3545,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:Croperators": {
@@ -967,8 +990,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.3702,
-      "wall_seconds": 0.3702,
+      "fit_seconds": 0.3623,
+      "wall_seconds": 0.3623,
       "horizons": {
         "1": 0.329877294562868,
         "6": 0.2362808349245445,
@@ -1207,7 +1230,10 @@
           "active_control_pass_rate": 1.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 0.9979,
+          "active_control_mean_compliance_rate": 0.9974,
+          "min_compliance_margin": 0.05
         },
         "probes": [
           {
@@ -1218,13 +1244,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9947916666666666,
-            "strict_sign_rate": 0.9947916666666666,
-            "mean_delta": 0.5854865731523301,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 0.5859956708620714,
             "median_delta": 0.5578555078446747,
             "p10_delta": 0.5180227318269353,
             "p90_delta": 0.7138457596464605,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1235,13 +1261,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9947916666666666,
-            "strict_sign_rate": 0.9947916666666666,
-            "mean_delta": 0.02257109030268048,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 0.022553786338514736,
             "median_delta": 0.02353504536584966,
-            "p10_delta": 0.010024325021252061,
+            "p10_delta": 0.010024325021252112,
             "p90_delta": 0.03499689232472486,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1253,12 +1279,12 @@
             "status": "passed",
             "passed": true,
             "compliance_rate": 0.9895833333333334,
-            "strict_sign_rate": 0.9947916666666666,
-            "mean_delta": 0.08798145187922814,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 0.0890351394836475,
             "median_delta": 0.030460989049398535,
             "p10_delta": 0.019999999999999574,
             "p90_delta": 0.21718320708896854,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1269,13 +1295,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9947916666666666,
-            "strict_sign_rate": 0.9947916666666666,
-            "mean_delta": 35.43228321952588,
-            "median_delta": 28.783289078924895,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 35.71078427937611,
+            "median_delta": 28.78328907892478,
             "p10_delta": 21.844447625246403,
             "p90_delta": 57.044629985580514,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1292,7 +1318,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -1390,7 +1416,13 @@
         }
       },
       "extra": {
-        "family": "builtin"
+        "family": "builtin",
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.3623,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:iGrow": {
@@ -1407,8 +1439,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.3363,
-      "wall_seconds": 0.3363,
+      "fit_seconds": 0.3321,
+      "wall_seconds": 0.3321,
       "horizons": {
         "1": 0.2010804593820356,
         "6": 0.11131238399080731,
@@ -1647,7 +1679,10 @@
           "active_control_pass_rate": 1.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 1.0,
+          "active_control_mean_compliance_rate": 1.0,
+          "min_compliance_margin": 0.05
         },
         "probes": [
           {
@@ -1660,11 +1695,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.7663800295616149,
+            "mean_delta": 0.7664318712977579,
             "median_delta": 0.8065913904120308,
             "p10_delta": 0.5941461463708286,
             "p90_delta": 0.904181100896956,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1677,11 +1712,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.045204604189651304,
+            "mean_delta": 0.04521291018203891,
             "median_delta": 0.0373516962083813,
             "p10_delta": 0.02745179135467346,
             "p90_delta": 0.07173615402966504,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1694,11 +1729,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.2897955186724928,
+            "mean_delta": 0.2891946875670483,
             "median_delta": 0.2888121951528895,
             "p10_delta": 0.21202255167539974,
             "p90_delta": 0.3739592891381882,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1711,11 +1746,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 54.50907289333457,
+            "mean_delta": 54.088206216373976,
             "median_delta": 54.86995381952772,
             "p10_delta": 37.231003589050374,
             "p90_delta": 74.09042310234986,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1732,7 +1767,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -1830,7 +1865,13 @@
         }
       },
       "extra": {
-        "family": "builtin"
+        "family": "builtin",
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.3321,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:Sonoma": {
@@ -1847,8 +1888,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.335,
-      "wall_seconds": 0.335,
+      "fit_seconds": 0.3352,
+      "wall_seconds": 0.3352,
       "horizons": {
         "1": 0.3595781897678367,
         "6": 0.2239083914994024,
@@ -2087,7 +2128,10 @@
           "active_control_pass_rate": 1.0,
           "invariance_total": 1,
           "invariance_passed": 1,
-          "invariance_pass_rate": 1.0
+          "invariance_pass_rate": 1.0,
+          "mean_compliance_rate": 1.0,
+          "active_control_mean_compliance_rate": 1.0,
+          "min_compliance_margin": 0.05
         },
         "probes": [
           {
@@ -2100,11 +2144,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.1940387803471674,
+            "mean_delta": 0.19333391592551294,
             "median_delta": 0.19269728878382963,
             "p10_delta": 0.10229512930959217,
             "p90_delta": 0.28923851621304664,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -2117,11 +2161,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 0.01432398107878515,
+            "mean_delta": 0.014237030142766926,
             "median_delta": 0.006000000000000005,
             "p10_delta": 0.006000000000000005,
-            "p90_delta": 0.031232796044410142,
-            "n_total": 192,
+            "p90_delta": 0.03123279604441012,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -2132,13 +2176,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9947916666666666,
-            "strict_sign_rate": 0.9947916666666666,
-            "mean_delta": 0.5345646244145786,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 0.5407465611486402,
             "median_delta": 0.6390540829673093,
             "p10_delta": 0.35366070715859976,
             "p90_delta": 0.6455208292160677,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -2151,11 +2195,11 @@
             "passed": true,
             "compliance_rate": 1.0,
             "strict_sign_rate": 1.0,
-            "mean_delta": 57.294714854766845,
-            "median_delta": 62.22832160331927,
+            "mean_delta": 57.601717105024726,
+            "median_delta": 62.2283216033193,
             "p10_delta": 49.851743810100174,
             "p90_delta": 63.49083381227899,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -2172,7 +2216,7 @@
             "median_delta": 0.0,
             "p10_delta": 0.0,
             "p90_delta": 0.0,
-            "n_total": 192,
+            "n_total": 96,
             "reason": "ok"
           }
         ]
@@ -2270,12 +2314,23 @@
         }
       },
       "extra": {
-        "family": "builtin"
+        "family": "builtin",
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 0.3352,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": false
       }
     }
   },
   "extra": {
-    "family": "builtin"
+    "family": "builtin",
+    "probe_sample_size": 32,
+    "judge_wall_limit_seconds": 1800.0,
+    "max_seed_wall_seconds": 0.3623,
+    "within_judge_wall_limit": true,
+    "uses_non_judge_online_probe_hook": false
   },
   "strata_means": {
     "train": {

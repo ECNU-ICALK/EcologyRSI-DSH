@@ -41,15 +41,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SUMMARY_JSON = REPO_ROOT / "benchmarks" / "external_baselines" / "results" / "benchmark_summary.json"
+DEFAULT_RESULTS_DIR_V2_DISJOINT = REPO_ROOT / "benchmarks" / "external_baselines" / "results_v2_control_disjoint"
+DEFAULT_SUMMARY_JSON = DEFAULT_RESULTS_DIR_V2_DISJOINT / "benchmark_summary.json"
 DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "images"
 
 # Colorblind-friendly, high-contrast publication palette aligned with the Four-Track taxonomy
 PALETTE: dict[str, str] = {
     "evo_best": "#D62839",      # Track IV: EcoGym best / adopted self-evolution
     "evo_prev": "#F08080",      # Track IV: earlier evolution milestone
+    "tsfm_causal": "#0284C7",   # Track I: Pretrained foundation models (Causal Action-Masked)
     "tsfm_tabfm": "#2563EB",    # Track I: Pretrained GPU foundation models (TSFM / TabFM)
-    "tree_online": "#0D9488",   # Track III: Online causal streaming / adaptive competitors
+    "tree_online": "#0D9488",   # Track III: Online causal streaming / adaptive competitors (R3 TTA)
     "gbdt_ml": "#D97706",       # Track II (CPU): GBDTs, trees, statistical, ecology & SciML
     "dl_scratch": "#7C3AED",    # Track II (GPU/DL): From-scratch deep TS / tabular DL / ODE / RNN
     "builtin": "#64748B",       # Built-in reference baselines
@@ -57,8 +59,9 @@ PALETTE: dict[str, str] = {
 
 LEGEND_ITEMS_EN: list[tuple[str, str]] = [
     ("evo_best", "Track IV: EcoGym Evolved Harness (Best)"),
+    ("tsfm_causal", "Track I: Foundation (Causal Action-Masked)"),
     ("tsfm_tabfm", "Track I: Pretrained Foundation (TSFM / TabFM)"),
-    ("tree_online", "Track III: R3 Online Causal Streaming"),
+    ("tree_online", "Track III: R3 Online Causal (TTA)"),
     ("gbdt_ml", "Track II: R2 Classical / GBDT / Ecology (CPU)"),
     ("dl_scratch", "Track II: R2 Deep TS / Tabular DL / SciML"),
     ("builtin", "Built-in Reference (expert_eq / recipe / naive)"),
@@ -66,13 +69,21 @@ LEGEND_ITEMS_EN: list[tuple[str, str]] = [
 
 LEGEND_ITEMS_ZH: list[tuple[str, str]] = [
     ("evo_best", "Track IV: EcoGym 自进化（最优/采纳）"),
+    ("tsfm_causal", "Track I: 因果动作掩码基础模型 (Action-Masked FM)"),
     ("tsfm_tabfm", "Track I: 预训练基础模型 (TSFM / TabFM)"),
-    ("tree_online", "Track III: R3 在线因果流式基线"),
+    ("tree_online", "Track III: R3 在线因果流式基线 (TTA)"),
     ("gbdt_ml", "Track II: R2 GBDT / 树 / 统计 / 生态动力学"),
     ("dl_scratch", "Track II: R2 从零深度时序 / 表格 DL / SciML"),
     ("builtin", "内置基准 (expert_eq / recipe_seed / naive)"),
 ]
 
+_CAUSAL_FM_METHODS = frozenset(
+    {
+        "Chronos3_Small_WeatherOnly",
+        "Chronos3_Small_ActionMasked",
+        "Chronos2_ActionMasked",
+    }
+)
 _DL_SCRATCH_TOKENS = ("revin", "gru", "tabm", "realmlp", "mirnn", "nsm_ude", "patchtst", "itransformer", "timexer", "neuralode")
 _CJK_FONT_CANDIDATES = (
     "PingFang SC",
@@ -106,6 +117,15 @@ def classify_paradigm(method: str, row: Mapping[str, Any] | None = None) -> str:
         return "evo_best"
     if track == "track3_r3_online" or regime == "R3_online" or low.startswith("online_") or low.endswith("_online"):
         return "tree_online"
+    if (
+        method in _CAUSAL_FM_METHODS
+        or bool((row or {}).get("is_causal_action_masked_fm"))
+        or (
+            low.startswith(("chronos", "timesfm", "tirex", "tabicl", "tabpfn", "moirai"))
+            and ("actionmasked" in low or "action_masked" in low or "weatheronly" in low or "weather_only" in low)
+        )
+    ):
+        return "tsfm_causal"
     if track == "track1_foundation" or low.startswith(("chronos", "timesfm", "tirex", "tabicl", "tabpfn", "moirai")):
         return "tsfm_tabfm"
     if any(tok in low for tok in _DL_SCRATCH_TOKENS):
@@ -227,9 +247,40 @@ def _draw_bars(
         color = PALETTE.get(cat, PALETTE["gbdt_ml"])
         is_evo_best = cat == "evo_best"
         is_evo_prev = cat == "evo_prev"
-        edgecolor = "#7F1D1D" if is_evo_best else ("#B91C1C" if is_evo_prev else "none")
-        lw = 1.4 if is_evo_best else (1.0 if is_evo_prev else 0.0)
-        alpha = 0.96 if is_evo_best else (0.85 if is_evo_prev else 0.90)
+        gate_flag = row.get("gate_feasible")
+        is_online_tta = bool(row.get("is_online_tta"))
+        within_wall = row.get("within_judge_wall_limit", True)
+        is_disqualified = (gate_flag is False) or (within_wall is False)
+
+        hatch: str | None = None
+        linestyle = "-"
+        if is_evo_best:
+            edgecolor = "#7F1D1D"
+            lw = 1.4
+            alpha = 0.96
+        elif is_evo_prev:
+            edgecolor = "#B91C1C"
+            lw = 1.0
+            alpha = 0.85
+        elif is_disqualified:
+            hatch = "xxx" if is_online_tta else "///"
+            edgecolor = "#475569"
+            lw = 0.8
+            alpha = 0.42
+            linestyle = "--" if is_online_tta else "-"
+        elif is_online_tta:
+            edgecolor = "#0F766E"
+            lw = 1.25
+            alpha = 0.88
+            linestyle = "--"
+        elif gate_flag is True:
+            edgecolor = "#0F172A"
+            lw = 0.85
+            alpha = 0.94
+        else:
+            edgecolor = "none"
+            lw = 0.0
+            alpha = 0.90
 
         ax.barh(
             i,
@@ -238,6 +289,8 @@ def _draw_bars(
             color=color,
             edgecolor=edgecolor,
             linewidth=lw,
+            linestyle=linestyle,
+            hatch=hatch,
             alpha=alpha,
             zorder=3,
         )
@@ -280,8 +333,16 @@ def _draw_bars(
             text = f"{val:+.4f}±{err:.3f}"
         else:
             text = f"{val:+.4f}"
-        weight = "bold" if is_evo_best else "normal"
-        tcolor = "#991B1B" if is_evo_best else ("#9F1239" if is_evo_prev else "#1E293B")
+        if gate_flag is False and "[Infeasible]" not in text:
+            text += " [Infeasible]"
+        if within_wall is False and "[>1800s]" not in text:
+            text += " [>1800s]"
+        weight = "bold" if (is_evo_best or (gate_flag is True and not is_online_tta and not is_disqualified)) else "normal"
+        tcolor = (
+            "#991B1B"
+            if is_evo_best
+            else ("#9F1239" if is_evo_prev else ("#64748B" if is_disqualified else "#1E293B"))
+        )
 
         if val >= 0:
             ax.text(
@@ -313,11 +374,17 @@ def _draw_bars(
     ax.set_yticks(y_pos)
     ax.set_yticklabels([r["label"] for r in rows], fontsize=fontsize_tick)
     for tick, row in zip(ax.get_yticklabels(), rows, strict=True):
+        is_disq = (row.get("gate_feasible") is False) or (row.get("within_judge_wall_limit") is False)
         if row["category"] == "evo_best":
             tick.set_fontweight("bold")
             tick.set_color("#991B1B")
         elif row["category"] == "evo_prev":
             tick.set_color("#9F1239")
+        elif is_disq:
+            tick.set_color("#64748B")
+        elif row.get("gate_feasible") is True and not row.get("is_online_tta"):
+            tick.set_fontweight("bold")
+            tick.set_color("#0F172A")
 
     ax.invert_yaxis()
     ax.set_xlim(*xlim)
@@ -375,10 +442,37 @@ def _add_shared_legend(
 
 def _regime_tag(regime: str) -> str:
     if regime == "R3_online":
-        return "R3"
+        return "R3 TTA"
     if regime == "R1_cal_fit":
         return "R1"
     return "R2"
+
+
+def _gate_legend_handles() -> list[Any]:
+    return [
+        mpatches.Patch(
+            facecolor="#94A3B8",
+            edgecolor="#0F172A",
+            linewidth=0.9,
+            alpha=0.94,
+            label="Solid: R2_static Gate-Feasible (ecogym GatePolicy)",
+        ),
+        mpatches.Patch(
+            facecolor="#CBD5E1",
+            edgecolor="#475569",
+            hatch="///",
+            linewidth=0.8,
+            alpha=0.55,
+            label="Hatched (///): Gate-Infeasible (fails probes/physics)",
+        ),
+        mpatches.Patch(
+            facecolor="#CCFBF1",
+            edgecolor="#0F766E",
+            linestyle="--",
+            linewidth=1.1,
+            label="Dashed / (R3 TTA): Test-Time Adaptation (separate)",
+        ),
+    ]
 
 
 def _collect_domain_rows(
@@ -683,6 +777,63 @@ def plot_microcosm_fair(summary: Mapping[str, Any], out_path: Path, *, lang: str
     return out_path
 
 
+def _split_probe_and_gate_fields(m_obj: Mapping[str, Any], split: str) -> dict[str, Any]:
+    """Extract strictly split-matched probe, active-control, diagnostic, and gate fields."""
+    if split == "train":
+        pr_blk = m_obj.get("probes_train")
+        dg_blk = m_obj.get("diagnostics_train")
+        gate_flag = m_obj.get("gate_feasible_train")
+        pr_rate = m_obj.get("task_avg_probe_pass_rate_train")
+        if pr_rate is None:
+            pr_rate = m_obj.get("probe_pass_rate_train")
+        if pr_rate is None and isinstance(pr_blk, Mapping):
+            pr_rate = pr_blk.get("pass_rate")
+        ac_rate = m_obj.get("task_avg_active_control_pass_rate_train")
+        if ac_rate is None:
+            ac_rate = m_obj.get("active_control_pass_rate_train")
+        if ac_rate is None and isinstance(pr_blk, Mapping):
+            ac_rate = pr_blk.get("active_control_pass_rate")
+    elif split == "holdout":
+        pr_blk = m_obj.get("probes_holdout")
+        dg_blk = m_obj.get("diagnostics_holdout")
+        gate_flag = m_obj.get("gate_feasible_holdout")
+        pr_rate = m_obj.get("task_avg_probe_pass_rate_holdout")
+        if pr_rate is None:
+            pr_rate = m_obj.get("probe_pass_rate_holdout")
+        if pr_rate is None and isinstance(pr_blk, Mapping):
+            pr_rate = pr_blk.get("pass_rate")
+        ac_rate = m_obj.get("task_avg_active_control_pass_rate_holdout")
+        if ac_rate is None:
+            ac_rate = m_obj.get("active_control_pass_rate_holdout")
+        if ac_rate is None and isinstance(pr_blk, Mapping):
+            ac_rate = pr_blk.get("active_control_pass_rate")
+    else:
+        pr_blk = m_obj.get("probes_all")
+        dg_blk = m_obj.get("diagnostics_all")
+        gate_flag = m_obj.get("gate_feasible")
+        pr_rate = m_obj.get("probe_pass_rate")
+        if pr_rate is None:
+            pr_rate = m_obj.get("task_avg_probe_pass_rate")
+        ac_rate = m_obj.get("active_control_pass_rate")
+        if ac_rate is None:
+            ac_rate = m_obj.get("task_avg_active_control_pass_rate")
+
+    viol_rate = (
+        dg_blk.get("mean_violation_rate")
+        if isinstance(dg_blk, Mapping)
+        else (m_obj.get("diagnostic_violation_rate") if split == "all" else None)
+    )
+    # Fall back to legacy all-task keys ONLY if summary predates split-specific schema
+    if split != "all" and pr_blk is None and gate_flag is None:
+        gate_flag = m_obj.get("gate_feasible")
+    return {
+        "probe_pass_rate": pr_rate,
+        "active_control_pass_rate": ac_rate,
+        "gate_feasible": gate_flag,
+        "diagnostic_violation_rate": viol_rate,
+    }
+
+
 def _collect_v2_domain_rows(
     summary: Mapping[str, Any],
     suite_id: str,
@@ -690,7 +841,7 @@ def _collect_v2_domain_rows(
     split: str = "all",
     max_methods: int | None = None,
 ) -> tuple[list[dict[str, Any]], float | None, float | None, bool]:
-    """Collect ranked v2 Control World Model rows with strata, probe pass rate, and past-only reference."""
+    """Collect ranked v2 Control World Model rows with strictly split-matched strata, probe, and gate metrics."""
     suite = (summary.get("suites") or {}).get(suite_id) or {}
     methods = list(suite.get("methods") or [])
     ds_tuple = tuple(suite.get("datasets") or ())
@@ -718,24 +869,26 @@ def _collect_v2_domain_rows(
                 expert_val = float(val)
             elif m == "past_only_expert_equal_history":
                 past_only_val = float(val)
-            st = m_obj.get(strata_key) or m_obj.get("strata_all") or {}
+            st = m_obj.get(strata_key) or (m_obj.get("strata_all") if split == "all" else {}) or {}
             d_means = m_obj.get(ds_means_key) or {}
-            pr_rate = m_obj.get("probe_pass_rate")
-            ac_rate = m_obj.get("active_control_pass_rate")
-            viol_rate = m_obj.get("diagnostic_violation_rate")
+            sp_fields = _split_probe_and_gate_fields(m_obj, split)
+            regime_str = str(m_obj.get("regime", "R2_static"))
             row: dict[str, Any] = {
                 "method": m,
-                "label": f"{m} ({_regime_tag(str(m_obj.get('regime', 'R2_static')))})",
+                "label": f"{m} ({_regime_tag(regime_str)})",
                 "value": float(val),
                 "err": m_obj.get(err_key),
                 "category": classify_paradigm(m, m_obj),
+                "regime": regime_str,
+                "is_online_tta": bool(m_obj.get("is_online_tta") or regime_str == "R3_online"),
+                "within_judge_wall_limit": m_obj.get("within_judge_wall_limit", True),
                 "routine": st.get("routine"),
                 "override": st.get("override"),
                 "dilution_shock": st.get("dilution_shock") if st.get("dilution_shock") is not None else st.get("override"),
-                "probe_pass_rate": pr_rate,
-                "active_control_pass_rate": ac_rate,
-                "gate_feasible": m_obj.get("gate_feasible"),
-                "diagnostic_violation_rate": viol_rate,
+                "probe_pass_rate": sp_fields["probe_pass_rate"],
+                "active_control_pass_rate": sp_fields["active_control_pass_rate"],
+                "gate_feasible": sp_fields["gate_feasible"],
+                "diagnostic_violation_rate": sp_fields["diagnostic_violation_rate"],
                 "delta_vs_past_only": m_obj.get(f"delta_vs_past_only_{split}"),
             }
             if len(ds_tuple) == 2:
@@ -766,24 +919,30 @@ def _collect_v2_domain_rows(
             elif m == "past_only_expert_equal_history":
                 past_only_val = mean_v
             n_ok = sum(int(e[1].get("n_tasks_ok", 0)) for e in entries)
-            pr_vals = [float(e[1]["probe_pass_rate"]) for e in entries if isinstance(e[1].get("probe_pass_rate"), (int, float))]
+            sp_list = [_split_probe_and_gate_fields(e[1], split) for e in entries]
+            pr_vals = [float(x["probe_pass_rate"]) for x in sp_list if isinstance(x.get("probe_pass_rate"), (int, float))]
             ac_vals = [
-                float(e[1]["active_control_pass_rate"])
-                for e in entries
-                if isinstance(e[1].get("active_control_pass_rate"), (int, float))
+                float(x["active_control_pass_rate"])
+                for x in sp_list
+                if isinstance(x.get("active_control_pass_rate"), (int, float))
             ]
             vr_vals = [
-                float(e[1]["diagnostic_violation_rate"])
-                for e in entries
-                if isinstance(e[1].get("diagnostic_violation_rate"), (int, float))
+                float(x["diagnostic_violation_rate"])
+                for x in sp_list
+                if isinstance(x.get("diagnostic_violation_rate"), (int, float))
             ]
-            gf_flags = [e[1].get("gate_feasible") for e in entries if isinstance(e[1].get("gate_feasible"), bool)]
+            gf_flags = [x.get("gate_feasible") for x in sp_list if isinstance(x.get("gate_feasible"), bool)]
+            wall_flags = [e[1].get("within_judge_wall_limit") for e in entries if isinstance(e[1].get("within_judge_wall_limit"), bool)]
+            regime_str = str(ref_obj.get("regime", "R2_static"))
             rows.append(
                 {
                     "method": m,
-                    "label": f"{m} ({_regime_tag(str(ref_obj.get('regime', 'R2_static')))}, n={n_ok})",
+                    "label": f"{m} ({_regime_tag(regime_str)}, n={n_ok})",
                     "value": mean_v,
                     "category": classify_paradigm(m, ref_obj),
+                    "regime": regime_str,
+                    "is_online_tta": bool(ref_obj.get("is_online_tta") or regime_str == "R3_online"),
+                    "within_judge_wall_limit": all(wall_flags) if wall_flags else True,
                     "probe_pass_rate": float(np.mean(pr_vals)) if pr_vals else None,
                     "active_control_pass_rate": float(np.mean(ac_vals)) if ac_vals else None,
                     "gate_feasible": all(gf_flags) if gf_flags else None,
@@ -896,8 +1055,8 @@ def plot_control_v2_overview(summary: Mapping[str, Any], out_path: Path, *, lang
     )
     ax_r.set_xlabel("Bounded Symmetric RMSE Skill (All Tasks Mean)", fontsize=9.4, labelpad=7)
 
-    _add_shared_legend(fig, lang="en", y=0.012)
-    plt.subplots_adjust(left=0.185, right=0.985, top=0.888, bottom=0.125, wspace=0.46)
+    _add_shared_legend(fig, lang="en", extra_handles=_gate_legend_handles(), y=0.008)
+    plt.subplots_adjust(left=0.195, right=0.985, top=0.888, bottom=0.155, wspace=0.46)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220)
     plt.close(fig)
@@ -969,9 +1128,10 @@ def plot_control_v2_greenhouse(summary: Mapping[str, Any], out_path: Path, *, la
     dot_handles = [
         mlines.Line2D([], [], color="none", marker="o", markersize=6.2, markerfacecolor="#0F172A", markeredgecolor="#FFFFFF", label="Routine stratum"),
         mlines.Line2D([], [], color="none", marker="D", markersize=5.8, markerfacecolor="#DC2626", markeredgecolor="#FFFFFF", label="Override stratum"),
+        *_gate_legend_handles(),
     ]
-    _add_shared_legend(fig, lang="en", extra_handles=dot_handles, y=0.012)
-    plt.subplots_adjust(left=0.185, right=0.985, top=0.892, bottom=0.125, wspace=0.44)
+    _add_shared_legend(fig, lang="en", extra_handles=dot_handles, y=0.008)
+    plt.subplots_adjust(left=0.195, right=0.985, top=0.892, bottom=0.165, wspace=0.44)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220)
     plt.close(fig)
@@ -1052,9 +1212,10 @@ def plot_control_v2_microcosm(summary: Mapping[str, Any], out_path: Path, *, lan
     dot_handles = [
         mlines.Line2D([], [], color="none", marker="o", markersize=6.2, markerfacecolor="#1D4ED8", markeredgecolor="#FFFFFF", label="Routine stratum"),
         mlines.Line2D([], [], color="none", marker="D", markersize=5.8, markerfacecolor="#EA580C", markeredgecolor="#FFFFFF", label="Dilution shock stratum"),
+        *_gate_legend_handles(),
     ]
-    _add_shared_legend(fig, lang="en", extra_handles=dot_handles, y=0.012)
-    plt.subplots_adjust(left=0.185, right=0.985, top=0.892, bottom=0.125, wspace=0.44)
+    _add_shared_legend(fig, lang="en", extra_handles=dot_handles, y=0.008)
+    plt.subplots_adjust(left=0.195, right=0.985, top=0.892, bottom=0.165, wspace=0.44)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220)
     plt.close(fig)
@@ -1089,6 +1250,9 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
                     "label": r["label"],
                     "value": 100.0 * float(pr),
                     "category": r["category"],
+                    "gate_feasible": r.get("gate_feasible"),
+                    "is_online_tta": r.get("is_online_tta", False),
+                    "within_judge_wall_limit": r.get("within_judge_wall_limit", True),
                     "val_text": " | ".join(parts),
                     "_sort_skill": float(r["value"]),
                 }
@@ -1110,8 +1274,8 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
     if not gh_pr and not mc_pr:
         return None
 
-    fig_h = max(7.4, 0.36 * max(len(gh_pr), len(mc_pr), 10) + 2.7)
-    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(20.2, fig_h), dpi=220)
+    fig_h = max(7.4, 0.36 * max(len(gh_pr), len(mc_pr), 10) + 2.9)
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(20.6, fig_h), dpi=220)
 
     proto_tag = "v2_disjoint / @2" if summary.get("protocol") == "v2_disjoint" else "v2"
     fig.suptitle(
@@ -1123,10 +1287,10 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
     fig.text(
         0.5,
         0.938,
-        "Bar length = Counterfactual Probe Pass Rate (%) | Labels show Pass%, Active Control (AC%), Δ skill vs past_only_eq, and Pre-Clip Violation Rate (>=0.05%)",
+        "Bar length = Counterfactual Probe Pass Rate (%) | Solid = R2_static Gate-Feasible, Hatched = Gate-Infeasible, Dashed = R3 TTA | Red dotted = 70% Gate Floor",
         ha="center",
         va="center",
-        fontsize=9.6,
+        fontsize=9.5,
         color="#475569",
     )
 
@@ -1134,9 +1298,10 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
         ax_l,
         gh_pr,
         expert_val=100.0,
-        expert_label="100% probe gate",
-        xlim=(-4.0, 148.0),
+        expert_label="100% probes",
+        xlim=(-4.0, 158.0),
     )
+    _draw_secondary_ref(ax_l, 70.0, "70% gate floor")
     ax_l.set_title(
         "A. Greenhouse Control Probes (heating / vent / CO2 / lighting)",
         fontsize=10.8,
@@ -1150,9 +1315,10 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
         ax_r,
         mc_pr,
         expert_val=100.0,
-        expert_label="100% probe gate",
-        xlim=(-4.0, 148.0),
+        expert_label="100% probes",
+        xlim=(-4.0, 158.0),
     )
+    _draw_secondary_ref(ax_r, 70.0, "70% gate floor")
     mc_panel_title = (
         "B. Microcosm @2 Control Probes (25x dilution / temp / light / P)"
         if summary.get("protocol") == "v2_disjoint"
@@ -1167,8 +1333,8 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
     )
     ax_r.set_xlabel("Counterfactual Probe Pass Rate (%)", fontsize=9.4, labelpad=7)
 
-    _add_shared_legend(fig, lang="en", y=0.012)
-    plt.subplots_adjust(left=0.185, right=0.985, top=0.888, bottom=0.125, wspace=0.46)
+    _add_shared_legend(fig, lang="en", extra_handles=_gate_legend_handles(), y=0.008)
+    plt.subplots_adjust(left=0.195, right=0.985, top=0.888, bottom=0.155, wspace=0.46)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220)
     plt.close(fig)
@@ -1526,13 +1692,15 @@ def plot_readme_v2_accuracy_vs_causality(
     out_path: Path,
     *,
     lang: str = "en",
+    split: str = "all",
 ) -> Path | None:
-    """Render the README v2 scatter chart: Passive RMSE Skill vs Counterfactual Probe Pass Rate."""
+    """Render the README v2 scatter chart with strictly split-matched Skill vs Counterfactual Probe/Gate status."""
     _ = lang
     suites = v2_summary.get("suites")
     if not isinstance(suites, Mapping):
         return None
     mc_suite_id = _resolve_microcosm_v2_suite_id(v2_summary)
+    is_disjoint = mc_suite_id.endswith("@2") or v2_summary.get("protocol") == "v2_disjoint"
     gh_suite = suites.get("greenhouse.control.climate@1")
     mc_suite = suites.get(mc_suite_id)
     if not isinstance(gh_suite, Mapping) or not isinstance(mc_suite, Mapping):
@@ -1543,19 +1711,27 @@ def plot_readme_v2_accuracy_vs_causality(
     if not gh_methods or not mc_methods:
         return None
 
+    eff_split = split if split in ("train", "holdout", "all") else "all"
+    skill_key = {"train": "train_mean", "holdout": "holdout_mean", "all": "all_mean"}[eff_split]
+    split_label = {"train": "Train Split", "holdout": "Unseen Holdout Split", "all": "All Tasks Mean"}[eff_split]
+
     # Only sign/ODE-constrained mechanistic/SciML baselines (PySINDy is unconstrained sparse regression)
     constrained_mech = {"NSM_UDE_Pulse", "gLV_Abundance_Pulse", "MAR1_Gompertz_Pulse", "MiRNN_Masked"}
 
-    def _skill(row: Mapping[str, Any]) -> float:
-        v = row.get("all_mean")
+    def _skill(row: Mapping[str, Any]) -> float | None:
+        v = row.get(skill_key)
         if isinstance(v, (int, float)) and math.isfinite(v):
             return float(v)
-        tr = row.get("train_mean")
-        return float(tr) if isinstance(tr, (int, float)) and math.isfinite(tr) else 0.0
+        return None
 
     def _probe_pct(row: Mapping[str, Any]) -> float | None:
-        pr = row.get("probe_pass_rate")
+        sp = _split_probe_and_gate_fields(row, eff_split)
+        pr = sp.get("probe_pass_rate")
         return 100.0 * float(pr) if isinstance(pr, (int, float)) and math.isfinite(pr) else None
+
+    def _gate_ok(row: Mapping[str, Any]) -> bool:
+        sp = _split_probe_and_gate_fields(row, eff_split)
+        return bool(sp.get("gate_feasible") is True and row.get("within_judge_wall_limit", True) is not False)
 
     builtin_names = ("naive", "recipe_seed_eq", "past_only_expert_equal_history", "expert_equal_history")
 
@@ -1566,53 +1742,68 @@ def plot_readme_v2_accuracy_vs_causality(
             return "builtin"
         if m in constrained_mech:
             return "mechanistic"
+        if classify_paradigm(m, row) == "tsfm_causal":
+            return "foundation_causal"
         if tr == "track1_foundation":
             return "foundation"
-        if tr == "track3_r3_online":
+        if tr == "track3_r3_online" or row.get("regime") == "R3_online":
             return "online"
         return "scratch_ml"
 
-    # Dynamically compute exact probe ranges across pure ML/Foundation and Top-5 passive leaders
+    # Dynamically compute exact valid evaluation count and probe ranges from summary
+    counts_map = v2_summary.get("counts") or {}
+    total_valid_evals = sum(
+        int(c.get("valid_ok") or 0) for c in counts_map.values() if isinstance(c, Mapping)
+    )
+    if total_valid_evals <= 0:
+        total_valid_evals = len(gh_methods) + len(mc_methods)
+
     all_pure_ml_probes: list[float] = []
     top5_probes: list[float] = []
     for rows in (gh_methods, mc_methods):
-        pure = [r for r in rows if _cat(r) not in ("builtin", "mechanistic") and _probe_pct(r) is not None]
-        all_pure_ml_probes.extend(_probe_pct(r) for r in pure if _probe_pct(r) is not None)
+        pure = [
+            r
+            for r in rows
+            if _cat(r) not in ("builtin", "mechanistic") and _probe_pct(r) is not None and _skill(r) is not None
+        ]
+        all_pure_ml_probes.extend(float(_probe_pct(r)) for r in pure if _probe_pct(r) is not None)
         top5 = sorted(
-            [r for r in rows if _probe_pct(r) is not None],
-            key=_skill,
+            [r for r in rows if _probe_pct(r) is not None and _skill(r) is not None],
+            key=lambda x: float(_skill(x) or -999.0),
             reverse=True,
         )[:5]
-        top5_probes.extend(_probe_pct(r) for r in top5 if _probe_pct(r) is not None)
+        top5_probes.extend(float(_probe_pct(r)) for r in top5 if _probe_pct(r) is not None)
 
-    ml_lo, ml_hi = round(min(all_pure_ml_probes)), round(max(all_pure_ml_probes))
-    top5_lo, top5_hi = round(min(top5_probes)), round(max(top5_probes))
+    ml_lo, ml_hi = (round(min(all_pure_ml_probes)), round(max(all_pure_ml_probes))) if all_pure_ml_probes else (0, 0)
+    top5_lo, top5_hi = (round(min(top5_probes)), round(max(top5_probes))) if top5_probes else (0, 0)
 
     style_map: dict[str, tuple[str, str, float]] = {
+        "foundation_causal": ("P", "#0284C7", 92),
         "foundation": ("o", "#2563EB", 72),
-        "online": ("^", "#0D9488", 78),
+        "online": ("^", "#0D9488", 80),
         "scratch_ml": ("o", "#EA580C", 64),
         "mechanistic": ("D", "#7C3AED", 80),
         "builtin": ("s", "#475569", 72),
     }
 
-    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(17.8, 7.2), dpi=220, facecolor="white")
+    proto_banner = "v2_disjoint / @2 Physically Well-Disjoint" if is_disjoint else "v2 (Legacy @1)"
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(18.0, 7.4), dpi=220, facecolor="white")
     fig.suptitle(
-        "Control World Model (v2) — Observational Accuracy vs. Counterfactual Causality Gap",
-        fontsize=14.2,
+        f"Control World Model ({proto_banner}) — Observational Accuracy vs. Counterfactual Causality ({split_label})",
+        fontsize=13.8,
         fontweight="bold",
         color="#0F172A",
         y=0.968,
     )
     fig.text(
         0.5,
-        0.922,
-        f"118 valid zero-leakage L4 evaluations (model_selection) | "
-        f"Pure ML/Foundation models pass {ml_lo}%–{ml_hi}% of causal probes "
-        f"(Top-5 passive leaders: {top5_lo}%–{top5_hi}%)",
+        0.924,
+        f"{total_valid_evals} valid zero-leakage dataset evaluations (model_selection · strictly split-matched axes) | "
+        f"Solid markers = exact ecogym Gate-Feasible (<=1800s); hollow/faded = Infeasible; triangles = R3_online TTA | "
+        f"Pure ML/FM probes: {ml_lo}%–{ml_hi}% (Top-5 passive: {top5_lo}%–{top5_hi}%)",
         ha="center",
         va="center",
-        fontsize=9.6,
+        fontsize=9.1,
         color="#475569",
     )
 
@@ -1626,40 +1817,51 @@ def plot_readme_v2_accuracy_vs_causality(
     ) -> None:
         ax.set_facecolor("white")
         by_name = {str(r.get("method") or ""): r for r in rows}
-        highlighted = {name for name, _, _, _ in annotations}
+        highlighted = {name for name, _, _, _ in annotations if name in by_name}
 
         # Reference lines
         past_r = by_name.get("past_only_expert_equal_history")
         exp_r = by_name.get("expert_equal_history")
-        if past_r is not None:
-            px = _skill(past_r)
+        if past_r is not None and _skill(past_r) is not None:
+            px = float(_skill(past_r))
             ax.axvline(px, color="#DC2626", linestyle=":", linewidth=1.2, alpha=0.8, zorder=1)
             ax.text(
                 px + (xlim[1] - xlim[0]) * 0.012,
                 11.5,
                 f"past_only\n({px:.4f})",
-                fontsize=8.2,
+                fontsize=8.0,
                 color="#DC2626",
                 ha="left",
                 va="bottom",
                 zorder=3,
             )
-        if exp_r is not None:
-            ex = _skill(exp_r)
+        if exp_r is not None and _skill(exp_r) is not None:
+            ex = float(_skill(exp_r))
             ax.axvline(ex, color="#475569", linestyle="--", linewidth=1.15, alpha=0.8, zorder=1)
             ax.text(
                 ex + (xlim[1] - xlim[0]) * 0.012,
                 11.5,
                 f"expert_eq\n({ex:.4f})",
-                fontsize=8.2,
+                fontsize=8.0,
                 color="#334155",
                 ha="left",
                 va="bottom",
                 zorder=3,
             )
+        ax.axhline(70.0, color="#DC2626", linestyle="--", linewidth=1.0, alpha=0.65, zorder=1)
+        ax.text(
+            xlim[0] + (xlim[1] - xlim[0]) * 0.015,
+            71.2,
+            "70% ecogym Gate Floor",
+            fontsize=7.8,
+            color="#B91C1C",
+            ha="left",
+            va="bottom",
+            zorder=2,
+        )
         ax.axhline(100.0, color="#15803D", linestyle=":", linewidth=1.05, alpha=0.7, zorder=1)
 
-        # Target empty zone box
+        # Target zone box
         bx, by, bw, bh = target_box
         rect = mpatches.Rectangle(
             (bx, by),
@@ -1669,78 +1871,101 @@ def plot_readme_v2_accuracy_vs_causality(
             edgecolor="#16A34A",
             linestyle="--",
             linewidth=1.3,
-            alpha=0.58,
+            alpha=0.52,
             zorder=1,
         )
         ax.add_patch(rect)
         ax.text(
             bx + bw / 2.0,
-            by + bh / 2.0,
-            "Target World Model Zone\nHigh Skill + >=90% Probes\n(Empty for all pure ML / TSFMs)",
+            by + bh * 0.34,
+            "Target World Model Zone\nHigh Skill + Gate-Feasible\n(>=90% Probes, R2_static)",
             ha="center",
             va="center",
-            fontsize=8.8,
+            fontsize=8.2,
             fontweight="bold",
             color="#166534",
             zorder=2,
         )
 
-        # Plot non-highlighted points first, then highlighted points crisp on top
-        for is_hi in (False, True):
+        # Plot Gate-Infeasible / non-highlighted first, then Gate-Feasible crisp on top
+        for is_feasible_pass in (False, True):
             for r in rows:
                 name = str(r.get("method") or "")
+                xv = _skill(r)
                 pr = _probe_pct(r)
-                if pr is None:
+                if xv is None or pr is None:
                     continue
-                if (name in highlighted) != is_hi:
+                ok = _gate_ok(r)
+                if ok != is_feasible_pass:
                     continue
+                is_hi = name in highlighted
                 cat = _cat(r)
                 marker, col, sz = style_map[cat]
-                ax.scatter(
-                    [_skill(r)],
-                    [pr],
-                    marker=marker,
-                    s=sz * (1.12 if is_hi else 0.72),
-                    facecolor=col,
-                    edgecolor="#0F172A" if is_hi else "white",
-                    linewidth=1.1 if is_hi else 0.5,
-                    alpha=0.96 if is_hi else 0.48,
-                    zorder=5 if is_hi else 3,
-                )
+                if ok:
+                    ax.scatter(
+                        [xv],
+                        [pr],
+                        marker=marker,
+                        s=sz * (1.18 if is_hi else 0.92),
+                        facecolor=col,
+                        edgecolor="#0F172A",
+                        linewidth=1.25 if is_hi else 0.9,
+                        alpha=0.96,
+                        zorder=6 if is_hi else 5,
+                    )
+                else:
+                    ax.scatter(
+                        [xv],
+                        [pr],
+                        marker=marker,
+                        s=sz * (1.05 if is_hi else 0.72),
+                        facecolor="none",
+                        edgecolor=col,
+                        linewidth=1.5 if is_hi else 1.0,
+                        alpha=0.88 if is_hi else 0.45,
+                        zorder=4 if is_hi else 3,
+                    )
 
-        # Callout annotations (4-decimal skill + integer probe% matching tables)
+        # Callout annotations (strictly same-split skill + probe%)
         for name, label_prefix, xytext, bold in annotations:
             r = by_name.get(name)
             if r is None:
                 continue
             x_val = _skill(r)
             y_val = _probe_pct(r)
-            if y_val is None:
+            if x_val is None or y_val is None:
                 continue
+            tag = ""
+            if r.get("regime") == "R3_online":
+                tag += " · TTA"
+            if r.get("within_judge_wall_limit") is False:
+                tag += " · >1800s"
+            if not _gate_ok(r):
+                tag += " · Infeas"
             if "{skill}" in label_prefix:
                 text = label_prefix.format(skill=f"{x_val:.4f}", probe=f"{y_val:.0f}%")
             else:
-                text = f"{label_prefix}\n({x_val:.4f}, {y_val:.0f}%)"
+                text = f"{label_prefix}\n({x_val:.4f}, {y_val:.0f}%{tag})"
             ax.annotate(
                 text,
                 xy=(x_val, y_val),
                 xytext=xytext,
                 ha="center",
                 va="center",
-                fontsize=8.1,
+                fontsize=7.9,
                 fontweight="bold" if bold else "normal",
-                color="#0F172A",
+                color="#0F172A" if _gate_ok(r) else "#475569",
                 bbox={
-                    "boxstyle": "round,pad=0.28",
+                    "boxstyle": "round,pad=0.26",
                     "facecolor": "#FFFFFF",
-                    "edgecolor": "#94A3B8" if bold else "#CBD5E1",
-                    "lw": 0.9 if bold else 0.75,
+                    "edgecolor": "#0F172A" if (_gate_ok(r) and bold) else "#CBD5E1",
+                    "lw": 0.95 if (_gate_ok(r) and bold) else 0.75,
                     "alpha": 0.95,
                 },
                 arrowprops={
                     "arrowstyle": "-",
                     "color": "#64748B",
-                    "lw": 0.9,
+                    "lw": 0.85,
                     "shrinkA": 2,
                     "shrinkB": 4,
                 },
@@ -1748,83 +1973,108 @@ def plot_readme_v2_accuracy_vs_causality(
             )
 
         ax.set_xlim(*xlim)
-        ax.set_ylim(7.0, 113.0)
-        ax.set_title(title, fontsize=11.0, fontweight="bold", loc="left", pad=8, color="#0F172A")
-        ax.set_xlabel("Passive Prediction RMSE Skill (All Tasks Mean, higher is better)", fontsize=9.2, labelpad=6)
-        ax.set_ylabel("Counterfactual Intervention Probe Pass Rate (%)", fontsize=9.2, labelpad=6)
+        ax.set_ylim(7.0, 117.0)
+        ax.set_title(title, fontsize=10.8, fontweight="bold", loc="left", pad=8, color="#0F172A")
+        ax.set_xlabel(f"Bounded Symmetric RMSE Skill ({split_label}, higher is better)", fontsize=9.1, labelpad=6)
+        ax.set_ylabel(f"Counterfactual Probe Pass Rate (%, {split_label})", fontsize=9.1, labelpad=6)
         ax.grid(True, linestyle=":", alpha=0.5, color="#94A3B8", zorder=0)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.spines["left"].set_color("#CBD5E1")
         ax.spines["bottom"].set_color("#CBD5E1")
 
-    gh_ann = [
-        ("expert_equal_history", "expert_eq (Physics)", (0.125, 96.5), True),
-        ("Chronos3_Small_FutureCov", "Chronos3_FutureCov", (0.422, 62.5), True),
-        ("Chronos2_FutureCov", "Chronos2_FutureCov", (0.405, 25.0), False),
-        ("Online_Control_Ridge", "Online_Control_Ridge", (0.312, 80.5), True),
-        ("TiRex2_Multivar", "TiRex2_Multivar", (0.315, 29.0), False),
-        ("TimesFM25_XReg_Future", "TimesFM25_XReg", (0.165, 65.5), False),
-        ("TabM_Control", "TabM_Control", (0.145, 79.0), False),
-        ("past_only_expert_equal_history", "past_only_eq", (0.065, 52.5), False),
-        ("TimeXer_RevIN_Future", "TimeXer_Future", (0.070, 17.5), False),
+    gh_ann: list[tuple[str, str, tuple[float, float], bool]] = [
+        ("expert_equal_history", "expert_eq (Physics)", (0.145, 107.0), True),
+        ("DLinear_RevIN_Exog", "DLinear_RevIN", (0.115, 83.0), False),
+        ("Chronos3_Small_FutureCov", "Chronos3_FutureCov", (0.425, 62.0), True),
+        ("Chronos2_FutureCov", "Chronos2_FutureCov", (0.405, 29.0), False),
+        ("Chronos3_Small_ActionMasked", "Chronos3_ActionMasked", (0.432, 111.0), True),
+        ("Chronos2_ActionMasked", "Chronos2_ActionMasked", (0.312, 111.0), True),
+        ("Online_CatBoost", "Online_CatBoost", (0.305, 82.5), True),
+        ("TiRex2_Multivar", "TiRex2_Multivar", (0.315, 42.0), False),
+        ("TabM_Control", "TabM_Control", (0.190, 79.0), True),
+        ("Control_Ridge", "Control_Ridge", (0.205, 60.0), False),
+        ("past_only_expert_equal_history", "past_only_eq", (0.075, 49.0), False),
     ]
-    mc_ann = [
-        ("expert_equal_history", "expert_eq (Ecology)", (0.180, 106.5), True),
-        ("NSM_UDE_Pulse", "NSM_UDE_Pulse", (0.180, 95.5), True),
-        ("gLV_Abundance_Pulse", "gLV ({skill}, {probe})\nMAR1 / MiRNN (89%–90%)", (0.145, 82.0), False),
-        ("Pooled_Ridge", "Pooled_Ridge ({skill}, {probe})\nHuber_a10 (70%)", (0.155, 66.5), False),
-        ("EDM_SMap", "EDM_SMap", (0.468, 81.5), False),
-        ("TabPFNv2_Pooled", "TabPFNv2_Pooled", (0.562, 56.5), True),
-        ("TabICLv2_Pooled", "TabICLv2_Pooled", (0.565, 70.0), False),
-        ("ExtraTrees_Online", "ExtraTrees_Online", (0.562, 41.5), False),
-        ("Pooled_ET_Residual", "Pooled_ET_Residual", (0.545, 24.0), False),
-        ("past_only_expert_equal_history", "past_only_eq", (0.095, 20.0), False),
-    ]
+
+    if is_disjoint:
+        mc_ann: list[tuple[str, str, tuple[float, float], bool]] = [
+            ("expert_equal_history", "expert_eq (Ecology)", (0.110, 106.0), True),
+            ("Pooled_Ridge", "Pooled_Ridge", (0.235, 105.5), True),
+            ("TabM_Pooled", "TabM_Pooled", (0.185, 95.0), True),
+            ("NSM_UDE_Pulse", "NSM_UDE_Pulse", (0.155, 83.0), False),
+            ("Huber_a10", "Huber_a10", (0.378, 82.0), False),
+            ("TabICLv2_Online", "TabICLv2_Online", (0.368, 60.0), True),
+            ("TabICLv2_Pooled", "TabICLv2_Pooled", (0.375, 44.0), False),
+            ("TabPFNv2_Pooled", "TabPFNv2_Pooled", (0.285, 31.0), False),
+            ("past_only_expert_equal_history", "past_only_eq", (0.105, 53.0), False),
+        ]
+        mc_xlim = (-0.06, 0.46)
+        mc_target_box = (0.315, 90.0, 0.135, 19.5)
+    else:
+        mc_ann = [
+            ("expert_equal_history", "expert_eq (Ecology)", (0.180, 106.5), True),
+            ("NSM_UDE_Pulse", "NSM_UDE_Pulse", (0.180, 95.5), True),
+            ("gLV_Abundance_Pulse", "gLV ({skill}, {probe})\nMAR1 / MiRNN", (0.145, 82.0), False),
+            ("Pooled_Ridge", "Pooled_Ridge", (0.155, 66.5), False),
+            ("EDM_SMap", "EDM_SMap", (0.468, 81.5), False),
+            ("TabPFNv2_Pooled", "TabPFNv2_Pooled", (0.562, 56.5), True),
+            ("TabICLv2_Pooled", "TabICLv2_Pooled", (0.565, 70.0), False),
+            ("ExtraTrees_Online", "ExtraTrees_Online", (0.562, 41.5), False),
+            ("Pooled_ET_Residual", "Pooled_ET_Residual", (0.545, 24.0), False),
+            ("past_only_expert_equal_history", "past_only_eq", (0.095, 20.0), False),
+        ]
+        mc_xlim = (-0.125, 0.655)
+        mc_target_box = (0.415, 88.0, 0.225, 20.5)
 
     _draw_scatter(
         ax_l,
         gh_methods,
-        f"A. Greenhouse Control v2 (10 Compartments, {len(gh_methods)} Baselines)",
-        (-0.025, 0.495),
-        (0.305, 88.0, 0.180, 20.5),
+        f"A. Greenhouse Control (10 Compartments, {len(gh_methods)} Baselines)",
+        (-0.025, 0.505),
+        (0.305, 88.0, 0.185, 16.0),
         gh_ann,
     )
-    mc_tag = "@2 Disjoint" if mc_suite_id.endswith("@2") else "v2"
+    mc_tag = "@2 Well-Disjoint" if is_disjoint else "v2 (Legacy @1)"
     _draw_scatter(
         ax_r,
         mc_methods,
         f"B. Microcosm Control {mc_tag} (6 Tasks incl. OOD, {len(mc_methods)} Baselines)",
-        (-0.125, 0.655),
-        (0.415, 88.0, 0.225, 20.5),
+        mc_xlim,
+        mc_target_box,
         mc_ann,
     )
 
     handles = [
         mlines.Line2D(
+            [], [], color="none", marker="P", markersize=8.0,
+            markerfacecolor="#0284C7", markeredgecolor="#0F172A",
+            label="Track I: Foundation (Causal Action-Masked)",
+        ),
+        mlines.Line2D(
             [], [], color="none", marker="o", markersize=7.5,
             markerfacecolor="#2563EB", markeredgecolor="#0F172A",
-            label="Track I: Foundation (TSFM / TabFM)",
+            label="Track I: Foundation (Unmasked TSFM / TabFM)",
         ),
         mlines.Line2D(
             [], [], color="none", marker="^", markersize=7.8,
             markerfacecolor="#0D9488", markeredgecolor="#0F172A",
-            label="Track III: Online Causal Streaming",
+            label="Track III: R3_online TTA (Separate Protocol)",
         ),
         mlines.Line2D(
             [], [], color="none", marker="o", markersize=7.5,
             markerfacecolor="#EA580C", markeredgecolor="#0F172A",
-            label="Track II: Scratch ML / Trees / DL / SINDy",
+            label="Track II: R2 Scratch ML / Trees / DL",
         ),
         mlines.Line2D(
             [], [], color="none", marker="D", markersize=7.5,
             markerfacecolor="#7C3AED", markeredgecolor="#0F172A",
-            label="Track II: Mechanistic / SciML (UDE, gLV, MAR1, MiRNN)",
+            label="Track II: Mechanistic / SciML (UDE, gLV, MAR1)",
         ),
         mlines.Line2D(
-            [], [], color="none", marker="s", markersize=7.2,
-            markerfacecolor="#475569", markeredgecolor="#0F172A",
-            label="Built-in Reference (expert_eq / past_only / naive)",
+            [], [], color="none", marker="o", markersize=7.5,
+            markerfacecolor="none", markeredgecolor="#475569", markeredgewidth=1.4,
+            label="Hollow marker: Gate-Infeasible (or >1800s wall)",
         ),
     ]
     fig.legend(
@@ -1834,10 +2084,10 @@ def plot_readme_v2_accuracy_vs_causality(
         frameon=True,
         facecolor="#F8FAFC",
         edgecolor="#CBD5E1",
-        fontsize=8.6,
-        bbox_to_anchor=(0.5, 0.012),
+        fontsize=8.4,
+        bbox_to_anchor=(0.5, 0.010),
     )
-    plt.subplots_adjust(left=0.055, right=0.985, top=0.855, bottom=0.165, wspace=0.16)
+    plt.subplots_adjust(left=0.055, right=0.985, top=0.855, bottom=0.170, wspace=0.16)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220, facecolor="white")
     plt.close(fig)
@@ -1856,7 +2106,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--v2-summary-json",
         type=Path,
-        default=REPO_ROOT / "benchmarks" / "external_baselines" / "results_v2_control" / "benchmark_summary.json",
+        default=None,
+        help="Path to v2/v2_disjoint benchmark_summary.json (defaults to results_v2_control_disjoint).",
     )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument(
@@ -1864,6 +2115,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("auto", "en", "zh"),
         default="auto",
         help="Chart language (auto uses EN on Linux/Colab without CJK fonts).",
+    )
+    parser.add_argument(
+        "--split",
+        choices=("all", "train", "holdout"),
+        default="all",
+        help="Split for --readme-charts v2 scatter (strictly matched for both X skill and Y probe%).",
     )
     parser.add_argument(
         "--readme-charts",
@@ -1894,24 +2151,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.readme_charts:
         font_used, eff_lang = _configure_matplotlib(lang=args.lang)
         written: list[Path] = []
-        if summary_json.is_file():
+        v1_json = args.summary_json if args.summary_json is not None else (proto_dirs["v1"] / "benchmark_summary.json")
+        if v1_json.is_file():
             res = plot_readme_v1_evolution_vs_sota(
-                _load_summary(summary_json),
+                _load_summary(v1_json),
                 out_dir / "readme-v1-evolution-vs-sota.png",
                 lang=eff_lang,
             )
             if res is not None:
                 written.append(res)
-        v2_json = (
-            proto_dirs[args.protocol] / "benchmark_summary.json"
-            if args.protocol in ("v2", "v2_disjoint")
-            else args.v2_summary_json
-        )
+        if args.v2_summary_json is not None:
+            v2_json = args.v2_summary_json
+        elif args.protocol in ("v2", "v2_disjoint"):
+            v2_json = proto_dirs[args.protocol] / "benchmark_summary.json"
+        elif args.summary_json is not None and args.summary_json.is_file():
+            loaded_cand = _load_summary(args.summary_json)
+            v2_json = (
+                args.summary_json
+                if loaded_cand.get("protocol") in ("v2", "v2_disjoint")
+                else DEFAULT_SUMMARY_JSON
+            )
+        else:
+            v2_json = DEFAULT_SUMMARY_JSON
         if v2_json.is_file():
             res = plot_readme_v2_accuracy_vs_causality(
                 _load_summary(v2_json),
                 out_dir / "readme-v2-accuracy-vs-causality.png",
                 lang=eff_lang,
+                split=args.split,
             )
             if res is not None:
                 written.append(res)

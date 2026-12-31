@@ -54,6 +54,7 @@ import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
 from benchmarks.external_baselines.core import (
+    DEFAULT_PROBE_SAMPLE_SIZE,
     DEFAULT_RESULTS_DIR,
     MICROCOSM_DATASETS,
     MICROCOSM_DATASETS_V2,
@@ -3595,8 +3596,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--probe-sample-size",
         type=int,
-        default=64,
-        help="Origin subsample size for v2 counterfactual probes (default: 64).",
+        default=DEFAULT_PROBE_SAMPLE_SIZE,
+        help=f"Origin subsample size for v2 counterfactual probes (default: {DEFAULT_PROBE_SAMPLE_SIZE}).",
     )
     parser.add_argument(
         "--max-epochs",

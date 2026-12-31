@@ -10,7 +10,7 @@
   "track": "track3_r3_online",
   "status": "ok",
   "error": null,
-  "timestamp_utc": "2026-12-28T05:50:48Z",
+  "timestamp_utc": "2026-12-30T19:02:42Z",
   "seed": 0,
   "seeds": [
     0,
@@ -33,13 +33,18 @@
     "label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores)"
   },
   "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores)",
+  "probe_sample_size": 32,
+  "judge_wall_limit_seconds": 1800.0,
+  "max_seed_wall_seconds": 53.006,
+  "within_judge_wall_limit": true,
+  "uses_non_judge_online_probe_hook": true,
   "train_mean": 0.2365183501432701,
   "holdout_mean": 0.30604005807211415,
   "all_mean": 0.2504226917290389,
   "coverage_min": 1.0,
   "coverage_mean": 1.0,
-  "fit_seconds": 49.9242,
-  "wall_seconds": 887.9725,
+  "fit_seconds": 48.4811,
+  "wall_seconds": 762.1331,
   "horizon_means": {
     "train": {
       "1": 0.26718629943748096,
@@ -89,8 +94,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 8.8089,
-      "wall_seconds": 156.299,
+      "fit_seconds": 8.4535,
+      "wall_seconds": 137.0967,
       "horizons": {
         "1": 0.3481748490605876,
         "6": 0.20335677895863635,
@@ -331,7 +336,10 @@
           "active_control_pass_rate": 1.0,
           "invariance_total": 1,
           "invariance_passed": 0,
-          "invariance_pass_rate": 0.0
+          "invariance_pass_rate": 0.0,
+          "mean_compliance_rate": 0.7049,
+          "active_control_mean_compliance_rate": 0.9792,
+          "min_compliance_margin": -0.7937
         },
         "probes": [
           {
@@ -376,13 +384,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.984375,
+            "compliance_rate": 0.9791666666666666,
             "strict_sign_rate": 0.9895833333333334,
-            "mean_delta": 0.47770639547416754,
-            "median_delta": 0.46656972613734915,
-            "p10_delta": 0.1842513132824596,
-            "p90_delta": 0.7308025483240304,
-            "n_total": 192,
+            "mean_delta": 0.4653988583661646,
+            "median_delta": 0.4488001697056987,
+            "p10_delta": 0.1560487140245268,
+            "p90_delta": 0.7261801867681559,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -393,13 +401,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9739583333333334,
-            "strict_sign_rate": 0.9739583333333334,
-            "mean_delta": 41.925156240261906,
-            "median_delta": 46.23821128106465,
-            "p10_delta": 5.898698580915772,
-            "p90_delta": 72.47136393609321,
-            "n_total": 192,
+            "compliance_rate": 0.9791666666666666,
+            "strict_sign_rate": 0.9791666666666666,
+            "mean_delta": 43.25936261414157,
+            "median_delta": 48.33156467842775,
+            "p10_delta": 7.002117045824917,
+            "p90_delta": 72.58085618107452,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -410,13 +418,13 @@
             "expected_sign": 0,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.140625,
-            "strict_sign_rate": 0.140625,
-            "mean_delta": 0.5742621302492967,
-            "median_delta": 0.5125074121364825,
-            "p10_delta": 0.22077456879958604,
-            "p90_delta": 1.0012863071983298,
-            "n_total": 192,
+            "compliance_rate": 0.15625,
+            "strict_sign_rate": 0.15625,
+            "mean_delta": 0.5598795073444022,
+            "median_delta": 0.4993347168738218,
+            "p10_delta": 0.1884277415912372,
+            "p90_delta": 0.9482136004825286,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           }
         ]
@@ -521,9 +529,18 @@
         "ewma_anchor": true,
         "use_known_future": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_live_exog": 19,
         "n_known_future": 7,
         "n_refits": 5,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 45.8891,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": true,
+        "non_judge_online_probe_hooks": [
+          "predict_probe_causal"
+        ],
         "seeds": [
           0,
           1,
@@ -534,7 +551,12 @@
           "1": 0.24037240825336917,
           "2": 0.2396879092237171
         },
-        "score_std": 0.0013198472477425614
+        "score_std": 0.0013198472477425614,
+        "seed_wall_seconds": {
+          "0": 45.4689,
+          "1": 45.8891,
+          "2": 45.7387
+        }
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens": {
@@ -551,8 +573,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 10.8703,
-      "wall_seconds": 185.7612,
+      "fit_seconds": 10.753,
+      "wall_seconds": 158.6678,
       "horizons": {
         "1": 0.14475494936463792,
         "6": 0.3471246536618271,
@@ -793,7 +815,23 @@
           "active_control_pass_rate": 1.0,
           "invariance_total": 1,
           "invariance_passed": 0,
-          "invariance_pass_rate": 0.0
+          "invariance_pass_rate": 0.0,
+          "mean_compliance_rate": 0.9438,
+          "active_control_mean_compliance_rate": 0.9557,
+          "min_compliance_margin": -0.0542,
+          "borderline_probes": [
+            {
+              "name": "heating_to_vpd",
+              "expected_sign": 1,
+              "is_active_control": true,
+              "passed": true,
+              "compliance_rate": 0.8854,
+              "min_compliance": 0.85,
+              "margin": 0.0354,
+              "borderline": true,
+              "ceiling_saturated": false
+            }
+          ]
         },
         "probes": [
           {
@@ -804,13 +842,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.96875,
-            "strict_sign_rate": 0.96875,
-            "mean_delta": 0.3301021378741648,
+            "compliance_rate": 0.9791666666666666,
+            "strict_sign_rate": 0.9791666666666666,
+            "mean_delta": 0.3346631775860353,
             "median_delta": 0.2636741738430146,
-            "p10_delta": 0.05360396843341491,
-            "p90_delta": 0.6680674304572041,
-            "n_total": 192,
+            "p10_delta": 0.06837811449698172,
+            "p90_delta": 0.6668110807758332,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -821,13 +859,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.8802083333333334,
-            "strict_sign_rate": 0.8802083333333334,
-            "mean_delta": 0.02412206988219734,
-            "median_delta": 0.014068755292344193,
+            "compliance_rate": 0.8854166666666666,
+            "strict_sign_rate": 0.8854166666666666,
+            "mean_delta": 0.026704203575399724,
+            "median_delta": 0.012342921120884087,
             "p10_delta": 0.0,
-            "p90_delta": 0.06859747423092469,
-            "n_total": 192,
+            "p90_delta": 0.08622275074073371,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -838,13 +876,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9479166666666666,
-            "strict_sign_rate": 0.9479166666666666,
-            "mean_delta": 0.16281126834003765,
-            "median_delta": 0.12362621333049972,
-            "p10_delta": 0.020552684170480978,
-            "p90_delta": 0.35862477891641575,
-            "n_total": 192,
+            "compliance_rate": 0.96875,
+            "strict_sign_rate": 0.96875,
+            "mean_delta": 0.1668586186553844,
+            "median_delta": 0.12999375905903499,
+            "p10_delta": 0.03293193957386187,
+            "p90_delta": 0.34025616214864485,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -855,13 +893,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9791666666666666,
-            "strict_sign_rate": 0.9791666666666666,
-            "mean_delta": 29.465601396174282,
+            "compliance_rate": 0.9895833333333334,
+            "strict_sign_rate": 0.9895833333333334,
+            "mean_delta": 29.67088610849753,
             "median_delta": 26.5847987174148,
-            "p10_delta": 4.96013120595801,
-            "p90_delta": 50.60225888995243,
-            "n_total": 192,
+            "p10_delta": 5.043421665423125,
+            "p90_delta": 45.902423653294306,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -874,11 +912,11 @@
             "passed": false,
             "compliance_rate": 0.8958333333333334,
             "strict_sign_rate": 0.8958333333333334,
-            "mean_delta": 0.07210516431856746,
-            "median_delta": 0.010418346836553738,
-            "p10_delta": -0.022947229423015962,
-            "p90_delta": 0.2546437679003141,
-            "n_total": 192,
+            "mean_delta": 0.07461406191491997,
+            "median_delta": 0.01779606168360992,
+            "p10_delta": -0.015132429187378449,
+            "p90_delta": 0.24048243244733492,
+            "n_total": 96,
             "reason": "failed_horizons:6,24"
           }
         ]
@@ -983,9 +1021,18 @@
         "ewma_anchor": true,
         "use_known_future": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_live_exog": 22,
         "n_known_future": 8,
         "n_refits": 5,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 52.9824,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": true,
+        "non_judge_online_probe_hooks": [
+          "predict_probe_causal"
+        ],
         "seeds": [
           0,
           1,
@@ -996,7 +1043,12 @@
           "1": 0.265719530709573,
           "2": 0.26603199073481043
         },
-        "score_std": 0.0003101720462312333
+        "score_std": 0.0003101720462312333,
+        "seed_wall_seconds": {
+          "0": 52.9824,
+          "1": 52.9522,
+          "2": 52.7332
+        }
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:Croperators": {
@@ -1013,8 +1065,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 9.9033,
-      "wall_seconds": 182.2805,
+      "fit_seconds": 9.5577,
+      "wall_seconds": 154.5882,
       "horizons": {
         "1": 0.3512340797571086,
         "6": 0.208078528135642,
@@ -1245,7 +1297,7 @@
           "failed_count": 2,
           "skipped_count": 0,
           "probe_passed": false,
-          "probe_pass_rate": 0.5333,
+          "probe_pass_rate": 0.6,
           "probe_status": "failed",
           "failed_probes": [
             "heating_to_vpd",
@@ -1253,10 +1305,37 @@
           ],
           "active_control_total": 4,
           "active_control_passed": 3,
-          "active_control_pass_rate": 0.6667,
+          "active_control_pass_rate": 0.75,
           "invariance_total": 1,
           "invariance_passed": 0,
-          "invariance_pass_rate": 0.0
+          "invariance_pass_rate": 0.0,
+          "mean_compliance_rate": 0.7667,
+          "active_control_mean_compliance_rate": 0.8698,
+          "min_compliance_margin": -0.5958,
+          "borderline_probes": [
+            {
+              "name": "co2_to_co2",
+              "expected_sign": 1,
+              "is_active_control": true,
+              "passed": true,
+              "compliance_rate": 0.9062,
+              "min_compliance": 0.85,
+              "margin": 0.0563,
+              "borderline": true,
+              "ceiling_saturated": false
+            },
+            {
+              "name": "ventilation_to_temp",
+              "expected_sign": 1,
+              "is_active_control": true,
+              "passed": true,
+              "compliance_rate": 0.9271,
+              "min_compliance": 0.85,
+              "margin": 0.0771,
+              "borderline": true,
+              "ceiling_saturated": false
+            }
+          ]
         },
         "probes": [
           {
@@ -1267,13 +1346,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.96875,
-            "strict_sign_rate": 0.96875,
-            "mean_delta": 0.31505169138823375,
-            "median_delta": 0.23578167155423557,
-            "p10_delta": 0.06987876220198111,
-            "p90_delta": 0.6767107528578166,
-            "n_total": 192,
+            "compliance_rate": 0.9583333333333334,
+            "strict_sign_rate": 0.9583333333333334,
+            "mean_delta": 0.3081747428007288,
+            "median_delta": 0.21804878021968754,
+            "p10_delta": 0.08201402785894274,
+            "p90_delta": 0.6954762922868358,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1284,14 +1363,14 @@
             "expected_sign": 1,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.6822916666666666,
-            "strict_sign_rate": 0.6822916666666666,
-            "mean_delta": 0.0013473761657444398,
-            "median_delta": 0.0014184109977843917,
-            "p10_delta": -0.0030310665780902955,
-            "p90_delta": 0.008958152945006117,
-            "n_total": 192,
-            "reason": "failed_horizons:6,24"
+            "compliance_rate": 0.6875,
+            "strict_sign_rate": 0.6875,
+            "mean_delta": 0.001415266649576985,
+            "median_delta": 0.00106561713308706,
+            "p10_delta": -0.0026135235882189523,
+            "p90_delta": 0.008390495017960964,
+            "n_total": 96,
+            "reason": "failed_horizons:6"
           },
           {
             "name": "ventilation_to_temp",
@@ -1302,12 +1381,12 @@
             "status": "passed",
             "passed": true,
             "compliance_rate": 0.9270833333333334,
-            "strict_sign_rate": 0.9427083333333334,
-            "mean_delta": 0.10692527928125604,
-            "median_delta": 0.06482442760575502,
-            "p10_delta": 0.008684900355769189,
-            "p90_delta": 0.2913788483334674,
-            "n_total": 192,
+            "strict_sign_rate": 0.9375,
+            "mean_delta": 0.10579267820187262,
+            "median_delta": 0.06561651044058614,
+            "p10_delta": 0.00834956504067641,
+            "p90_delta": 0.2889647003499398,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1318,13 +1397,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.8645833333333334,
-            "strict_sign_rate": 0.8645833333333334,
-            "mean_delta": 3.92855742968581,
-            "median_delta": 3.390911911796991,
-            "p10_delta": -0.6466592306803363,
-            "p90_delta": 9.008628457627708,
-            "n_total": 192,
+            "compliance_rate": 0.90625,
+            "strict_sign_rate": 0.90625,
+            "mean_delta": 4.449541292359117,
+            "median_delta": 3.81665244006831,
+            "p10_delta": 0.2828017296371854,
+            "p90_delta": 9.612043486694233,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1335,13 +1414,13 @@
             "expected_sign": 0,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.3645833333333333,
-            "strict_sign_rate": 0.3645833333333333,
-            "mean_delta": 0.38815098876116455,
-            "median_delta": 0.48158108168081526,
-            "p10_delta": 0.024336111614516653,
-            "p90_delta": 0.7206122764821018,
-            "n_total": 192,
+            "compliance_rate": 0.3541666666666667,
+            "strict_sign_rate": 0.3541666666666667,
+            "mean_delta": 0.37552390894231946,
+            "median_delta": 0.48655535304967046,
+            "p10_delta": 0.02367438394168886,
+            "p90_delta": 0.6824304850782781,
+            "n_total": 96,
             "reason": "failed_horizons:6,24"
           }
         ]
@@ -1446,9 +1525,18 @@
         "ewma_anchor": true,
         "use_known_future": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_live_exog": 22,
         "n_known_future": 8,
         "n_refits": 5,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 51.7457,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": true,
+        "non_judge_online_probe_hooks": [
+          "predict_probe_causal"
+        ],
         "seeds": [
           0,
           1,
@@ -1459,7 +1547,12 @@
           "1": 0.24521116378816912,
           "2": 0.24589237763954516
         },
-        "score_std": 0.000776216035557193
+        "score_std": 0.000776216035557193,
+        "seed_wall_seconds": {
+          "0": 51.7457,
+          "1": 51.3611,
+          "2": 51.4814
+        }
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:iGrow": {
@@ -1476,8 +1569,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 9.6863,
-      "wall_seconds": 178.9734,
+      "fit_seconds": 9.3107,
+      "wall_seconds": 152.8875,
       "horizons": {
         "1": 0.22458131956758956,
         "6": 0.19508144431351418,
@@ -1719,7 +1812,45 @@
           "active_control_pass_rate": 0.8333,
           "invariance_total": 1,
           "invariance_passed": 0,
-          "invariance_pass_rate": 0.0
+          "invariance_pass_rate": 0.0,
+          "mean_compliance_rate": 0.7562,
+          "active_control_mean_compliance_rate": 0.862,
+          "min_compliance_margin": -0.6167,
+          "borderline_probes": [
+            {
+              "name": "co2_to_co2",
+              "expected_sign": 1,
+              "is_active_control": true,
+              "passed": true,
+              "compliance_rate": 0.8958,
+              "min_compliance": 0.85,
+              "margin": 0.0458,
+              "borderline": true,
+              "ceiling_saturated": false
+            },
+            {
+              "name": "ventilation_to_temp",
+              "expected_sign": 1,
+              "is_active_control": true,
+              "passed": true,
+              "compliance_rate": 0.9167,
+              "min_compliance": 0.85,
+              "margin": 0.0667,
+              "borderline": true,
+              "ceiling_saturated": false
+            },
+            {
+              "name": "heating_to_temp",
+              "expected_sign": 1,
+              "is_active_control": true,
+              "passed": true,
+              "compliance_rate": 0.9479,
+              "min_compliance": 0.85,
+              "margin": 0.0979,
+              "borderline": true,
+              "ceiling_saturated": false
+            }
+          ]
         },
         "probes": [
           {
@@ -1730,13 +1861,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.96875,
-            "strict_sign_rate": 0.96875,
-            "mean_delta": 0.22272695143163956,
-            "median_delta": 0.19299973762968392,
-            "p10_delta": 0.061472476658264705,
-            "p90_delta": 0.49609857718435646,
-            "n_total": 192,
+            "compliance_rate": 0.9479166666666666,
+            "strict_sign_rate": 0.9479166666666666,
+            "mean_delta": 0.21830116628272977,
+            "median_delta": 0.19177539627450813,
+            "p10_delta": 0.040176923499336326,
+            "p90_delta": 0.5082531684274603,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1747,14 +1878,14 @@
             "expected_sign": 1,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.7395833333333334,
-            "strict_sign_rate": 0.7395833333333334,
-            "mean_delta": 0.004031753214194724,
-            "median_delta": 0.0032498207270109936,
-            "p10_delta": -0.0036062647169162187,
-            "p90_delta": 0.011691040903783695,
-            "n_total": 192,
-            "reason": "failed_horizons:6,24"
+            "compliance_rate": 0.6875,
+            "strict_sign_rate": 0.6875,
+            "mean_delta": 0.003425180583356526,
+            "median_delta": 0.0031697878269271174,
+            "p10_delta": -0.003966734735597666,
+            "p90_delta": 0.010575187277343134,
+            "n_total": 96,
+            "reason": "failed_horizons:6"
           },
           {
             "name": "ventilation_to_temp",
@@ -1764,13 +1895,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9270833333333334,
-            "strict_sign_rate": 0.9375,
-            "mean_delta": 0.1176977945620722,
-            "median_delta": 0.11737057726124789,
-            "p10_delta": 0.01595539237084509,
-            "p90_delta": 0.2298151674041947,
-            "n_total": 192,
+            "compliance_rate": 0.9166666666666666,
+            "strict_sign_rate": 0.9166666666666666,
+            "mean_delta": 0.11117646594003083,
+            "median_delta": 0.11344216022573939,
+            "p10_delta": 0.01575497484829924,
+            "p90_delta": 0.21520627450404106,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1781,13 +1912,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.890625,
-            "strict_sign_rate": 0.890625,
-            "mean_delta": 21.778956810958828,
-            "median_delta": 15.401598864930719,
-            "p10_delta": -0.01417358520905052,
-            "p90_delta": 56.031847845222075,
-            "n_total": 192,
+            "compliance_rate": 0.8958333333333334,
+            "strict_sign_rate": 0.8958333333333334,
+            "mean_delta": 22.23310201691166,
+            "median_delta": 16.71975369100386,
+            "p10_delta": 0.19751701559152934,
+            "p90_delta": 55.77267119355844,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -1798,13 +1929,13 @@
             "expected_sign": 0,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.3020833333333333,
-            "strict_sign_rate": 0.3020833333333333,
-            "mean_delta": 0.4114218501906879,
-            "median_delta": 0.3783768664718714,
-            "p10_delta": 0.06017057402684749,
-            "p90_delta": 0.8307219208382735,
-            "n_total": 192,
+            "compliance_rate": 0.3333333333333333,
+            "strict_sign_rate": 0.3333333333333333,
+            "mean_delta": 0.3839336927957468,
+            "median_delta": 0.3701471699596244,
+            "p10_delta": 0.04927244123953756,
+            "p90_delta": 0.762575857515758,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           }
         ]
@@ -1909,9 +2040,18 @@
         "ewma_anchor": true,
         "use_known_future": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_live_exog": 22,
         "n_known_future": 8,
         "n_refits": 5,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 51.1029,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": true,
+        "non_judge_online_probe_hooks": [
+          "predict_probe_causal"
+        ],
         "seeds": [
           0,
           1,
@@ -1922,7 +2062,12 @@
           "1": 0.19538511731846017,
           "2": 0.19347229221036552
         },
-        "score_std": 0.0011470014276558826
+        "score_std": 0.0011470014276558826,
+        "seed_wall_seconds": {
+          "0": 50.8952,
+          "1": 51.1029,
+          "2": 50.8894
+        }
       }
     },
     "greenhouse.agc2018.cucumber.control_climate@1:Sonoma": {
@@ -1939,8 +2084,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 10.6554,
-      "wall_seconds": 184.6584,
+      "fit_seconds": 10.4062,
+      "wall_seconds": 158.8929,
       "horizons": {
         "1": 0.4115714622704361,
         "6": 0.2629364577863995,
@@ -2183,7 +2328,23 @@
           "active_control_pass_rate": 0.5,
           "invariance_total": 1,
           "invariance_passed": 0,
-          "invariance_pass_rate": 0.0
+          "invariance_pass_rate": 0.0,
+          "mean_compliance_rate": 0.7542,
+          "active_control_mean_compliance_rate": 0.7526,
+          "min_compliance_margin": -0.2979,
+          "borderline_probes": [
+            {
+              "name": "heating_to_temp",
+              "expected_sign": 1,
+              "is_active_control": true,
+              "passed": true,
+              "compliance_rate": 0.8854,
+              "min_compliance": 0.85,
+              "margin": 0.0354,
+              "borderline": true,
+              "ceiling_saturated": false
+            }
+          ]
         },
         "probes": [
           {
@@ -2194,13 +2355,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.8958333333333334,
-            "strict_sign_rate": 0.8958333333333334,
-            "mean_delta": 0.26067537439166016,
-            "median_delta": 0.15916059378913694,
-            "p10_delta": 0.0001462525512579332,
-            "p90_delta": 0.6536644179631286,
-            "n_total": 192,
+            "compliance_rate": 0.8854166666666666,
+            "strict_sign_rate": 0.8854166666666666,
+            "mean_delta": 0.266249641767396,
+            "median_delta": 0.15549658517243437,
+            "p10_delta": -0.0025023821050069728,
+            "p90_delta": 0.7329695723816023,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -2211,13 +2372,13 @@
             "expected_sign": 1,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.5833333333333334,
-            "strict_sign_rate": 0.5833333333333334,
-            "mean_delta": 0.004265708033924322,
+            "compliance_rate": 0.5729166666666666,
+            "strict_sign_rate": 0.5729166666666666,
+            "mean_delta": 0.004842267922968396,
             "median_delta": 0.001337142902178845,
-            "p10_delta": -0.0028739130200156277,
-            "p90_delta": 0.021706233687326652,
-            "n_total": 192,
+            "p10_delta": -0.002132394435071794,
+            "p90_delta": 0.02112707752516807,
+            "n_total": 96,
             "reason": "failed_horizons:6,24"
           },
           {
@@ -2228,13 +2389,13 @@
             "expected_sign": 1,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.546875,
-            "strict_sign_rate": 0.5989583333333334,
-            "mean_delta": 0.051918793909744076,
-            "median_delta": 0.013802186760711876,
-            "p10_delta": -0.10359180644722306,
-            "p90_delta": 0.27310317706746134,
-            "n_total": 192,
+            "compliance_rate": 0.5520833333333334,
+            "strict_sign_rate": 0.59375,
+            "mean_delta": 0.04397140849315825,
+            "median_delta": 0.01627554382725549,
+            "p10_delta": -0.10479890842321815,
+            "p90_delta": 0.22669096043131987,
+            "n_total": 96,
             "reason": "failed_horizons:6"
           },
           {
@@ -2245,13 +2406,13 @@
             "expected_sign": 1,
             "status": "passed",
             "passed": true,
-            "compliance_rate": 0.9947916666666666,
-            "strict_sign_rate": 0.9947916666666666,
-            "mean_delta": 80.78565496474056,
-            "median_delta": 82.8246433530872,
-            "p10_delta": 46.52376302790194,
-            "p90_delta": 112.22120021511503,
-            "n_total": 192,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 84.02575629812475,
+            "median_delta": 82.6984353467268,
+            "p10_delta": 56.45606041472075,
+            "p90_delta": 115.71289116243122,
+            "n_total": 96,
             "reason": "ok"
           },
           {
@@ -2262,13 +2423,13 @@
             "expected_sign": 0,
             "status": "failed",
             "passed": false,
-            "compliance_rate": 0.75,
-            "strict_sign_rate": 0.75,
-            "mean_delta": 0.15060890259466383,
-            "median_delta": 0.09045131061735923,
-            "p10_delta": -0.0068886360874873985,
-            "p90_delta": 0.38241359376945355,
-            "n_total": 192,
+            "compliance_rate": 0.7604166666666666,
+            "strict_sign_rate": 0.7604166666666666,
+            "mean_delta": 0.1517240216601473,
+            "median_delta": 0.09020837968056306,
+            "p10_delta": -0.0010946757340590807,
+            "p90_delta": 0.38809293744017204,
+            "n_total": 96,
             "reason": "failed_horizons:1,6,24"
           }
         ]
@@ -2373,9 +2534,18 @@
         "ewma_anchor": true,
         "use_known_future": true,
         "seed": 0,
+        "probe_sample_size": 32,
+        "probe_sample_size_effective": 32,
         "n_live_exog": 22,
         "n_known_future": 8,
         "n_refits": 5,
+        "judge_wall_limit_seconds": 1800.0,
+        "max_seed_wall_seconds": 53.006,
+        "within_judge_wall_limit": true,
+        "uses_non_judge_online_probe_hook": true,
+        "non_judge_online_probe_hooks": [
+          "predict_probe_causal"
+        ],
         "seeds": [
           0,
           1,
@@ -2386,7 +2556,12 @@
           "1": 0.30451835248783443,
           "2": 0.3060366801829412
         },
-        "score_std": 0.0015233973375915004
+        "score_std": 0.0015233973375915004,
+        "seed_wall_seconds": {
+          "0": 53.006,
+          "1": 52.9046,
+          "2": 52.9823
+        }
       }
     }
   },
@@ -2396,7 +2571,15 @@
     "refit_every": 168,
     "half_life_hours": 504.0,
     "ewma_anchor": true,
-    "use_known_future": true
+    "use_known_future": true,
+    "probe_sample_size": 32,
+    "judge_wall_limit_seconds": 1800.0,
+    "max_seed_wall_seconds": 53.006,
+    "within_judge_wall_limit": true,
+    "uses_non_judge_online_probe_hook": true,
+    "non_judge_online_probe_hooks": [
+      "predict_probe_causal"
+    ]
   },
   "strata_means": {
     "train": {
@@ -2420,8 +2603,8 @@
       "passed": 12,
       "failed": 6,
       "skipped": 2,
-      "pass_rate": 0.6667,
-      "mean_task_pass_rate": 0.6667,
+      "pass_rate": 0.6852,
+      "mean_task_pass_rate": 0.6834,
       "all_passed": false,
       "failed_probes": [
         "co2_to_temp_neutral",
@@ -2429,8 +2612,8 @@
       ],
       "active_control_passed": 12,
       "active_control_total": 14,
-      "active_control_pass_rate": 0.8571,
-      "mean_task_active_control_pass_rate": 0.875,
+      "active_control_pass_rate": 0.8809,
+      "mean_task_active_control_pass_rate": 0.8958,
       "active_control_zero_collapse_tasks": 0
     },
     "holdout": {
@@ -2461,8 +2644,8 @@
       "passed": 14,
       "failed": 9,
       "skipped": 2,
-      "pass_rate": 0.6087,
-      "mean_task_pass_rate": 0.6133,
+      "pass_rate": 0.6232,
+      "mean_task_pass_rate": 0.6267,
       "all_passed": false,
       "failed_probes": [
         "co2_to_temp_neutral",
@@ -2471,8 +2654,8 @@
       ],
       "active_control_passed": 14,
       "active_control_total": 18,
-      "active_control_pass_rate": 0.7778,
-      "mean_task_active_control_pass_rate": 0.8,
+      "active_control_pass_rate": 0.7963,
+      "mean_task_active_control_pass_rate": 0.8167,
       "active_control_zero_collapse_tasks": 0
     }
   },
@@ -2501,7 +2684,7 @@
       "gate_feasible": false,
       "gate_status": "Infeasible",
       "gate_reasons": [
-        "probe_pass_rate=0.67<0.70"
+        "probe_pass_rate=0.69<0.70"
       ]
     },
     "holdout": {
@@ -2516,7 +2699,7 @@
       "gate_feasible": false,
       "gate_status": "Infeasible",
       "gate_reasons": [
-        "probe_pass_rate=0.61<0.70"
+        "probe_pass_rate=0.62<0.70"
       ]
     }
   },

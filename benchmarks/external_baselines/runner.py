@@ -95,10 +95,13 @@ DETERMINISTIC_METHODS: frozenset[str] = frozenset(
         "Chronos2_Univar",
         "Chronos2_Covariates",
         "Chronos2_FutureCov",
+        "Chronos2_ActionMasked",
         "ChronosBolt_Base",
         "Chronos3_Small_Univar",
         "Chronos3_Small_Covariates",
         "Chronos3_Small_FutureCov",
+        "Chronos3_Small_WeatherOnly",
+        "Chronos3_Small_ActionMasked",
         "TimesFM25_Univar",
         "TimesFM25_XReg",
         "TimesFM25_XReg_Future",
@@ -191,7 +194,12 @@ def resolve_suite_mode_methods(
                 return list(tuples.get("FULL_GPU_METHODS_V2", tuples.get("DEFAULT_GPU_METHODS_V2", ())))
             base = list(tuples.get("DEFAULT_GPU_METHODS_V2", ()))
             if include_chronos3:
-                for c3 in ("Chronos3_Small_Univar", "Chronos3_Small_FutureCov"):
+                for c3 in (
+                    "Chronos3_Small_Univar",
+                    "Chronos3_Small_FutureCov",
+                    "Chronos3_Small_WeatherOnly",
+                    "Chronos3_Small_ActionMasked",
+                ):
                     if c3 not in base:
                         base.append(c3)
             return base
@@ -450,7 +458,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     mode = str(args.mode)
     domain = str(args.domain)
     protocol = str(getattr(args, "protocol", "v1"))
-    probe_sample_size = getattr(args, "probe_sample_size", None)
+    raw_probe_sample_size = getattr(args, "probe_sample_size", None)
+    probe_sample_size = (
+        int(raw_probe_sample_size)
+        if raw_probe_sample_size is not None
+        else (32 if protocol in ("v2", "v2_disjoint") else None)
+    )
 
     # Isolate smoke outputs strictly away from canonical results/, results_v2_control/, and results_v2_control_disjoint/
     if args.results_dir is not None:
@@ -776,7 +789,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--probe-sample-size",
         type=int,
         default=None,
-        help="Optional counterfactual probe origin sample size override for v2 protocol.",
+        help="Optional counterfactual probe origin sample size override for v2 protocol (default: 32 on v2/v2_disjoint, matching ecogym).",
     )
     p.add_argument(
         "--mode",
