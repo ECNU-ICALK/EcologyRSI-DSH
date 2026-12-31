@@ -80,7 +80,7 @@ MAX_IPC_ZIP_ENTRIES = 256
 MAX_HTTP_CUSTOM_FIT_TIMEOUT = 300.0
 HTTP_SOCKET_READ_TIMEOUT = 30.0
 DEFAULT_HTTP_RPC_TIMEOUT = 300.0
-DEFAULT_MAX_TSFM_COVARIATES = 10
+DEFAULT_MAX_TSFM_COVARIATES = 32
 WARMUP_FAILURE_TTL = 300.0
 WARMUP_TIMEOUT_FAILURE_TTL = 120.0
 WARMUP_TIMEOUT_MAX_FAILURE_TTL = 3600.0
@@ -1668,17 +1668,27 @@ def _fit_tsfm_stats(
     *,
     columns: Sequence[str] | None = None,
     spec: Mapping[str, Any] | None = None,
+    fit_segment_id: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """Compute strictly fit-only per-column medians, Winsor bounds, and live-exog mask."""
+    """Compute strictly fit-only medians, means/stds, raw mins, wide spike-guard bounds, and live-exog mask."""
 
     arr = np.asarray(fit_values, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr[:, None]
     n_rows, n_cols = arr.shape
     fit_medians = np.zeros(n_cols, dtype=np.float64)
+    fit_means = np.zeros(n_cols, dtype=np.float64)
+    fit_stds = np.ones(n_cols, dtype=np.float64)
+    fit_min = np.full(n_cols, np.nan, dtype=np.float64)
     fit_lo = np.full(n_cols, -np.inf, dtype=np.float64)
     fit_hi = np.full(n_cols, np.inf, dtype=np.float64)
     live_mask = np.ones(n_cols, dtype=np.int8)
+
+    fit_seg_arr: np.ndarray | None = None
+    if fit_segment_id is not None:
+        seg_tmp = _coerce_segment_id_array(fit_segment_id)
+        if seg_tmp.shape[0] == n_rows:
+            fit_seg_arr = seg_tmp
 
     aligned_names, _ = _column_alignment(columns, spec or {}, n_cols) if columns else ([], None)
     col_roles = _tabular_features.task_column_roles(spec) if isinstance(spec, Mapping) else {}
@@ -1693,26 +1703,109 @@ def _fit_tsfm_stats(
 
     for ci in range(n_cols):
         col = arr[:, ci]
-        fin = col[np.isfinite(col)]
+        fin_mask = np.isfinite(col)
+        fin = col[fin_mask]
         is_action = ci in action_indices
         if fin.size == 0:
             fit_medians[ci] = 0.0
+            fit_means[ci] = 0.0
+            fit_stds[ci] = 1.0
+            fit_min[ci] = np.nan
             if ci >= n_targets and not is_action:
                 live_mask[ci] = 0
             continue
         fit_medians[ci] = float(np.median(fin))
+        fit_min[ci] = float(np.min(fin))
         if fin.size >= 20:
-            lo, hi = np.quantile(fin, [0.005, 0.995])
-            if math.isfinite(float(lo)) and math.isfinite(float(hi)) and float(hi) > float(lo):
-                fit_lo[ci] = float(lo)
-                fit_hi[ci] = float(hi)
+            p01, q25, q75, p99 = np.quantile(fin, [0.01, 0.25, 0.75, 0.99])
+            iqr = max(float(q75 - q25), 0.0)
+            span = max(float(p99 - p01), 0.0)
+            trimmed = fin[(fin >= p01) & (fin <= p99)]
+            robust_std = float(np.std(trimmed)) if trimmed.size >= 2 else 0.0
+            if iqr > 1e-8:
+                margin = max(3.0 * iqr, 2.0 * span)
+            elif span > 1e-8:
+                margin = max(2.0 * span, 6.0 * robust_std)
+            else:
+                # >98% constant-majority (e.g., rare binary {0, 1} or sparse step action):
+                # preserve {0, 1} via floor 1.0, and include obs_span only when >=2 points lie
+                # outside [p01, p99] so a single isolated 1e6 glitch in fit cannot explode bounds.
+                n_out = int(np.count_nonzero((fin < p01) | (fin > p99)))
+                obs_span = max(float(np.max(fin) - np.min(fin)), 0.0) if n_out >= 2 else 0.0
+                margin = max(2.0 * obs_span, 6.0 * robust_std, 1.0)
+            lo = float(p01 - margin)
+            hi = float(p99 + margin)
+            if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
+                fit_lo[ci] = lo
+                fit_hi[ci] = hi
+        guarded = (
+            np.clip(fin, fit_lo[ci], fit_hi[ci])
+            if (math.isfinite(float(fit_lo[ci])) and math.isfinite(float(fit_hi[ci])))
+            else fin
+        )
+        g_mean = float(np.mean(guarded))
+        g_std = float(np.std(guarded))
+        fit_means[ci] = g_mean if math.isfinite(g_mean) else fit_medians[ci]
+        fit_stds[ci] = g_std if (math.isfinite(g_std) and g_std > 1e-8) else 1.0
+
         if ci >= n_targets and not is_action:
             cov = float(fin.size) / float(max(1, n_rows))
             std = float(np.std(fin))
             if cov < 0.05 or not math.isfinite(std) or std <= 1e-8:
                 live_mask[ci] = 0
+                continue
+            # Domain-agnostic degenerate monotonic clock/counter & within-segment sawtooth filter.
+            if fin.size >= 10:
+                idx_fin = np.flatnonzero(fin_mask).astype(np.float64)
+                idx_std = float(np.std(idx_fin))
+                corr = 0.0
+                if idx_std > 1e-12:
+                    c_val = float(np.mean((idx_fin - np.mean(idx_fin)) * (fin - np.mean(fin))) / (idx_std * std))
+                    if math.isfinite(c_val):
+                        corr = c_val
+                diffs = np.diff(fin)
+                nz = diffs[np.abs(diffs) > 1e-12]
+                dir_frac = float(max(np.mean(nz > 0.0), np.mean(nz < 0.0))) if nz.size >= 5 else 0.0
+                if abs(corr) >= 0.999 or (nz.size >= 10 and dir_frac >= 0.98 and abs(corr) >= 0.85):
+                    live_mask[ci] = 0
+                    continue
+                # Segment-barrier-aware sawtooth cumulative counter detector:
+                # only counts drops across adjacent consecutive in-segment finite steps so inter-well
+                # resets across NaN barriers or segment boundaries are never misclassified as counters.
+                adj_valid = fin_mask[:-1] & fin_mask[1:]
+                if fit_seg_arr is not None:
+                    adj_valid = adj_valid & (fit_seg_arr[:-1] == fit_seg_arr[1:])
+                raw_step_diffs = col[1:] - col[:-1]
+                adj_diffs = raw_step_diffs[adj_valid]
+                adj_nz = adj_diffs[np.abs(adj_diffs) > 1e-12]
+                if adj_nz.size >= 15:
+                    min_v = float(np.min(fin))
+                    max_v = float(np.max(fin))
+                    rng_v = max(max_v - min_v, 1e-12)
+                    pos_nz = adj_nz[adj_nz > 0.0]
+                    neg_nz = adj_nz[adj_nz < 0.0]
+                    pos_frac = float(pos_nz.size) / float(adj_nz.size)
+                    if (
+                        min_v >= -1e-6
+                        and min_v <= 0.05 * rng_v
+                        and pos_frac >= 0.82
+                        and neg_nz.size >= 5
+                        and pos_nz.size >= 10
+                    ):
+                        neg_step_idx = np.flatnonzero(adj_valid & (raw_step_diffs < -1e-12))
+                        reset_near_min = (
+                            float(np.mean(col[neg_step_idx + 1] <= min_v + 0.15 * rng_v))
+                            if neg_step_idx.size
+                            else 0.0
+                        )
+                        med_ratio = float(np.median(np.abs(neg_nz))) / max(float(np.median(pos_nz)), 1e-12)
+                        if reset_near_min >= 0.50 and med_ratio >= 3.0:
+                            live_mask[ci] = 0
     return {
         "fit_medians": fit_medians,
+        "fit_means": fit_means,
+        "fit_stds": fit_stds,
+        "fit_min": fit_min,
         "fit_lo": fit_lo,
         "fit_hi": fit_hi,
         "live_exog_mask": live_mask,
@@ -1781,21 +1874,41 @@ def _select_tsfm_covariates(
 
     preferred_roles = frozenset({"target", "action", "forecast", "environment", "state"})
     min_ov = max(8, min(24, int(0.08 * n_rows)))
-    selected = np.full((max(1, int(n_targets)), k), -1, dtype=np.int32)
+    eff_nt = max(1, int(n_targets))
+    selected = np.full((eff_nt, k), -1, dtype=np.int32)
 
-    for ti in range(max(1, int(n_targets))):
+    for ti in range(eff_nt):
         if ti >= n_cols:
             continue
         cands = [ci for ci in range(n_cols) if ci != ti and ci < live_mask.size and int(live_mask[ci]) == 1]
         if not cands:
             continue
-        if len(cands) <= k:
-            selected[ti, : len(cands)] = np.asarray(cands, dtype=np.int32)
+        # Exclude dead/all-NaN/constant peer targets (ci < eff_nt) even when len(cands) <= k so they
+        # never crowd out or pollute live covariates.
+        filtered_cands: list[int] = []
+        for ci in cands:
+            if ci < eff_nt:
+                x_col = arr[:, ci]
+                fin_x = x_col[np.isfinite(x_col)]
+                cov_x = float(fin_x.size) / float(max(1, n_rows))
+                std_x = float(np.std(fin_x)) if fin_x.size > 0 else 0.0
+                if cov_x < 0.05 or fin_x.size < min(2, n_rows) or not math.isfinite(std_x) or std_x <= 1e-8:
+                    continue
+            filtered_cands.append(ci)
+        if not filtered_cands:
+            continue
+        if len(filtered_cands) <= k:
+            # Keep live peer targets leading for deterministic ordering.
+            peers_all = [ci for ci in filtered_cands if ci < eff_nt]
+            rest_all = [ci for ci in filtered_cands if ci >= eff_nt]
+            ordered_all = [*peers_all, *rest_all]
+            selected[ti, : len(ordered_all)] = np.asarray(ordered_all, dtype=np.int32)
             continue
 
         y_col = arr[:, ti]
-        scored: list[tuple[float, int]] = []
-        for ci in cands:
+        peer_scored: list[tuple[float, int]] = []
+        exog_scored: list[tuple[float, int]] = []
+        for ci in filtered_cands:
             x_col = arr[:, ci]
             fin_x = x_col[np.isfinite(x_col)]
             cov = float(fin_x.size) / float(max(1, n_rows))
@@ -1806,17 +1919,22 @@ def _select_tsfm_covariates(
                 continue
             r0 = _safe_abs_corr(x_col, y_col, min_overlap=min_ov)
             r1 = _safe_abs_corr(x_col[:-1], y_col[1:], min_overlap=min_ov) if n_rows > min_ov + 1 else 0.0
-            role = role_by_col.get(aligned_names[ci], "other") if ci < len(aligned_names) else "other"
-            role_bonus = 0.02 if (ci < n_targets or role in preferred_roles) else 0.0
-            score = max(r0, r1) * math.sqrt(max(0.0, cov)) + role_bonus
-            scored.append((score, ci))
-        if not scored:
+            base_score = max(r0, r1) * math.sqrt(max(0.0, cov))
+            if ci < eff_nt:
+                peer_scored.append((base_score, ci))
+            else:
+                role = role_by_col.get(aligned_names[ci], "other") if ci < len(aligned_names) else "other"
+                role_bonus = 0.02 if role in preferred_roles else 0.0
+                exog_scored.append((base_score + role_bonus, ci))
+        if not peer_scored and not exog_scored:
             continue
-        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        peer_scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        exog_scored.sort(key=lambda pair: (-pair[0], pair[1]))
 
         chosen: list[int] = []
         deferred: list[int] = []
-        for _sc, ci in scored:
+        # Reserve live non-target peer targets first, then fill remaining slots with ranked causal exog.
+        for _sc, ci in (*peer_scored, *exog_scored):
             if len(chosen) >= k:
                 break
             col_c = arr[:, ci]
@@ -5296,6 +5414,7 @@ class ModelBroker:
     ) -> tuple[dict[str, Any], bool, int]:
         eff_params = dict(params or {})
         eff_params["context_length"] = int(context_length)
+        eff_params["tsfm_prep_version"] = 7
         uses_cov = model_id in ("chronos3_cov", "chronos2_cov", "tirex2")
         if not uses_cov:
             return eff_params, False, 0
@@ -6512,9 +6631,9 @@ class ModelBroker:
         dense_meta: dict[str, Any] = {
             "op": "warmup_stage_tsfm",
             "tsfm_prep_version": (
-                6
+                9
                 if (stage_fut_arr is not None and model_id == "timesfm25")
-                else (5 if stage_fut_arr is not None else 4)
+                else (8 if stage_fut_arr is not None else 7)
             ),
             "model_id": model_id,
             "device": eff_device,
@@ -6592,10 +6711,19 @@ class ModelBroker:
         stage_fut_slice: np.ndarray | None,
         col_map_arr: np.ndarray | None,
         future_columns: Sequence[str] = (),
+        fit_segment_id: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         n_targets = len(spec.get("targets") or []) or (fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1)
         fit_stats = (
-            _fit_tsfm_stats(fit_aligned, n_targets, columns=columns, spec=spec) if fit_aligned.shape[0] > 0 else {}
+            _fit_tsfm_stats(
+                fit_aligned,
+                n_targets,
+                columns=columns,
+                spec=spec,
+                fit_segment_id=fit_segment_id,
+            )
+            if fit_aligned.shape[0] > 0
+            else {}
         )
         if uses_cov and eff_max_cov > 0 and fit_aligned.shape[0] > 0 and "live_exog_mask" in fit_stats:
             sel_cov = _select_tsfm_covariates(
@@ -6805,6 +6933,7 @@ class ModelBroker:
                 stage_fut_slice=stage_fut_arr,
                 col_map_arr=col_map_arr,
                 future_columns=eff_future_columns,
+                fit_segment_id=fit_segment_id,
             )
             worker_tsfm_params = dict(eff_params)
             if columns and "history_columns" not in worker_tsfm_params:
@@ -7215,6 +7344,7 @@ class ModelBroker:
                 stage_fut_slice=stage_fut_arr[pos_arr] if stage_fut_arr is not None else None,
                 col_map_arr=col_map_arr,
                 future_columns=eff_future_columns,
+                fit_segment_id=fit_segment_id,
             )
             worker_probe_params = dict(eff_params)
             if columns and "history_columns" not in worker_probe_params:

@@ -2449,7 +2449,7 @@ PROBE_FULL_BUDGET_CAP_SECONDS = 600.0
 PROBE_MIN_BUDGET_SECONDS = 60.0
 PROBE_SESSION_BUDGET_SHARE = 0.35
 PROBE_LOW_SM_WARMUP_CAP_SECONDS = 240.0
-PROBE_DEFAULT_MAX_COVARIATES = 8
+PROBE_DEFAULT_MAX_COVARIATES = 32
 
 
 class _CompositeCancel:
@@ -32928,7 +32928,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         if pretrained_on:
             mcp_tools_lines.append(
                 "  - `probe_pretrained_model(model_id, params={}, scope='fast'|'full')`："
-                "`pre`/`uq` 探测基座并预热缓存（`use_known_future=True, max_covariates=8`）；"
+                "`pre`/`uq` 探测基座并预热缓存（`use_known_future=True`，默认 `max_covariates=32`）；"
             )
         if training_on:
             mcp_tools_lines.append(
@@ -32962,7 +32962,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         if pretrained_on:
             api_lines.append(
                 "  - `forecast_tsfm(model_id, history, spec, *, use_raw_history=True, use_known_future=None, "
-                "context_length=512, max_covariates=8)`（首步预热、后续 `<1ms`）；"
+                "context_length=512, max_covariates=32)`（首步预热、后续 `<1ms`）；"
                 "`forecast_tsfm_batch(model_id, history, spec, origins, *, future=None, mask_future_roles=None)`"
                 "（`fit()` 折外 OOF 单次 GPU 批推，禁循环单调）；"
             )

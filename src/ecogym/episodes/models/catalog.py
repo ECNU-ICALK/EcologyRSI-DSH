@@ -158,7 +158,7 @@ MODEL_CATALOG: dict[str, ModelToolSpec] = {
         description="Zero-shot time-series foundation model with strictly causal Top-K past/future covariates.",
         requires_packages=("torch", "chronos"),
         repo_id="amazon/chronos-3-small",
-        default_params=(("context_length", 512), ("use_covariates", True), ("max_covariates", 10)),
+        default_params=(("context_length", 512), ("use_covariates", True), ("max_covariates", 32)),
     ),
     "chronos3_univar": ModelToolSpec(
         id="chronos3_univar",
@@ -182,7 +182,7 @@ MODEL_CATALOG: dict[str, ModelToolSpec] = {
         description="Zero-shot Chronos-2 foundation model supporting strictly causal Top-K covariates and native NaNs.",
         requires_packages=("torch", "chronos"),
         repo_id="amazon/chronos-2",
-        default_params=(("context_length", 512), ("use_covariates", True), ("max_covariates", 10)),
+        default_params=(("context_length", 512), ("use_covariates", True), ("max_covariates", 32)),
     ),
     "chronos2_univar": ModelToolSpec(
         id="chronos2_univar",
@@ -271,7 +271,7 @@ MODEL_CATALOG: dict[str, ModelToolSpec] = {
         repo_id="NX-AI/TiRex-2",
         cuda_only=True,
         min_cuda_sm=(8, 0),
-        default_params=(("context_length", 512), ("max_covariates", 10)),
+        default_params=(("context_length", 512), ("max_covariates", 32)),
     ),
     "tabicl_v2": ModelToolSpec(
         id="tabicl_v2",

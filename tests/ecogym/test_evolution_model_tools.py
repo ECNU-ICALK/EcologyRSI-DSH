@@ -1978,7 +1978,7 @@ class V14EvolverAstAndProbeBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(evolver.ToolError, "300s|insufficient"):
                 tools_low.probe_pretrained_model("chronos3_cov", scope="fast")
 
-            # 2. Enforces 0.35 * rem budget cap, max_covariates=8 default, and T4 sm<(8,0) 240s task cap
+            # 2. Enforces 0.35 * rem budget cap, max_covariates=32 default, and T4 sm<(8,0) 240s task cap
             seen_eval_kwargs: list[dict] = []
 
             def _capture_eval(tpl_dir, **kwargs):
@@ -1999,7 +1999,8 @@ class V14EvolverAstAndProbeBudgetTests(unittest.TestCase):
             ):
                 out_400 = tools_400.probe_pretrained_model("chronos3_cov", scope="fast")
             self.assertAlmostEqual(out_400["probe_budget_seconds"], 140.0, delta=2.0)
-            self.assertEqual(out_400["params"]["max_covariates"], 8)
+            self.assertEqual(evolver.PROBE_DEFAULT_MAX_COVARIATES, 32)
+            self.assertEqual(out_400["params"]["max_covariates"], 32)
             self.assertAlmostEqual(seen_eval_kwargs[-1]["task_total_cap"], 140.0, delta=2.0)
 
             # rem=2000 on T4 (sm 7.5): fast probe_budget=360s, task_total_cap tightened to 240s!
@@ -2041,7 +2042,7 @@ class V14EvolverAstAndProbeBudgetTests(unittest.TestCase):
             # 4. Partial completed task results + fallback suggestions returned on budget expiry
             tools_partial = _mk(1000.0)
             tpl_p = root / "tpl_partial"
-            EvolverTools._render_pretrained_probe_template(tpl_p, "chronos3_cov", {"max_covariates": 8})
+            EvolverTools._render_pretrained_probe_template(tpl_p, "chronos3_cov", {"max_covariates": 32})
             budget_ev = threading.Event()
 
             def _fake_judge_partial(bench, program, stage, runtime, limits=None, cancel=None, **kw):
