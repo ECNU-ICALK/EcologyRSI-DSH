@@ -40,6 +40,7 @@ LEXICOGRAPHIC_CATASTROPHIC_DROP_MULT = 3.5  # max single-task drop (x task_cap) 
 LEXICOGRAPHIC_MIN_TASK_FLOOR = -0.05  # min per-task score floor for feasible-beats-infeasible dominance
 PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO = 0.15  # incremental LOC reduction threshold for pareto_modularize
 PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES = 100  # absolute extracted-LOC alternative for large monoliths
+PARETO_MODULARIZE_DEFAULT_MIN_REDUCED_WITH_NEW_MODULE = 50  # min predictor.py LOC drop when >=100L moved into modules/
 PARETO_MODULARIZE_NEAR_TIE_EPS = 0.001  # tight delta tie window where verified active modules/ wins
 LOCAL_TASK_SPARSE_HARD_FLOOR = -0.15  # unconditional hard floor regardless of small-n sparse cushion
 LOCAL_TASK_SPARSE_REF_ORIGINS = 60  # reference eligible origin count above which zero sparse cushion applies
@@ -745,6 +746,7 @@ def evaluate_pareto_modularize(
     incumbent_predictor_lines: int | None,
     candidate_predictor_lines: int | None,
     verified_predictor_modules_added: int = 0,
+    new_module_lines: int | None = None,
     active_predictor_modules_imported: bool | None = None,
     hard_gates_passed: bool = True,
     score_reason: str | None = None,
@@ -756,9 +758,12 @@ def evaluate_pareto_modularize(
     - failure is strictly score-superiority-only (``below_practical_delta`` or ``interval_crosses_zero``);
     - candidate added >= 1 verified active ``scope='predictor'`` (or ``shared``) module imported by
       ``template/predictor.py`` (unless ``active_predictor_modules_imported`` is omitted for legacy callers);
-    - ``incumbent_predictor_lines >= policy.pareto_modularize_min_incumbent_lines`` (default 500);
+    - ``incumbent_predictor_lines >= policy.pareto_modularize_min_incumbent_lines`` (default 500)
+      and ``0 < candidate_predictor_lines < incumbent_predictor_lines``;
     - ``predictor.py`` line count dropped by >= ``policy.pareto_modularize_min_reduction_ratio`` (default 15%)
-      OR extracted >= ``policy.pareto_modularize_min_extracted_lines`` (default 100 lines);
+      OR ``lines_reduced >= policy.pareto_modularize_min_extracted_lines`` (default 100 lines)
+      OR (``new_module_lines >= policy.pareto_modularize_min_extracted_lines`` (default 100 lines of
+      non-boilerplate newly added active ``modules/`` code) AND ``lines_reduced >= 50``);
     - ``ci_lo >= -policy.pareto_modularize_noninf_eps`` and ``mean_delta >= -policy.pareto_modularize_max_mean_drop``.
     """
 
@@ -787,9 +792,23 @@ def evaluate_pareto_modularize(
     reduction_ratio = float(lines_reduced) / float(inc_l)
     min_red = max(0.05, float(policy.pareto_modularize_min_reduction_ratio))
     min_ext = max(1, int(policy.pareto_modularize_min_extracted_lines))
+    min_red_with_new_mod = max(
+        1,
+        min(min_ext, max(PARETO_MODULARIZE_DEFAULT_MIN_REDUCED_WITH_NEW_MODULE, min_ext // 2)),
+    )
+    new_mod_l: int | None = None
+    if new_module_lines is not None and not isinstance(new_module_lines, bool):
+        try:
+            new_mod_l = int(new_module_lines)
+        except (TypeError, ValueError):
+            new_mod_l = None
     noninf_eps = max(0.0, float(policy.pareto_modularize_noninf_eps))
     max_drop = max(0.0, float(policy.pareto_modularize_max_mean_drop))
-    size_qualified = (reduction_ratio + _RATE_EPS >= min_red) or (lines_reduced >= min_ext)
+    size_qualified = (
+        (reduction_ratio + _RATE_EPS >= min_red)
+        or (lines_reduced >= min_ext)
+        or (new_mod_l is not None and new_mod_l >= min_ext and lines_reduced >= min_red_with_new_mod)
+    )
     return bool(
         size_qualified
         and ci_lo_v + _RATE_EPS >= -noninf_eps
@@ -2209,6 +2228,7 @@ __all__ = [
     "LOCAL_TASK_SPARSE_REF_ORIGINS",
     "LOCAL_TASK_SPARSE_SE_SCALE",
     "PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES",
+    "PARETO_MODULARIZE_DEFAULT_MIN_REDUCED_WITH_NEW_MODULE",
     "PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO",
     "PARETO_MODULARIZE_NEAR_TIE_EPS",
     "CandidateValidityVerdict",
