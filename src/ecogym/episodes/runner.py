@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import inspect
 import math
 import os
 import shutil
@@ -94,6 +95,9 @@ from .sandbox import discover_runtime, ecogym_home, scratch_root
 from .tools import (
     DEFAULT_LOCAL_SELECTION,
     LADDER_FREE_EVALS,
+    LOCAL_PROBE_MAX_SECONDS,
+    LOCAL_PROBE_MAX_TOTAL_SECONDS,
+    MODE_B_RATCHET_UPGRADE_GRACE_SECONDS,
     NON_TRIVIAL_START_SCORE,
     REPLACE_MARGIN,
     EpisodeTools,
@@ -2002,6 +2006,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             gateway=gateway,
             max_ref_local=max_ref_local,
         )
+        set_eval_cb = getattr(gateway, "set_eval_progress_callback", None)
+        if callable(set_eval_cb):
+            set_eval_cb(
+                lambda: int(getattr(tools, "evaluations", 0) or 0) > 0,
+                session_kind="episode",
+            )
 
         logged = []
         protocol = judge_protocol_for(config.model_tools_enabled)
@@ -2128,6 +2138,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 or str(getattr(session, "status", "") or "").strip().lower() == "tool_loop_aborted"
                 or str(getattr(session, "termination_reason", "") or "").strip().lower() == "tool_loop_aborted"
             )
+            tool_loop_reason_str = str(
+                getattr(session, "tool_loop_reason", "") or getattr(gateway, "tool_loop_reason", "") or ""
+            )
             if tool_loop_aborted_flag and status not in ("infra_failed", "error", "crashed", "interrupted"):
                 status = "tool_loop_aborted"
             eff_term_reason = (
@@ -2159,6 +2172,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 and tools.final() is None
                 and getattr(tools, "kept_start", None) is None
             )
+            ratchet_upgrade_outcome: str = "skipped"
             if allow_auto_ratchet:
                 final = _final_program(
                     tools, root, programs, allow_ratchet=True, harness_modules_dir=harness_modules_dir
@@ -2171,15 +2185,47 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 ):
                     upgrade_fn = getattr(tools, "upgrade_ratchet_eval", None)
                     if callable(upgrade_fn):
+                        upgrade_kw: dict[str, Any] = {"cancel": cancel}
+                        if ep_model_ctx is not None:
+                            try:
+                                sig_params = inspect.signature(upgrade_fn).parameters
+                                accepts_grace = "grace_seconds" in sig_params or any(
+                                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                                )
+                            except (TypeError, ValueError):
+                                accepts_grace = False
+                            if accepts_grace:
+                                base_upgrade_grace = max(
+                                    LOCAL_PROBE_MAX_SECONDS,
+                                    float(getattr(tools, "grace_seconds", 0.0) or 0.0),
+                                )
+                                wall_ceiling = min(
+                                    LOCAL_PROBE_MAX_TOTAL_SECONDS,
+                                    max(LOCAL_PROBE_MAX_SECONDS, float(config.limits.total_seconds)),
+                                )
+                                upgrade_kw["grace_seconds"] = min(
+                                    wall_ceiling,
+                                    max(base_upgrade_grace, MODE_B_RATCHET_UPGRADE_GRACE_SECONDS),
+                                )
+                        upgrade_exc: Exception | None = None
                         try:
-                            upgraded = upgrade_fn(final, cancel=cancel)
+                            upgraded = upgrade_fn(final, **upgrade_kw)
                         except Cancelled:
                             raise
-                        except Exception:
+                        except Exception as exc:
                             upgraded = None
+                            upgrade_exc = exc
+                        recorded_outcome = str(getattr(tools, "last_ratchet_upgrade_outcome", "") or "").strip()
                         if upgraded is not None:
                             final = upgraded
+                            ratchet_upgrade_outcome = recorded_outcome or "upgraded"
                         else:
+                            if recorded_outcome:
+                                ratchet_upgrade_outcome = recorded_outcome
+                            elif isinstance(upgrade_exc, TimeoutError):
+                                ratchet_upgrade_outcome = "timeout_reverted"
+                            else:
+                                ratchet_upgrade_outcome = "probe_failed_reverted"
                             final = _final_program(
                                 tools, root, programs, allow_ratchet=False, harness_modules_dir=harness_modules_dir
                             )
@@ -2259,6 +2305,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "status": status,
                 "termination_reason": eff_term_reason,
                 "tool_loop_aborted": tool_loop_aborted_flag,
+                "tool_loop_reason": tool_loop_reason_str,
+                "ratchet_upgrade_outcome": ratchet_upgrade_outcome,
                 "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions),
                 "accepted_submissions": accepted_submissions,
@@ -2291,7 +2339,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             stats_payload = {
                 "provider_starved": provider_starved_flag,
                 "tool_loop_aborted": tool_loop_aborted_flag,
+                "tool_loop_reason": tool_loop_reason_str,
                 "termination_reason": eff_term_reason,
+                "ratchet_upgrade_outcome": ratchet_upgrade_outcome,
                 "accepted_submissions": accepted_submissions,
                 "slow_call_count": gw_telem["slow_call_count"],
                 "excess_slow_wait_seconds": gw_telem["excess_slow_wait_seconds"],
@@ -2376,6 +2426,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "status": status,
                     "termination_reason": infra_term,
                     "tool_loop_aborted": tool_loop_aborted_flag,
+                    "tool_loop_reason": tool_loop_reason_str,
+                    "ratchet_upgrade_outcome": ratchet_upgrade_outcome,
                     "local_evaluations": tools.evaluations,
                     "submissions": len(tools.submissions),
                     "accepted_submissions": accepted_submissions,
@@ -2461,6 +2513,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "status": status,
                 "termination_reason": eff_term_reason,
                 "tool_loop_aborted": tool_loop_aborted_flag,
+                "tool_loop_reason": tool_loop_reason_str,
+                "ratchet_upgrade_outcome": ratchet_upgrade_outcome,
                 "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions),
                 "accepted_submissions": accepted_submissions,
@@ -2508,7 +2562,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "stats": {
                         "provider_starved": False,
                         "tool_loop_aborted": bool(base_telem.get("tool_loop_aborted", False)),
+                        "tool_loop_reason": str(base_telem.get("tool_loop_reason") or ""),
                         "termination_reason": str(base_telem.get("termination_reason") or status),
+                        "ratchet_upgrade_outcome": "skipped",
                         "accepted_submissions": err_accepted,
                         **err_telem,
                         **err_mtool,
