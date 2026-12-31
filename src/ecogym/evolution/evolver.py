@@ -240,6 +240,7 @@ from .diff_policy import (
     is_stock_builtin_ecotk_file,
     is_template_overlap_eligible,
     net_ecotk_scaffold_overlap,
+    preserve_incumbent_lessons,
     restore_missing_stock_ecotk,
     template_term_problems,
     template_uses_ecotk,
@@ -2722,6 +2723,10 @@ CLONAL_SIBLING_MAX_RMS_DIST = 0.01  # max normalized pred_rms_dist for true pred
 NEAR_DUPLICATE_SIBLING_OVERLAP = 0.90  # >=90% shared template diff lines between near-duplicate siblings
 NEAR_DUPLICATE_SIBLING_ERR_CORR = 0.95  # error-correlation floor confirming same-family near-duplicate clones
 NEAR_DUPLICATE_SIBLING_SCORE_GAP = 0.005  # score-gap ceiling below which 90%+ same-family siblings are clones
+NEAR_DUPLICATE_EXTREME_OVERLAP = 0.95  # extreme diff overlap forcing clone block even when diff_fams=True
+NEAR_DUPLICATE_EXTREME_ERR_CORR = 0.99  # near-identical error correlation forcing clone block even when diff_fams=True
+PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED = 50  # min predictor reduction when new_module_lines >= 100
+CATASTROPHIC_CUSTOM_TRAINER_UQ_MEAN = -0.25  # custom trainer uq_mean floor warning against premature dead_end notes
 SHORT_PANEL_MAX_P90_SEGMENT_LEN = 16.0  # short-panel segment-length ceiling for sequence-saturation steering
 SHORT_PANEL_MIN_FALSIFIED_SEQUENCE_FAMILIES = 2  # falsified sequence families triggering tabular steering
 REJECTED_TWIN_ERR_CORR = 0.9995  # cross-gen persistent rejected-twin err_corr threshold
@@ -3725,6 +3730,8 @@ def _unimported_template_scratch_files(tpl_dir: Path) -> list[Path]:
         if not py_path.is_file() or py_path.is_symlink():
             continue
         rel = py_path.resolve().relative_to(tpl_dir.resolve())
+        if rel.parts and rel.parts[0] == "modules":
+            continue
         if rel.as_posix() in ("predictor.py", "model_def.py"):
             continue
         if py_path.name == "__init__.py":
@@ -3912,6 +3919,9 @@ def _target_stem_hardcoding_problems_in_template(
         if py_path.resolve() in skip_scratch:
             continue
         rel_sub = py_path.relative_to(tpl_dir).as_posix()
+        rel_parts = Path(rel_sub).parts
+        if len(rel_parts) >= 3 and rel_parts[0] == "modules" and rel_parts[-1] == "contract_test.py":
+            continue
         rel = f"{prefix}/{rel_sub}" if prefix else rel_sub
         src = _read_text(py_path, 400_000)
         if not src:
@@ -4797,6 +4807,234 @@ def _compute_benches_max_p90_segment_len(benches: Sequence[Bench]) -> float | No
     return max(p90_vals) if p90_vals else None
 
 
+_HIDDEN_STEERING_ARTIFACT_HEX_RE = re.compile(r"\b[0-9a-f]{8,64}\b", re.IGNORECASE)
+_HIDDEN_STEERING_NEGATIVE_VERDICTS: frozenset[str] = frozenset({
+    "LOCAL_TO_HIDDEN_ILLUSION",
+    "CONFIRMED_REGRESSION",
+})
+_HIDDEN_STEERING_NEGATIVE_DELTA_EPS = -1e-4
+
+
+def _collect_hidden_falsified_sequence_families(
+    *,
+    artifacts: Sequence[Mapping[str, Any]] = (),
+    view: Mapping[str, Any] | None = None,
+    attribution_records: Sequence[Mapping[str, Any]] = (),
+    archived: Mapping[str, Harness] | None = None,
+) -> set[str]:
+    """Identify sequence model families falsified during hidden-stage evaluation with zero adopted hidden wins.
+
+    A sequence artifact referenced by a rejected candidate with negative hidden ``incumbent_delta < -1e-4``
+    (or attribution verdict ``LOCAL_TO_HIDDEN_ILLUSION`` / ``CONFIRMED_REGRESSION``) and zero adopted
+    hidden wins across the run counts as a falsified sequence family even when its local ``blend_uq_gain``
+    was positive.
+    """
+
+    seq_art_by_digest: dict[str, str] = {}
+
+    def _register_art(art: Mapping[str, Any]) -> None:
+        if not isinstance(art, Mapping):
+            return
+        fam_key = _artifact_sequence_family_key(art)
+        if not fam_key:
+            return
+        for k in ("digest", "artifact_digest"):
+            dig = str(art.get(k) or "").strip().lower()
+            if len(dig) >= 8:
+                seq_art_by_digest.setdefault(dig, fam_key)
+
+    for art in artifacts or ():
+        _register_art(art)
+    if isinstance(view, Mapping):
+        for art in view.get("model_artifacts") or ():
+            _register_art(art)
+    if not seq_art_by_digest:
+        return set()
+
+    def _match_seq_fams(raw_refs: Iterable[Any]) -> set[str]:
+        matched: set[str] = set()
+        for raw in raw_refs:
+            ref = str(raw or "").strip().lower()
+            if len(ref) < 8:
+                continue
+            direct = seq_art_by_digest.get(ref)
+            if direct:
+                matched.add(direct)
+                continue
+            for full_dig, fam_key in seq_art_by_digest.items():
+                if full_dig.startswith(ref) or ref.startswith(full_dig):
+                    matched.add(fam_key)
+        return matched
+
+    archived_by_digest: dict[str, Harness] = {}
+    for h_obj in (archived or {}).values():
+        h_dig = str(getattr(h_obj, "digest", "") or "").strip()
+        if h_dig:
+            archived_by_digest[h_dig] = h_obj
+    scan_cache: dict[str, set[str]] = {}
+
+    def _extract_explicit_refs(rec: Mapping[str, Any]) -> list[str]:
+        refs: list[str] = []
+        for k in ("artifact_digests", "artifacts"):
+            raw_list = rec.get(k)
+            if isinstance(raw_list, (list, tuple, set)):
+                for item in raw_list:
+                    if isinstance(item, Mapping):
+                        d = str(item.get("digest") or item.get("artifact_digest") or "").strip()
+                        if d:
+                            refs.append(d)
+                    elif item:
+                        refs.append(str(item).strip())
+        single = str(rec.get("artifact_digest") or "").strip()
+        if single:
+            refs.append(single)
+        return refs
+
+    def _candidate_seq_fams(cand: Mapping[str, Any]) -> set[str]:
+        explicit = _extract_explicit_refs(cand)
+        if explicit:
+            return _match_seq_fams(explicit)
+        c_dig = str(cand.get("digest") or "").strip()
+        if c_dig and c_dig in archived_by_digest:
+            if c_dig not in scan_cache:
+                h_root = getattr(archived_by_digest[c_dig], "root", None)
+                if isinstance(h_root, Path) and h_root.is_dir():
+                    with contextlib.suppress(Exception):
+                        scan = scan_harness_model_tools(h_root)
+                        scan_cache[c_dig] = _match_seq_fams(scan.get("artifact_digests") or ())
+                scan_cache.setdefault(c_dig, set())
+            if scan_cache[c_dig]:
+                return set(scan_cache[c_dig])
+        added_tokens: list[str] = []
+        for ch in cand.get("changes") or ():
+            if not isinstance(ch, Mapping):
+                continue
+            if not str(ch.get("path") or "").startswith("template/"):
+                continue
+            for line in str(ch.get("patch") or "").splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    added_tokens.extend(_HIDDEN_STEERING_ARTIFACT_HEX_RE.findall(line[1:]))
+        return _match_seq_fams(added_tokens)
+
+    def _extract_hidden_delta(rec: Mapping[str, Any]) -> float | None:
+        dec = rec.get("decision") if isinstance(rec.get("decision"), Mapping) else None
+        for src, keys in (
+            (rec, ("incumbent_delta", "hidden_delta")),
+            (dec, ("incumbent_delta", "delta")),
+            (rec, ("delta",)),
+        ):
+            if not isinstance(src, Mapping):
+                continue
+            for key in keys:
+                val = finite_float(src.get(key))
+                if val is not None:
+                    return val
+        return None
+
+    adopted_harness_digests: set[str] = set()
+    if isinstance(view, Mapping):
+        for adop in view.get("adoptions") or ():
+            if isinstance(adop, Mapping) and adop.get("digest"):
+                adopted_harness_digests.add(str(adop["digest"]).strip())
+
+    attr_by_digest: dict[str, Mapping[str, Any]] = {}
+    attr_by_label: dict[str, Mapping[str, Any]] = {}
+    for rec in attribution_records or ():
+        if not isinstance(rec, Mapping):
+            continue
+        r_dig = str(rec.get("digest") or "").strip()
+        r_lbl = str(rec.get("label") or "").strip()
+        if r_dig:
+            attr_by_digest[r_dig] = rec
+        if r_lbl:
+            attr_by_label[r_lbl] = rec
+
+    adopted_fams: set[str] = set()
+    rejected_neg_fams: set[str] = set()
+    seen_attr_ids: set[int] = set()
+
+    def _process_eval_record(
+        fams: set[str],
+        *,
+        is_adopted: bool,
+        hidden_delta: float | None,
+        verdict: str,
+    ) -> None:
+        if not fams:
+            return
+        if is_adopted:
+            adopted_fams.update(fams)
+            return
+        verdict_u = verdict.strip().upper()
+        is_neg_hidden = (
+            (hidden_delta is not None and hidden_delta < _HIDDEN_STEERING_NEGATIVE_DELTA_EPS)
+            or verdict_u in _HIDDEN_STEERING_NEGATIVE_VERDICTS
+        )
+        if is_neg_hidden:
+            rejected_neg_fams.update(fams)
+
+    if isinstance(view, Mapping):
+        for rd in view.get("rounds") or ():
+            if not isinstance(rd, Mapping):
+                continue
+            gen = int(rd.get("generation") or 0)
+            for cand in rd.get("candidates") or ():
+                if not isinstance(cand, Mapping):
+                    continue
+                c_dig = str(cand.get("digest") or "").strip()
+                cname = str(cand.get("name") or "").strip()
+                lbl = str(cand.get("label") or (f"g{gen}{cname}" if (gen and cname) else cname)).strip()
+                attr_rec = attr_by_digest.get(c_dig) if c_dig else None
+                if attr_rec is None and lbl:
+                    attr_rec = attr_by_label.get(lbl)
+                if attr_rec is not None:
+                    seen_attr_ids.add(id(attr_rec))
+                fams = _candidate_seq_fams(cand)
+                if not fams and attr_rec is not None:
+                    fams = _match_seq_fams(_extract_explicit_refs(attr_rec))
+                if not fams:
+                    continue
+                dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
+                c_status = str(cand.get("status") or "").strip().lower()
+                is_adopted = bool(
+                    c_status == "adopted"
+                    or (dec is not None and dec.get("adopted") is True)
+                    or (c_dig and c_dig in adopted_harness_digests)
+                    or (attr_rec is not None and attr_rec.get("adopted") is True)
+                )
+                h_delta = _extract_hidden_delta(cand)
+                if h_delta is None and attr_rec is not None:
+                    h_delta = _extract_hidden_delta(attr_rec)
+                verdict = str(
+                    (attr_rec.get("verdict") if attr_rec is not None else "")
+                    or cand.get("verdict")
+                    or (dec.get("verdict") if dec is not None else "")
+                    or ""
+                )
+                _process_eval_record(fams, is_adopted=is_adopted, hidden_delta=h_delta, verdict=verdict)
+
+    for rec in attribution_records or ():
+        if not isinstance(rec, Mapping) or id(rec) in seen_attr_ids:
+            continue
+        fams = _candidate_seq_fams(rec)
+        if not fams:
+            continue
+        r_dig = str(rec.get("digest") or "").strip()
+        r_status = str(rec.get("status") or "").strip().lower()
+        dec = rec.get("decision") if isinstance(rec.get("decision"), Mapping) else None
+        is_adopted = bool(
+            rec.get("adopted") is True
+            or r_status == "adopted"
+            or (dec is not None and dec.get("adopted") is True)
+            or (r_dig and r_dig in adopted_harness_digests)
+        )
+        h_delta = _extract_hidden_delta(rec)
+        verdict = str(rec.get("verdict") or (dec.get("verdict") if dec is not None else "") or "")
+        _process_eval_record(fams, is_adopted=is_adopted, hidden_delta=h_delta, verdict=verdict)
+
+    return rejected_neg_fams - adopted_fams
+
+
 def _detect_short_panel_sequence_steering(
     *,
     benches: Sequence[Bench] = (),
@@ -4805,6 +5043,9 @@ def _detect_short_panel_sequence_steering(
     max_p90_segment_len: float | None = None,
     max_p90_threshold: float = SHORT_PANEL_MAX_P90_SEGMENT_LEN,
     min_falsified_families: int = SHORT_PANEL_MIN_FALSIFIED_SEQUENCE_FAMILIES,
+    view: Mapping[str, Any] | None = None,
+    attribution_records: Sequence[Mapping[str, Any]] = (),
+    archived: Mapping[str, Harness] | None = None,
 ) -> dict[str, Any]:
     """Detect short-panel sequence saturation and steer Mode B toward tabular trainers (INV-2 pure)."""
 
@@ -4815,12 +5056,21 @@ def _detect_short_panel_sequence_steering(
         fam_key = _artifact_sequence_family_key(art)
         if fam_key and _artifact_is_falsified_or_unsafe(art):
             falsified_seq_fams.add(fam_key)
+    hidden_falsified_fams = _collect_hidden_falsified_sequence_families(
+        artifacts=artifacts,
+        view=view,
+        attribution_records=attribution_records,
+        archived=archived,
+    )
+    falsified_seq_fams |= hidden_falsified_fams
     sorted_fams = sorted(falsified_seq_fams)
+    sorted_hidden_fams = sorted(hidden_falsified_fams)
     if len(sorted_fams) < max(1, int(min_falsified_families)):
         return {
             "active": False,
             "max_p90_segment_len": round(float(max_p90_segment_len), 2) if max_p90_segment_len is not None else None,
             "falsified_sequence_families": sorted_fams,
+            "hidden_falsified_sequence_families": sorted_hidden_fams,
             "falsified_sequence_count": len(sorted_fams),
             "recommended_trainer_interfaces": [],
             "recommended_trainers": [],
@@ -4838,6 +5088,7 @@ def _detect_short_panel_sequence_steering(
             "active": False,
             "max_p90_segment_len": round(eff_p90, 2) if eff_p90 is not None else None,
             "falsified_sequence_families": sorted_fams,
+            "hidden_falsified_sequence_families": sorted_hidden_fams,
             "falsified_sequence_count": len(sorted_fams),
             "recommended_trainer_interfaces": [],
             "recommended_trainers": [],
@@ -4858,6 +5109,7 @@ def _detect_short_panel_sequence_steering(
         "active": True,
         "max_p90_segment_len": round(eff_p90, 2),
         "falsified_sequence_families": sorted_fams,
+        "hidden_falsified_sequence_families": sorted_hidden_fams,
         "falsified_sequence_count": len(sorted_fams),
         "recommended_trainer_interfaces": ["tabular"],
         "recommended_trainers": rec_trainers,
@@ -6346,7 +6598,11 @@ def hook_problems(staging: Path, runtime: Runtime | None) -> list[str]:
         for node in tree.body
     )
     if not has_audit:
-        return [*problems, "hooks/audit_submission.py 必须定义可调用函数 audit(summary, selection, files) -> list[str]"]
+        return [
+            *problems,
+            "hooks/audit_submission.py 必须定义可调用函数 `audit(summary, selection, files) -> list[str]`"
+            "（宿主按 3 个位置参数在进程内调用，返回告警字符串列表，无需打印 JSON 到 stdout）。",
+        ]
 
     # Counterfactual fixture A: healthy but below replace margin with a valid starting template.
     below_warns, err_a = run_audit_hook(
@@ -6360,7 +6616,11 @@ def hook_problems(staging: Path, runtime: Runtime | None) -> list[str]:
         },
     )
     if err_a and not err_a.startswith("audit hook skipped:") and "sandbox" not in err_a.lower():
-        return [*problems, f"hooks/audit_submission.py 沙箱冒烟测试失败：{err_a}"]
+        return [
+            *problems,
+            f"hooks/audit_submission.py 沙箱冒烟测试失败：{err_a}；"
+            "契约：必须定义 `audit(summary, selection, files) -> list[str]`（3 个位置参数，直接返回告警字符串列表）。",
+        ]
     if any(_SUBMIT_NUDGE.search(w) for w in below_warns):
         problems.append(
             "hooks/audit_submission.py 反事实契约校验失败：在未达替换门槛（passed=False, overall_gain_below_margin）"
@@ -6378,7 +6638,10 @@ def hook_problems(staging: Path, runtime: Runtime | None) -> list[str]:
         },
     )
     if err_b and not err_b.startswith("audit hook skipped:") and "sandbox" not in err_b.lower():
-        problems.append(f"hooks/audit_submission.py 沙箱冒烟测试失败：{err_b}")
+        problems.append(
+            f"hooks/audit_submission.py 沙箱冒烟测试失败：{err_b}；"
+            "契约：必须定义 `audit(summary, selection, files) -> list[str]`（3 个位置参数，直接返回告警字符串列表）。"
+        )
     return problems
 
 
@@ -9039,12 +9302,49 @@ def _load_drafts_from_inputs(
     return by_label
 
 
+def _count_declared_model_slots(
+    target_dir: Path | None = None,
+    *,
+    mt_scan: Mapping[str, Any] | None = None,
+) -> int:
+    """Count distinct artifacts + pretrained models declared in ``template/model_tools.json`` (min 1)."""
+
+    manifest: Mapping[str, Any] | None = None
+    if isinstance(mt_scan, Mapping) and isinstance(mt_scan.get("manifest"), Mapping):
+        manifest = mt_scan["manifest"]
+    elif target_dir is not None:
+        root = Path(target_dir)
+        for mp in (root / "template" / "model_tools.json", root / "model_tools.json"):
+            if mp.is_file() and not mp.is_symlink():
+                with contextlib.suppress(OSError, ValueError):
+                    loaded = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(loaded, Mapping):
+                        manifest = loaded
+                        break
+    if not isinstance(manifest, Mapping):
+        return 1
+    distinct_artifacts: set[str] = set()
+    for item in manifest.get("artifacts") or ():
+        if isinstance(item, Mapping):
+            key = str(item.get("digest") or item.get("alias") or "").strip().lower()
+            if key:
+                distinct_artifacts.add(key)
+    distinct_pretrained: set[str] = set()
+    for item in manifest.get("pretrained") or ():
+        if isinstance(item, Mapping):
+            key = str(item.get("model_id") or item.get("alias") or "").strip().lower()
+            if key:
+                distinct_pretrained.add(key)
+    return max(1, len(distinct_artifacts) + len(distinct_pretrained))
+
+
 def _project_hidden_runtime(
     reports: Mapping[str, Mapping[str, Any]],
     benches: Sequence[Bench],
     *,
     limits: Limits,
     mode_b: bool = False,
+    declared_model_slots: int = 1,
 ) -> dict[str, Any]:
     """Project hidden-stage runtime and IPC pressure from public protocol origin counts (zero hidden-data leakage).
 
@@ -9055,6 +9355,8 @@ def _project_hidden_runtime(
     limit_total = max(1.0, float(limits.total_seconds))
     warn_cap = min(limit_total * PROJECTED_HIDDEN_RUNTIME_WARN_RATIO, PROJECTED_HIDDEN_HEADROOM_WARN_SECONDS)
     hard_cap = limit_total * PROJECTED_HIDDEN_RUNTIME_HARD_FACTOR
+    eff_model_slots = max(1, int(declared_model_slots or 1))
+    ipc_warn_floor = max(1.0, float(eff_model_slots)) * 1.25
     bench_map = {b.task.id: b for b in benches}
     per_task: dict[str, dict[str, Any]] = {}
     worst_proj_s = 0.0
@@ -9171,10 +9473,16 @@ def _project_hidden_runtime(
                 f"（投影至 {n_hidden} 起点达 {proj_ipc:.0f} 次，超过上限 {IPC_CALLS_PER_ORIGIN_HARD_CAP:.0f} 次/起点且 "
                 f"{PROJECTED_HIDDEN_IPC_HARD_CAP} 次总计）；请改用 `predict_tabular_batch` 批量推理或合并跨目标调用。"
             )
-        elif (mode_b or ipc_total > 0) and ipc_per_origin > 1.0 + 1e-9:
+        elif (mode_b or ipc_total > 0) and ipc_per_origin > ipc_warn_floor + 1e-9:
+            slot_hint = (
+                f"（> {ipc_warn_floor:.2f} 次/起点，已按声明的 {eff_model_slots} 个模型槽位放宽阈值；"
+                if eff_model_slots > 1
+                else f"（> {ipc_warn_floor:.2f} 次/起点；"
+            )
             ipc_msg = (
                 f"⚠ 重复模型工具 IPC 提醒（非阻塞）：任务 `{tid}` 每起点平均发起 {ipc_per_origin:.2f} 次"
-                "模型推理 IPC 调用（> 1 次/起点，常见原因为把跨目标/跨时距共享的推理调用放在 `(target, h)` 循环内部）；"
+                f"模型推理 IPC 调用{slot_hint}"
+                "常见原因为把跨目标/跨时距共享的推理调用放在 `(target, h)` 循环内部）；"
                 "建议在 `forecast()` 外层按评估起点做原点级记忆化/单次批量调用，再在 `(target, h)` 循环内切片读取，"
                 "消除冗余跨进程往返开销。"
             )
@@ -9188,6 +9496,8 @@ def _project_hidden_runtime(
         "worst_ipc_calls_per_origin": round(worst_ipc_per_origin, 2) if worst_ipc_task else None,
         "worst_ipc_task": worst_ipc_task or None,
         "worst_projected_hidden_ipc": round(worst_proj_ipc) if worst_ipc_task else None,
+        "declared_model_slots": eff_model_slots,
+        "ipc_advisory_floor": round(ipc_warn_floor, 2),
         "ipc_advisory": ipc_warnings[0] if ipc_warnings else None,
         "blockers": blockers[:3],
         "warnings": warnings[:4],
@@ -9996,10 +10306,29 @@ def _acquired_resources_snapshot() -> dict[str, Any]:
         reg = acquire_mod.AcquiredResourceRegistry(root_path)
         pkgs = reg.list_packages() if callable(getattr(reg, "list_packages", None)) else []
         models = reg.list_models() if callable(getattr(reg, "list_models", None)) else []
+        root_res: Path | None = None
+        with contextlib.suppress(OSError, ValueError):
+            root_res = Path(root_path).expanduser().resolve()
+        norm_models: list[dict[str, Any]] = []
+        for m in models:
+            if not isinstance(m, Mapping):
+                continue
+            entry = dict(m)
+            if not isinstance(entry.get("sandbox_accessible"), bool) and root_res is not None:
+                lp_raw = str(entry.get("local_path") or "").strip()
+                if lp_raw:
+                    with contextlib.suppress(OSError, ValueError):
+                        in_root = Path(lp_raw).expanduser().resolve().is_relative_to(root_res)
+                        entry["sandbox_accessible"] = bool(in_root)
+                        entry.setdefault(
+                            "storage_scope",
+                            "acquired_models_dir" if in_root else "host_hf_cache_only",
+                        )
+            norm_models.append(entry)
         return {
             "acquired_models_dir": str(root_path),
             "packages": [dict(p) for p in pkgs if isinstance(p, Mapping)],
-            "models": [dict(m) for m in models if isinstance(m, Mapping)],
+            "models": norm_models,
         }
     except Exception:
         configured = os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
@@ -10050,24 +10379,48 @@ def _package_import_aliases(pkg_spec: str) -> set[str]:
     return aliases
 
 
+_LESSONS_RETIRE_TARGET_RE = re.compile(
+    r"(?:memory/lessons\.md|\blessons\.md\b|经验库|旧经验|历史经验)",
+    re.IGNORECASE,
+)
+_LESSONS_RETIRE_ACTION_RE = re.compile(
+    r"(?:\bretir(?:e|ed|ing|ement)\b|\bprun(?:e|ed|ing)\b|\bclear(?:ed|ing)?\b|\bclean(?:ed|ing|up)?\b"
+    r"|\bobsolete\b|\bsuperseded\b|\breset(?:ting)?\b|\breplac(?:e|ed|ing)\b|\bdrop(?:ped|ping)?\b"
+    r"|清理|归档|淘汰|废弃|删除|移除|清空|重写|重置|精简)",
+    re.IGNORECASE,
+)
+
+
+def _proposal_explicitly_retires_lessons(raw_proposal: str) -> bool:
+    """True iff a non-placeholder proposal explicitly justifies retiring/pruning ``memory/lessons.md``."""
+
+    body = _proposal_body_text(raw_proposal or "")
+    if len(body) < PROPOSAL_MIN:
+        return False
+    return bool(_LESSONS_RETIRE_TARGET_RE.search(body) and _LESSONS_RETIRE_ACTION_RE.search(body))
+
+
 def _verified_pareto_modularize(
     cand_root: Path,
     ref_root: Path,
     *,
+    min_incumbent_lines: int = PREDICTOR_MODULARIZE_HINT_LINES,
     min_reduction_ratio: float = PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO,
     min_extracted_lines: int = PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES,
+    min_module_extract_lines_reduced: int = PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED,
 ) -> tuple[bool, int, int, int, int, list[str]]:
     """Verify whether ``cand_root`` qualifies as genuine behavior-preserving ``pareto_modularize`` vs ``ref_root``.
 
     Returns ``(qualified, ref_lines, cand_lines, lines_reduced, new_module_lines, active_new_ids)``.
-    Requires:
+    Unified predicate (in parity with ``gates.evaluate_pareto_modularize``):
     - >= 1 newly added ``scope in ('predictor', 'shared')`` module not present in ``ref_root``;
     - none of those newly added modules match ``is_scaffold_boilerplate_impl``;
     - all counted newly added modules are actively referenced in ``cand_root/template/``;
-    - ``predictor.py`` strictly shrinks (``0 < cand_lines < ref_lines``) AND either
-      ``lines_reduced / ref_lines >= min_reduction_ratio`` (default 15%) OR
-      ``lines_reduced >= min_extracted_lines`` (default 100L) OR
-      ``new_module_lines >= min_extracted_lines`` (default 100L moved into ``modules/``).
+    - ``ref_lines >= min_incumbent_lines`` (default 500) AND ``0 < cand_lines < ref_lines`` AND
+      (``reduction_ratio >= min_reduction_ratio`` [default 15%] OR
+      ``lines_reduced >= min_extracted_lines`` [default 100L] OR
+      (``new_module_lines >= min_extracted_lines`` [default 100L] AND
+       ``lines_reduced >= min_module_extract_lines_reduced`` [default 50L])).
     """
 
     cand_pred = cand_root / "template" / "predictor.py"
@@ -10079,7 +10432,8 @@ def _verified_pareto_modularize(
         cand_lines = len(cand_pred.read_text(encoding="utf-8", errors="replace").splitlines())
     except OSError:
         return False, 0, 0, 0, 0, []
-    if ref_lines <= 0 or cand_lines <= 0 or cand_lines >= ref_lines:
+    eff_min_inc = max(100, int(min_incumbent_lines))
+    if ref_lines < eff_min_inc or cand_lines <= 0 or cand_lines >= ref_lines:
         return False, ref_lines, cand_lines, max(0, ref_lines - cand_lines), 0, []
 
     ref_mod_ids: set[str] = set()
@@ -10129,10 +10483,11 @@ def _verified_pareto_modularize(
         return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
     lines_reduced = ref_lines - cand_lines
     reduction_ratio = float(lines_reduced) / float(ref_lines)
+    eff_mod_red_min = max(1, int(min_module_extract_lines_reduced))
     qualified = (
         reduction_ratio + 1e-9 >= float(min_reduction_ratio)
         or lines_reduced >= int(min_extracted_lines)
-        or new_module_lines >= int(min_extracted_lines)
+        or (new_module_lines >= int(min_extracted_lines) and lines_reduced >= eff_mod_red_min)
     )
     return qualified, ref_lines, cand_lines, lines_reduced, new_module_lines, active_real_ids
 
@@ -10396,16 +10751,72 @@ def _catalog_pretrained_ids_for_repo(repo_id: str) -> list[str]:
     return found
 
 
+def _extract_capabilities_models_map(
+    capabilities: Mapping[str, Any] | None,
+    model_context: Any | None = None,
+) -> Mapping[str, Any]:
+    """Resolve ``model_id -> capability_entry`` map from explicit ``capabilities`` or cached ``probe_capabilities``."""
+
+    if isinstance(capabilities, Mapping):
+        nested = capabilities.get("models")
+        return nested if isinstance(nested, Mapping) else capabilities
+    if model_context is not None:
+        raw_ctx_caps = getattr(model_context, "capabilities", None)
+        if isinstance(raw_ctx_caps, Mapping):
+            nested = raw_ctx_caps.get("models")
+            return nested if isinstance(nested, Mapping) else raw_ctx_caps
+        cfg = getattr(model_context, "config", None)
+        if cfg is not None and hasattr(cfg, "model_device"):
+            with contextlib.suppress(Exception):
+                from ..episodes.models.catalog import probe_capabilities
+
+                probed = probe_capabilities(str(getattr(cfg, "model_device", "auto") or "auto"))
+                if isinstance(probed, Mapping) and isinstance(probed.get("models"), Mapping):
+                    return probed["models"]
+    return {}
+
+
+def _capability_entry_is_companion_ready(cap_m: Any) -> bool:
+    """True iff a ``probe_capabilities`` model entry confirms companion packages are ready in ``model-python``."""
+
+    if not isinstance(cap_m, Mapping):
+        return False
+    if cap_m.get("available") is True:
+        return True
+    status = str(cap_m.get("status") or "").strip().lower()
+    if status in ("ready", "uncached"):
+        return True
+    missing_pkgs = cap_m.get("missing_packages")
+    return bool(
+        status not in ("missing_dep", "unsupported", "cuda_only")
+        and isinstance(missing_pkgs, Sequence)
+        and not isinstance(missing_pkgs, (str, bytes))
+        and len(missing_pkgs) == 0
+    )
+
+
+def _path_is_within_root(path_str: str, root_str: str) -> bool | None:
+    if not path_str or not root_str:
+        return None
+    try:
+        return Path(path_str).expanduser().resolve().is_relative_to(Path(root_str).expanduser().resolve())
+    except (OSError, ValueError):
+        return None
+
+
 def _classify_acquired_resource_bridges(
     snapshot: Mapping[str, Any] | None,
     *,
     model_context: Any | None = None,
+    capabilities: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify every acquired PyPI package and HF model weight by its actual ``ecogym_models`` bridge contract."""
 
     snap = dict(snapshot) if isinstance(snapshot, Mapping) else {}
     raw_pkgs = [dict(p) for p in (snap.get("packages") or ()) if isinstance(p, Mapping)]
     raw_models = [dict(m) for m in (snap.get("models") or ()) if isinstance(m, Mapping)]
+    caps_map = _extract_capabilities_models_map(capabilities, model_context=model_context)
+    acq_dir_str = str(snap.get("acquired_models_dir") or "").strip()
 
     acquired_repos_lower: set[str] = {
         str(m.get("repo_id") or "").strip().lower()
@@ -10523,6 +10934,7 @@ def _classify_acquired_resource_bridges(
     model_rows: list[dict[str, Any]] = []
     ready_pretrained_ids: list[str] = []
     sandbox_only_weights: list[str] = []
+    host_cache_only_weights: list[str] = []
     for mod in raw_models:
         repo_id = str(mod.get("repo_id") or "").strip()
         cat_ids = _catalog_pretrained_ids_for_repo(repo_id)
@@ -10537,6 +10949,22 @@ def _classify_acquired_resource_bridges(
                 )
             )
         )
+        raw_sb_acc = mod.get("sandbox_accessible")
+        if isinstance(raw_sb_acc, bool):
+            sandbox_accessible: bool | None = raw_sb_acc
+        else:
+            storage_scope = str(mod.get("storage_scope") or "").strip().lower()
+            source_tag = str(mod.get("source") or "").strip().lower()
+            lp_str = str(mod.get("local_path") or "").strip()
+            in_acq = _path_is_within_root(lp_str, acq_dir_str) if (lp_str and acq_dir_str) else None
+            if storage_scope == "host_hf_cache_only" or (
+                source_tag == "host_catalog_hf_fallback" and in_acq is not True
+            ):
+                sandbox_accessible = False
+            elif in_acq is not None:
+                sandbox_accessible = bool(in_acq)
+            else:
+                sandbox_accessible = None
         unlocked_ids: list[str] = []
         missing_dep_pkgs: list[str] = []
         for mid in cat_ids:
@@ -10546,17 +10974,10 @@ def _classify_acquired_resource_bridges(
                 for r in spec.requires_packages
                 if str(r).strip().lower() not in ("torch", "numpy", "scipy")
             ]
-            ctx_available = False
-            if model_context is not None:
-                with contextlib.suppress(Exception):
-                    caps = getattr(model_context, "capabilities", None)
-                    if isinstance(caps, Mapping):
-                        cap_m = caps.get(mid)
-                        if isinstance(cap_m, Mapping) and cap_m.get("available") is True:
-                            ctx_available = True
+            ctx_available = _capability_entry_is_companion_ready(caps_map.get(mid))
             # Never assume missing packages are installed merely because raw_pkgs is empty!
             # Require either no non-core deps, acquired companion packages, explicit capability_probe
-            # confirmation, or pre-installed model_context capability confirmation.
+            # confirmation, or probed model-python capability confirmation.
             has_pkg = (
                 (not non_core_req)
                 or all(r in acquired_pkg_aliases for r in non_core_req)
@@ -10607,6 +11028,20 @@ def _classify_acquired_resource_bridges(
             )
             short_badge = "⚠ 无内置适配器（须自定义 `model-python` 脚本离线加载）"
 
+        sandbox_note = ""
+        if sandbox_accessible is False:
+            if repo_id and repo_id not in host_cache_only_weights:
+                host_cache_only_weights.append(repo_id)
+            dl_target = f"`download_model_weights({repo_id!r})`" if repo_id else "`download_model_weights(repo_id)`"
+            sandbox_note = (
+                "【宿主机 HF 缓存边界】该权重当前仅在宿主机 HF 缓存（未挂载至离线 `sandbox_py`）："
+                "宿主机 Broker 可直接通过 `ecogym_models.forecast_tsfm(...)` 调用；"
+                f"若自定义 `sandbox_py` 训练/推理脚本需直接离线读取权重文件，须先调用 {dl_target} "
+                "将文件落盘至 `ECOGYM_ACQUIRED_MODELS_DIR`。"
+            )
+            contract = f"{contract} {sandbox_note}".strip()
+            short_badge = f"{short_badge} [仅宿主机HF缓存; sandbox_py需download_model_weights]"
+
         acq_mod_contract = (
             dict(mod["acquire_execution_contract"])
             if isinstance(mod.get("acquire_execution_contract"), Mapping)
@@ -10628,6 +11063,8 @@ def _classify_acquired_resource_bridges(
                 short_badge = f"{short_badge} [{'/'.join(probe_notes)}]"
         model_rows.append({
             **mod,
+            **({"sandbox_accessible": sandbox_accessible} if sandbox_accessible is not None else {}),
+            **({"sandbox_accessibility_note": sandbox_note} if sandbox_note else {}),
             "bridge_status": bridge_status,
             "predictor_importable": False,
             "catalog_model_ids": cat_ids,
@@ -10644,6 +11081,7 @@ def _classify_acquired_resource_bridges(
         "ready_pretrained_ids": ready_pretrained_ids,
         "unbridged_packages": unbridged_packages,
         "sandbox_only_weights": sandbox_only_weights,
+        "host_cache_only_weights": host_cache_only_weights,
     }
 
 
@@ -10718,12 +11156,15 @@ def render_acquired_resources_md(
     *,
     acquire_enabled: bool = True,
     model_context: Any | None = None,
+    capabilities: Mapping[str, Any] | None = None,
 ) -> str:
     """Render ``evidence/acquired_resources.md`` summarizing agent-acquired PyPI packages and HF weights."""
 
     snap = dict(snapshot) if snapshot is not None else _acquired_resources_snapshot()
     acq_dir = str(snap.get("acquired_models_dir") or "")
-    bridge_info = _classify_acquired_resource_bridges(snap, model_context=model_context)
+    bridge_info = _classify_acquired_resource_bridges(
+        snap, model_context=model_context, capabilities=capabilities
+    )
     pkgs = bridge_info["packages"]
     models = bridge_info["models"]
 
@@ -10784,7 +11225,12 @@ def render_acquired_resources_md(
     else:
         lines.append("（尚未动态下载任何 HuggingFace 模型权重。）")
 
-    if bridge_info["ready_pretrained_ids"] or bridge_info["unbridged_packages"] or bridge_info["sandbox_only_weights"]:
+    if (
+        bridge_info["ready_pretrained_ids"]
+        or bridge_info["unbridged_packages"]
+        or bridge_info["sandbox_only_weights"]
+        or bridge_info.get("host_cache_only_weights")
+    ):
         lines.extend([
             "",
             "## 执行契约摘要（Build 阶段防空转必读）",
@@ -10796,6 +11242,14 @@ def render_acquired_resources_md(
             lines.append(
                 f"- **可直接通过 `ecogym_models` 调用的已解锁预训练模型**：{ready_list} "
                 f"（优先调用 `probe_pretrained_model({first_ready_id!r})` 实测后再决定是否接入）。"
+            )
+        if bridge_info.get("host_cache_only_weights"):
+            hc_list = ", ".join(f"`{w}`" for w in bridge_info["host_cache_only_weights"][:8])
+            lines.append(
+                f"- **仅在宿主机 HF 缓存的权重（未挂载至离线 `sandbox_py`）**：{hc_list} "
+                "（宿主机 Broker 可直接通过 `ecogym_models.forecast_tsfm(...)` 调用；"
+                "若需在自定义 `sandbox_py` 脚本中直接离线读取权重文件，须先调用 "
+                "`download_model_weights(repo_id)` 落盘至 `ECOGYM_ACQUIRED_MODELS_DIR`）。"
             )
         if bridge_info["unbridged_packages"]:
             unb_list = ", ".join(f"`{p}`" for p in bridge_info["unbridged_packages"][:8])
@@ -10991,6 +11445,8 @@ class EvolverTools:
                  prior_cold_start_template_lost: bool = False,
                  episode_minutes: float | None = None,
                  stage_budget_seconds: float | None = None,
+                 view: Mapping[str, Any] | None = None,
+                 attribution_records: Sequence[Mapping[str, Any]] = (),
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -11016,6 +11472,10 @@ class EvolverTools:
         self._screen_seconds_total: float = 0.0
         self._max_screen_call_seconds: float = 0.0
         self.seed_digest = str(seed_digest or "").strip()
+        self._run_view: Mapping[str, Any] | None = view if isinstance(view, Mapping) else None
+        self._attribution_records: tuple[Mapping[str, Any], ...] = tuple(
+            r for r in (attribution_records or ()) if isinstance(r, Mapping)
+        )
         self.dead_ends = tuple(dead_ends)
         self.playbook_dead_ends = tuple(playbook_dead_ends)
         self.relay_stage = relay_stage
@@ -11533,7 +11993,8 @@ class EvolverTools:
                  "低摩擦生成一个合法的纯 CPU Mode A 能力模块脚手架"
                  "（`modules/<module_id>/{module.toml, impl.py, contract_test.py}`），"
                  "使用 `ecogym.module/1` 规范枚举并自带可通过 `validate_modules` 与 `contract_test.py` 的最小模板；"
-                 "`scope=\"predictor\"` 保留自动快速通道（在任 `predictor.py >= 500` 行时抽取精简 `>= 30%` 行数"
+                 "`scope=\"predictor\"` 保留自动快速通道（在任 `predictor.py >= 500` 行时"
+                 "抽取精简 `>= 15%` 或 `>= 100` 行，或新增活跃模块 `>= 100` 行且精简 `>= 50` 行，"
                  "可走 `pareto_modularize` 非劣化通道采纳，即使 `Δ ≈ 0`），默认不覆盖已存在模块"
                  "（显式传 `overwrite=true` 才覆盖）。",
                  {"type": "object",
@@ -15363,6 +15824,24 @@ class EvolverTools:
         non_template_changed = diff_cls.non_template_changed
         bounded_lessons_only_ok = diff_cls.bounded_lessons_only_ok
         trivial_doc_edit_ok = diff_cls.trivial_doc_edit_ok
+        if diff_cls.lessons_erased and not untouched_seeded:
+            er_det = diff_cls.lessons_erasure_detail or {}
+            inc_ll = int(er_det.get("incumbent_lines", 0))
+            cand_ll = int(er_det.get("candidate_lines", 0))
+            del_ratio = float(er_det.get("deleted_ratio", 0.0))
+            if _proposal_explicitly_retires_lessons(raw_proposal):
+                warnings.append(
+                    f"⚠ 经验库清理确认（非快速通道）：`memory/lessons.md` 实质经验行数由 {inc_ll} 行精简至 "
+                    f"{cand_ll} 行（删除 {del_ratio:.0%}），提案已显式说明淘汰依据，"
+                    "已取消 `trivial_doc_edit` 快速通道资格。"
+                )
+            else:
+                problems.append(
+                    f"禁止无故清空在任经验库（`memory/lessons.md` 实质经验行数从 {inc_ll} 行骤降至 {cand_ll} 行，"
+                    f"删除 {del_ratio:.0%}）：常见原因为从旧分支/旧存档起点覆盖了在任版本积累的跨代经验；"
+                    "请从 `incumbent/memory/lessons.md` 合并保留有效经验（若确需淘汰过期经验，"
+                    f"请在 `proposals/{name}.md` 中显式说明清理/淘汰 `memory/lessons.md` 的理由）。"
+                )
         if bool(getattr(self, "force_template_only", False)) and changes and not untouched_seeded:
             if not (template_changed or diff_cls.predictor_only_modules):
                 problems.append(
@@ -15694,6 +16173,7 @@ class EvolverTools:
                     self._all_benches(),
                     limits=self.limits,
                     mode_b=self._model_tools_enabled(),
+                    declared_model_slots=_count_declared_model_slots(staging, mt_scan=mt_scan),
                 )
                 if proj_rt.get("worst_projected_hidden_seconds") is not None:
                     smoke["projected_hidden_seconds"] = proj_rt["worst_projected_hidden_seconds"]
@@ -16587,8 +17067,31 @@ class EvolverTools:
                         is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
                             reports, reference, task_ids
                         )
+                        pm_policy = (
+                            GatePolicy.from_suite_gates(self.suite_gates)
+                            if self.suite_gates is not None
+                            else None
+                        )
                         is_mod_refactor, pm_ref_l, pm_cand_l, pm_red_l, pm_mod_l, pm_ids = (
-                            _verified_pareto_modularize(staging, baseline)
+                            _verified_pareto_modularize(
+                                staging,
+                                baseline,
+                                min_incumbent_lines=(
+                                    pm_policy.pareto_modularize_min_incumbent_lines
+                                    if pm_policy is not None
+                                    else PREDICTOR_MODULARIZE_HINT_LINES
+                                ),
+                                min_reduction_ratio=(
+                                    pm_policy.pareto_modularize_min_reduction_ratio
+                                    if pm_policy is not None
+                                    else PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO
+                                ),
+                                min_extracted_lines=(
+                                    pm_policy.pareto_modularize_min_extracted_lines
+                                    if pm_policy is not None
+                                    else PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES
+                                ),
+                            )
                             if (not is_speedup and not mod_validation_problems)
                             else (False, 0, 0, 0, 0, [])
                         )
@@ -16659,8 +17162,31 @@ class EvolverTools:
                             is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
                                 reports, arch_reports, task_ids
                             )
+                            pm_policy_a = (
+                                GatePolicy.from_suite_gates(self.suite_gates)
+                                if self.suite_gates is not None
+                                else None
+                            )
                             is_mod_refactor, pm_ref_l, pm_cand_l, pm_red_l, pm_mod_l, pm_ids = (
-                                _verified_pareto_modularize(staging, arch_obj.root)
+                                _verified_pareto_modularize(
+                                    staging,
+                                    arch_obj.root,
+                                    min_incumbent_lines=(
+                                        pm_policy_a.pareto_modularize_min_incumbent_lines
+                                        if pm_policy_a is not None
+                                        else PREDICTOR_MODULARIZE_HINT_LINES
+                                    ),
+                                    min_reduction_ratio=(
+                                        pm_policy_a.pareto_modularize_min_reduction_ratio
+                                        if pm_policy_a is not None
+                                        else PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO
+                                    ),
+                                    min_extracted_lines=(
+                                        pm_policy_a.pareto_modularize_min_extracted_lines
+                                        if pm_policy_a is not None
+                                        else PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES
+                                    ),
+                                )
                                 if (not is_speedup and not mod_validation_problems)
                                 else (False, 0, 0, 0, 0, [])
                             )
@@ -18248,7 +18774,15 @@ class EvolverTools:
             _is_orth, corr, diff_fams = self._functional_orthogonality(
                 name, other, edits=eff_edits, use_collected=use_collected
             )
-            if diff_fams or corr is None or corr < NEAR_DUPLICATE_SIBLING_ERR_CORR:
+            if corr is None:
+                continue
+            extreme_clone = (
+                share >= NEAR_DUPLICATE_EXTREME_OVERLAP - 1e-9
+                and corr >= NEAR_DUPLICATE_EXTREME_ERR_CORR - 1e-9
+            )
+            if diff_fams and not extreme_clone:
+                continue
+            if not extreme_clone and corr < NEAR_DUPLICATE_SIBLING_ERR_CORR:
                 continue
             other_mean = peer_means.get(other)
             if (
@@ -18262,10 +18796,17 @@ class EvolverTools:
                 if (my_mean is not None and other_mean is not None)
                 else ""
             )
+            fam_desc = (
+                "极度近似（即便声明/消融了单个低权重模型族）且行重叠高达"
+                if diff_fams
+                else "属同族模板改动且行重叠高达"
+            )
+            eff_ov_bar = NEAR_DUPLICATE_EXTREME_OVERLAP if diff_fams else NEAR_DUPLICATE_SIBLING_OVERLAP
+            eff_corr_bar = NEAR_DUPLICATE_EXTREME_ERR_CORR if diff_fams else NEAR_DUPLICATE_SIBLING_ERR_CORR
             return (
-                f"近似重复兄弟克隆硬拦截：候选 {name} 与 {other} 属同族模板改动且行重叠高达 {share:.0%}"
-                f"（≥ {NEAR_DUPLICATE_SIBLING_OVERLAP:.0%}）、本地误差相关性 err_corr={corr:.4f}"
-                f"（≥ {NEAR_DUPLICATE_SIBLING_ERR_CORR:.2f}）{gap_note}，"
+                f"近似重复兄弟克隆硬拦截：候选 {name} 与 {other} {fam_desc} {share:.0%}"
+                f"（≥ {eff_ov_bar:.0%}）、本地误差相关性 err_corr={corr:.4f}"
+                f"（≥ {eff_corr_bar:.2f}）{gap_note}，"
                 "白白分走同一代 Bonferroni 检验力；请将其中一个改为正交特征/模型族方向，或仅保留一个候选。"
             )
         return None
@@ -20614,7 +21155,11 @@ class EvolverTools:
                     res["problem"] = f"{res.get('problem') or ''}；{hint_msg}".lstrip("；")
         if res.get("status") == "ok":
             proj_rt = _project_hidden_runtime(
-                reports, active, limits=getattr(self, "limits", None) or Limits(), mode_b=self._model_tools_enabled()
+                reports,
+                active,
+                limits=getattr(self, "limits", None) or Limits(),
+                mode_b=self._model_tools_enabled(),
+                declared_model_slots=_count_declared_model_slots(source),
             )
             if proj_rt.get("worst_projected_hidden_seconds") is not None:
                 res["projected_hidden_seconds"] = proj_rt["worst_projected_hidden_seconds"]
@@ -27120,7 +27665,11 @@ class EvolverTools:
                 "created_by_gen": item.get("created_by_gen"),
             }))
         acq_snap = _acquired_resources_snapshot()
-        bridge_info = _classify_acquired_resource_bridges(acq_snap, model_context=ctx)
+        bridge_info = _classify_acquired_resource_bridges(
+            acq_snap,
+            model_context=ctx,
+            capabilities=caps_models or None,
+        )
         cadence_regimes = _describe_cadence_regimes(self._all_benches())
         enabled_tabular_ids = [
             str(t["id"])
@@ -27131,6 +27680,9 @@ class EvolverTools:
             benches=self._all_benches(),
             artifacts=artifacts,
             enabled_tabular_trainers=enabled_tabular_ids,
+            view=self._run_view,
+            attribution_records=self._attribution_records,
+            archived=self.archived,
         )
         if sp_steering.get("active"):
             for tr_row in trainers:
@@ -27169,6 +27721,11 @@ class EvolverTools:
                 "ready_pretrained_ids": bridge_info["ready_pretrained_ids"],
                 "unbridged_packages": bridge_info["unbridged_packages"],
                 "sandbox_only_weights": bridge_info["sandbox_only_weights"],
+                **(
+                    {"host_cache_only_weights": bridge_info["host_cache_only_weights"]}
+                    if bridge_info.get("host_cache_only_weights")
+                    else {}
+                ),
             },
             "cadence_regimes": cadence_regimes,
             **(
@@ -27793,7 +28350,15 @@ class EvolverTools:
                 for m in mod_entries_w
                 if isinstance(m, Mapping)
             ):
-                mod_entries_w.append({"repo_id": eff_repo_id, "local_path": str(res.get("local_path") or "")})
+                mod_entries_w.append({
+                    "repo_id": eff_repo_id,
+                    "local_path": str(res.get("local_path") or ""),
+                    **(
+                        {"sandbox_accessible": bool(res["sandbox_accessible"])}
+                        if isinstance(res.get("sandbox_accessible"), bool)
+                        else {}
+                    ),
+                })
             b_info_w = _classify_acquired_resource_bridges(
                 {**acq_snap_w, "models": mod_entries_w},
                 model_context=mctx_w,
@@ -28315,6 +28880,9 @@ class EvolverTools:
                 benches=selected_benches,
                 artifacts=art_store_pf.list(),
                 enabled_tabular_trainers=enabled_tab_pf,
+                view=self._run_view,
+                attribution_records=self._attribution_records,
+                archived=self.archived,
             )
             if sp_pf.get("active"):
                 rec_list = ", ".join(sp_pf.get("recommended_trainers") or ()) or "kind='tabular'"
@@ -29271,6 +29839,23 @@ class EvolverTools:
                         return fv
                 return None
 
+            cal_uq_mean_val = _coalesce_finite(
+                eval_metrics.get("calibration_uq_mean"), eval_result.get("mean"), eval_metrics.get("mean")
+            )
+            catastrophic_custom_trainer_warning = ""
+            if (
+                not is_builtin_trainer
+                and cal_uq_mean_val is not None
+                and cal_uq_mean_val < CATASTROPHIC_CUSTOM_TRAINER_UQ_MEAN
+            ):
+                catastrophic_custom_trainer_warning = (
+                    f"⚠ 自定义训练器灾难性极低分预警（calibration_uq_mean={cal_uq_mean_val:+.4f} "
+                    f"< {CATASTROPHIC_CUSTOM_TRAINER_UQ_MEAN:+.2f}）："
+                    "极端负分通常源于脚本内部异常、权重路径错误（请核对 `ECOGYM_ACQUIRED_MODELS_DIR` 或 "
+                    "`ecogym_train_sdk.find_acquired_model_dir(repo_id)`）或被 `try/except` 静默吞掉的零信号回退，"
+                    "而非该模型族本身无效；在彻底排除脚本内部异常与路径错误之前，**切勿**调用 "
+                    "`note(kind='dead_end', ...)` 将该模型族记为死胡同！"
+                )
             ood_gate = _evaluate_standalone_artifact_ood_gate(
                 action_policy_enforced=bool(policy_enforced),
                 control_blind=bool(eff_control_blind),
@@ -29290,9 +29875,7 @@ class EvolverTools:
                 calibration_pre_mean=_coalesce_finite(
                     eval_metrics.get("calibration_pre_mean"), eval_result.get("pre_mean")
                 ),
-                calibration_uq_mean=_coalesce_finite(
-                    eval_metrics.get("calibration_uq_mean"), eval_result.get("mean")
-                ),
+                calibration_uq_mean=cal_uq_mean_val,
                 blend_w=_coalesce_finite(eval_result.get("blend_w"), eval_metrics.get("blend_w")),
                 blend_weight_curve=(
                     eval_result.get("blend_weight_curve")
@@ -29325,7 +29908,7 @@ class EvolverTools:
                 run_auto_eval
                 and not reuse_dedup_eval
                 and bool(ood_overfit_warning)
-                and (not is_builtin_trainer or not safe_for_inference)
+                and (not is_builtin_trainer or not safe_for_inference or is_sequence_or_seq_script)
             ):
                 adapt_rem = self._current_deadline() - clock.now()
                 if not math.isfinite(adapt_rem) or adapt_rem > FINALIZE_RESERVE_SECONDS + 20.0:
@@ -29515,6 +30098,8 @@ class EvolverTools:
             eval_metrics["pre_to_uq_drop"] = pre_to_uq_drop
         if ood_overfit_warning:
             eval_metrics["ood_overfit_warning"] = ood_overfit_warning
+        if catastrophic_custom_trainer_warning:
+            eval_metrics["catastrophic_custom_trainer_warning"] = catastrophic_custom_trainer_warning
         if ood_gate["unsafe_reasons"]:
             eval_metrics["unsafe_reasons"] = list(ood_gate["unsafe_reasons"])
         if lookback_clamped_warning:
@@ -29644,6 +30229,8 @@ class EvolverTools:
                     meta_bits.append(f"recommended_blend_w=`{float(recommended_blend_w):.2f}`")
                 if ood_overfit_warning:
                     meta_bits.append("ood_overfit_warning=`true`")
+                if catastrophic_custom_trainer_warning:
+                    meta_bits.append("catastrophic_uq_warning=`true`")
                 if eval_with_online_adaptation is not None:
                     ad_buq_md = finite_float(eval_with_online_adaptation.get("blend_uq_gain"))
                     if ad_buq_md is not None:
@@ -29745,6 +30332,11 @@ class EvolverTools:
             **({"recommended_blend_w": recommended_blend_w} if recommended_blend_w is not None else {}),
             **({"pre_to_uq_drop": pre_to_uq_drop} if pre_to_uq_drop is not None else {}),
             **({"ood_overfit_warning": ood_overfit_warning} if ood_overfit_warning else {}),
+            **(
+                {"catastrophic_custom_trainer_warning": catastrophic_custom_trainer_warning}
+                if catastrophic_custom_trainer_warning
+                else {}
+            ),
             **({"unsafe_reasons": list(ood_gate["unsafe_reasons"])} if ood_gate["unsafe_reasons"] else {}),
             **({"lookback_clamped_warning": lookback_clamped_warning} if lookback_clamped_warning else {}),
             **(
@@ -32214,6 +32806,8 @@ def _seed_stepping_stone_slot(
         upgraded = _transplant_template(incumbent, source, target)
         return "template", upgraded
     fork(source, target)
+    if source.digest != incumbent.digest:
+        preserve_incumbent_lessons(incumbent.root, target)
     return "full", False
 
 
@@ -33115,7 +33709,15 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
                 for m in mod_entries_dw
                 if isinstance(m, Mapping)
             ):
-                mod_entries_dw.append({"repo_id": eff_repo_dw, "local_path": str(res.get("local_path") or "")})
+                mod_entries_dw.append({
+                    "repo_id": eff_repo_dw,
+                    "local_path": str(res.get("local_path") or ""),
+                    **(
+                        {"sandbox_accessible": bool(res["sandbox_accessible"])}
+                        if isinstance(res.get("sandbox_accessible"), bool)
+                        else {}
+                    ),
+                })
             b_info_dw = _classify_acquired_resource_bridges(
                 {**acq_snap_dw, "models": mod_entries_dw},
                 model_context=model_context,
@@ -33460,7 +34062,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           relay_stage: int | None = None,
           prior_cold_start_template_lost: bool = False,
           has_modules: bool = False,
-          incumbent_invariance: Mapping[str, Any] | None = None) -> str:
+          incumbent_invariance: Mapping[str, Any] | None = None,
+          view: Mapping[str, Any] | None = None,
+          attribution_records: Sequence[Mapping[str, Any]] = ()) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), 1.0 - confidence) if gates.test == "signed_rank" else -1
@@ -33694,7 +34298,11 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 if (art_store_brief is not None and callable(getattr(art_store_brief, "list", None)))
                 else ()
             )
-            if brief_arts:
+            if (
+                brief_arts
+                or (isinstance(view, Mapping) and (view.get("model_artifacts") or view.get("rounds")))
+                or attribution_records
+            ):
                 enabled_tab_brief = [
                     mid for mid in enabled_tr
                     if mid in TRAINER_CATALOG and TRAINER_CATALOG[mid].interface == "tabular"
@@ -33703,6 +34311,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                     benches=list(benches.values()),
                     artifacts=brief_arts,
                     enabled_tabular_trainers=enabled_tab_brief,
+                    view=view,
+                    attribution_records=attribution_records,
+                    archived=archived,
                 )
                 if sp_brief.get("active"):
                     tab_hint = (
@@ -35011,6 +35622,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             start_text = f"{seed_base_label}\n" if seed_base_label else ""
         else:
             fork(seed_harness, work / "candidates" / candidate)
+            if seed_harness.digest != incumbent.digest and preserve_incumbent_lessons(
+                incumbent.root, work / "candidates" / candidate
+            ):
+                with contextlib.suppress(HarnessError):
+                    seeded_behaviors[candidate] = behavior_digest(
+                        Harness.load(work / "candidates" / candidate)
+                    )
             start_text = f"{seed_base_label}\n" if seed_base_label else ""
         prop_base = start_text.strip() or "incumbent"
         (work / "proposals" / f"{candidate}.md").write_text(
@@ -35474,6 +36092,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         prior_cold_start_template_lost=prior_tpl_lost,
         has_modules=bool(evidence.get("modules")),
         incumbent_invariance=inc_inv_preflight,
+        view=view,
+        attribution_records=exp_artifacts.get("attribution_records") or exp_artifacts.get("records") or (),
     ), encoding="utf-8")
     known = known_versions(view, incumbent, prior)
     if extra_known:
@@ -35599,7 +36219,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          seed_digest=eff_seed_digest,
                          prior_cold_start_template_lost=prior_tpl_lost,
                          episode_minutes=episode_minutes,
-                         stage_budget_seconds=base_budget)
+                         stage_budget_seconds=base_budget,
+                         view=view,
+                         attribution_records=(
+                             exp_artifacts.get("attribution_records") or exp_artifacts.get("records") or ()
+                         ))
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
