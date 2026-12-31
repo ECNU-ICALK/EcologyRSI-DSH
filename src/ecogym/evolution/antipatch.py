@@ -547,6 +547,11 @@ _SCHEMA_LOOKUP_NAME_RE = re.compile(
     r"regex(?:es)?|special|sensors?|vars?|pairings?|masks?|stems?|tokens?)(?:$|_)",
     re.IGNORECASE,
 )
+_FOR_SCHEMA_TARGET_RE = re.compile(
+    r"(?:^|_)(?:cols?|columns?|targets?|actions?|exog|schema|roles?|patterns?|"
+    r"regex(?:es)?|sensors?|stems?|tokens?)(?:$|_)",
+    re.IGNORECASE,
+)
 _SCHEMA_RECEIVER_NAME_RE = re.compile(
     r"(?:^|_)(?:df|frame|hist(?:ory)?|fut(?:ure)?|row|rows|spec|cols?|columns?|"
     r"panel|series|table|obs|data|bounds|baselines|pairings|roles?)(?:$|_)",
@@ -696,6 +701,87 @@ def _is_dict_key_or_value_tuple(node: ast.AST, parent_map: Mapping[int, ast.AST]
     if isinstance(parent, ast.Dict):
         return parent
     return None
+
+
+def _is_str_const(expr: ast.AST) -> bool:
+    return isinstance(expr, ast.Constant) and isinstance(expr.value, str)
+
+
+def _enclosing_schema_binding(node: ast.AST, parent_map: Mapping[int, ast.AST]) -> bool:
+    """True when ``node`` is bound to a variable/keyword whose name indicates a schema/column lookup."""
+
+    cur: ast.AST | None = parent_map.get(id(node))
+    depth = 0
+    while cur is not None and depth < 3:
+        if isinstance(cur, ast.Assign):
+            names = [nm for tgt in cur.targets for nm in _assigned_target_names(tgt)]
+            return any(_SCHEMA_LOOKUP_NAME_RE.search(nm) for nm in names)
+        if isinstance(cur, ast.AnnAssign):
+            return any(_SCHEMA_LOOKUP_NAME_RE.search(nm) for nm in _assigned_target_names(cur.target))
+        if isinstance(cur, ast.keyword) and cur.arg:
+            return bool(_SCHEMA_LOOKUP_NAME_RE.search(str(cur.arg)))
+        if isinstance(cur, (ast.Tuple, ast.List, ast.Set)):
+            cur = parent_map.get(id(cur))
+            depth += 1
+            continue
+        break
+    return False
+
+
+def _for_target_names_for_container(
+    for_node: ast.For,
+    elem_container: ast.Tuple | ast.List | ast.Set | None = None,
+) -> list[str]:
+    """Return loop target variable names bound to string elements of ``for_node.iter``."""
+
+    if (
+        elem_container is not None
+        and isinstance(elem_container, (ast.Tuple, ast.List))
+        and isinstance(for_node.target, (ast.Tuple, ast.List))
+        and len(for_node.target.elts) == len(elem_container.elts)
+    ):
+        str_slot_names: list[str] = []
+        for t_elt, v_elt in zip(for_node.target.elts, elem_container.elts, strict=True):
+            if _is_str_const(v_elt):
+                str_slot_names.extend(_assigned_target_names(t_elt))
+        if str_slot_names:
+            return str_slot_names
+    return _assigned_target_names(for_node.target)
+
+
+def _is_label_expr_pair_or_for_iter_tuple(
+    node: ast.Tuple | ast.List | ast.Set,
+    parent_map: Mapping[int, ast.AST],
+) -> bool:
+    """True when ``node`` is an internal ``(str_literal, non_str_expr, ...)`` pair tuple or
+    a non-schema ``ast.For.iter`` label tuple (e.g. ``for reg, m in (("event", event & fin), ...)``).
+
+    Such containers use internal regime/diagnostic labels rather than schema-column lookups, so
+    short 4-char prefix/stem matching must be suppressed while exact schema-column matches still fire.
+    """
+
+    if _is_inside_comparison_or_condition(node, parent_map):
+        return False
+    parent = parent_map.get(id(node))
+    # 1) Direct `ast.For.iter` label tuple/list/set (e.g. `for reg in ("event", "calm"):`)
+    if isinstance(parent, ast.For) and parent.iter is node:
+        t_names = _for_target_names_for_container(parent)
+        return not any(_FOR_SCHEMA_TARGET_RE.search(nm) for nm in t_names)
+    # 2) Nested tuple/list inside `ast.For.iter` (e.g. `for reg, m in (("event", event & fin), ("calm", ~event)):`)
+    if isinstance(parent, (ast.Tuple, ast.List, ast.Set)):
+        grandparent = parent_map.get(id(parent))
+        if isinstance(grandparent, ast.For) and grandparent.iter is parent:
+            t_names = _for_target_names_for_container(grandparent, node)
+            return not any(_FOR_SCHEMA_TARGET_RE.search(nm) for nm in t_names)
+    # 3) `(str_literal, non_str_expr, ...)` pair tuple/list (e.g. `("event", event & fin)`)
+    return bool(
+        isinstance(node, (ast.Tuple, ast.List))
+        and len(node.elts) >= 2
+        and _is_str_const(node.elts[0])
+        and not _REGEX_META_HINT_RE.search(str(node.elts[0].value))  # type: ignore[attr-defined]
+        and any(not _is_str_const(elt) for elt in node.elts[1:])
+        and not _enclosing_schema_binding(node, parent_map)
+    )
 
 
 def _is_attr_reflection_arg(const_node: ast.Constant, parent_map: Mapping[int, ast.AST]) -> bool:
@@ -1086,6 +1172,7 @@ def analyze_patch_smells(
                                 _emit_schema_token(d_line, matched, "字面量映射表")
             elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
                 is_internal_labels = _is_internal_feature_label_container(node, parent_map)
+                is_label_pair_or_for_iter = _is_label_expr_pair_or_for_iter_tuple(node, parent_map)
                 parent_dict = _is_dict_key_or_value_tuple(node, parent_map)
                 is_non_schema_dict_tuple = (
                     parent_dict is not None and not _is_schema_lookup_dict(parent_dict, parent_map)
@@ -1098,7 +1185,12 @@ def analyze_patch_smells(
                         if _lines_intersect(e_line, e_end, added_lines):
                             is_rx = bool(_REGEX_META_HINT_RE.search(elt.value))
                             raw_low = elt.value.strip().lower()
-                            if (is_internal_labels or is_non_schema_dict_tuple or in_unit_fn) and not is_rx:
+                            if (
+                                is_internal_labels
+                                or is_label_pair_or_for_iter
+                                or is_non_schema_dict_tuple
+                                or in_unit_fn
+                            ) and not is_rx:
                                 if raw_low not in exact_raw_schema:
                                     continue
                                 matched = raw_low

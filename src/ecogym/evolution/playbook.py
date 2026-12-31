@@ -82,6 +82,21 @@ _ENGINEERING_OPS_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+CAUSAL_INVARIANT_TAGS = frozenset({
+    "control_monotonicity",
+    "known_future_covariate_path",
+    "physical_constraint",
+    "conservation_law",
+    "action_policy_compliance",
+})
+
+_CAUSAL_INVARIANT_TAG_RE = re.compile(
+    r"(?:^|_)(?:control_monotonicit\w*|known_future_covariate\w*|physical_constraint\w*|"
+    r"conservation_law\w*|action_policy_compliance|causal_invariant\w*|counterfactual_probe\w*|"
+    r"active_control_compliance)(?:$|_)",
+    re.IGNORECASE,
+)
+
 MECHANISM_UNADOPTED_COOLDOWN_ROUNDS = 2
 
 
@@ -98,6 +113,99 @@ def is_engineering_ops_tag(mech_id: str) -> bool:
     if tag in ENGINEERING_OPS_TAGS:
         return True
     return bool(_ENGINEERING_OPS_TAG_RE.search(tag))
+
+
+def is_causal_invariant_tag(mech_id: str) -> bool:
+    """True when ``mech_id`` denotes a core causal/physical/counterfactual-compliance invariant tag.
+
+    When a failed candidate passed counterfactual/active-control probes (zero probe regression) while
+    bundling model/feature/artifact changes alongside a causal-invariant tag, the causal-invariant tag
+    is exempt from ``overfit_trap`` / ``REFUTE`` accuracy blame (mirroring ``is_engineering_ops_tag``).
+    """
+
+    tag = str(mech_id or "").strip().lower()
+    if not tag:
+        return False
+    if tag in CAUSAL_INVARIANT_TAGS:
+        return True
+    return bool(_CAUSAL_INVARIANT_TAG_RE.search(tag))
+
+
+def _passed_probes_without_regression(rec: Mapping[str, Any] | None) -> bool:
+    """True when ``rec`` passed counterfactual/active-control probes with zero probe regression."""
+
+    if not isinstance(rec, Mapping):
+        return False
+    reason_l = str(rec.get("reason") or "").strip().lower()
+    if reason_l.startswith("probe_gate_failed"):
+        return False
+    p_status = str(rec.get("probe_status") or "").strip().lower()
+    if p_status == "failed":
+        return False
+    p_delta = finite_float(rec.get("probe_delta"))
+    if p_delta is not None and p_delta < -1e-9:
+        return False
+    p_rate = finite_float(rec.get("probe_pass_rate"))
+    if p_status == "passed":
+        return True
+    if p_delta is not None and p_delta >= -1e-9:
+        return True
+    if p_rate is not None:
+        return p_rate >= 1.0 - 1e-9
+    return True
+
+
+def _has_bundled_model_feature_or_artifact_changes(
+    rec: Mapping[str, Any] | None,
+    *,
+    target_mechs: Sequence[str] | None = None,
+) -> bool:
+    """True when ``rec`` bundles model, feature, template-code, or artifact changes alongside a causal tag."""
+
+    if not isinstance(rec, Mapping):
+        return False
+    for raw_seq in (
+        target_mechs or (),
+        rec.get("mechanism_tags") or (),
+        rec.get("template_mechanisms") or (),
+    ):
+        for raw_t in raw_seq:
+            ts = str(raw_t).strip()
+            if (
+                ts
+                and not is_causal_invariant_tag(ts)
+                and not is_engineering_ops_tag(ts)
+                and ts != "harness_workflow_prose"
+            ):
+                return True
+    if any(str(f).strip() for f in (rec.get("model_families") or ())):
+        return True
+    if any(str(s).strip() for s in (rec.get("mode_b_scopes") or ())):
+        return True
+    for raw_path in rec.get("changed_files") or ():
+        p = str(raw_path).strip().replace("\\", "/")
+        if p.startswith(("template/", "models/", "modules/")):
+            return True
+    for raw_scope in rec.get("edit_scopes") or ():
+        sc = str(raw_scope).strip().lower()
+        if sc and sc not in ("prose", "harness_prose", "instructions", "skills", "memory", "hooks"):
+            return True
+    return False
+
+
+def _is_causal_invariant_accuracy_exempt(
+    mech_id: str,
+    rec: Mapping[str, Any] | None,
+    *,
+    target_mechs: Sequence[str] | None = None,
+) -> bool:
+    """True when ``mech_id`` is a causal-invariant tag exempt from ``overfit_trap`` / ``REFUTE`` blame on ``rec``."""
+
+    if not is_causal_invariant_tag(mech_id) or not isinstance(rec, Mapping):
+        return False
+    return _passed_probes_without_regression(rec) and _has_bundled_model_feature_or_artifact_changes(
+        rec, target_mechs=target_mechs
+    )
 
 PLAYBOOK_OPS = frozenset({
     "ADD",
@@ -326,6 +434,7 @@ def _ref_stats(
     refs: Sequence[Mapping[str, Any]],
     *,
     records_by_key: Mapping[tuple[int, str], Mapping[str, Any]] | None = None,
+    mech_id: str | None = None,
 ) -> dict[str, Any]:
     """Single canonical evidence-reference counter shared by ADD, MERGE, and REFUTE transitions."""
 
@@ -340,7 +449,11 @@ def _ref_stats(
         gen = int(r.get("gen") or 0)
         cand = str(r.get("cand") or "")
         rec = records_by_key.get((gen, cand)) if records_by_key else None
-        if _has_positive_template_scissors(rec) or _has_non_incumbent_base_protection(rec):
+        if (
+            _has_positive_template_scissors(rec)
+            or _has_non_incumbent_base_protection(rec)
+            or (mech_id and _is_causal_invariant_accuracy_exempt(mech_id, rec))
+        ):
             continue
         raw_neg_cands.add((gen, cand))
     multi_cand_recurring = len(raw_neg_cands) >= 2
@@ -353,7 +466,11 @@ def _ref_stats(
             pos += 1
             pos_gens.add(gen)
         elif verdict in _NEGATIVE_VERDICTS:
-            if _has_positive_template_scissors(rec) or _has_non_incumbent_base_protection(rec):
+            if (
+                _has_positive_template_scissors(rec)
+                or _has_non_incumbent_base_protection(rec)
+                or (mech_id and _is_causal_invariant_accuracy_exempt(mech_id, rec))
+            ):
                 noise += 1
                 continue
             neg += 1
@@ -369,7 +486,10 @@ def _ref_stats(
             ):
                 severe_reg = True
         elif verdict == VERDICT_INEFFECTIVE_NOOP:
-            noops += 1
+            if mech_id and _is_causal_invariant_accuracy_exempt(mech_id, rec):
+                noise += 1
+            else:
+                noops += 1
         elif verdict == VERDICT_INCONCLUSIVE_NOISE:
             noise += 1
         elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
@@ -386,6 +506,15 @@ def _ref_stats(
             records_by_key.get((int(r.get("gen") or 0), str(r.get("cand") or "")))
             if records_by_key
             else None
+        )
+        and not (
+            mech_id
+            and _is_causal_invariant_accuracy_exempt(
+                mech_id,
+                records_by_key.get((int(r.get("gen") or 0), str(r.get("cand") or "")))
+                if records_by_key
+                else None,
+            )
         )
         for _, r in ordered[-2:]
     )
@@ -751,7 +880,13 @@ def _recurring_poison_mechanisms(
             if verdict in _PARENT_DIFF_VERDICTS
             else [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
         )
-        tags = [t for t in tags if t and not is_engineering_ops_tag(t)]
+        tags = [
+            t
+            for t in tags
+            if t
+            and not is_engineering_ops_tag(t)
+            and not _is_causal_invariant_accuracy_exempt(t, rec, target_mechs=tags)
+        ]
         if not tags:
             continue
         if rec.get("adopted") or verdict in _POSITIVE_VERDICTS:
@@ -876,6 +1011,7 @@ def _synthesize_deterministic_entries(
         sig_refutable_illusions = 0
         noops = tradeoffs = pos_tradeoffs = non_mismatch_harmful = 0
         cooldown_suppressed = 0
+        causal_exempt_count = 0
         severe_unconfounded = False
         adopted_on_trunk = False
         adopted_gens: list[int] = []
@@ -893,6 +1029,14 @@ def _synthesize_deterministic_entries(
             rec_tags = tags_by_rec_id.get(id(rec), [])
             is_scissors = _has_positive_template_scissors(rec)
             is_base_protected = _has_non_incumbent_base_protection(rec)
+            is_causal_exempt = _is_causal_invariant_accuracy_exempt(mech_id, rec, target_mechs=rec_tags)
+            causal_exempt_non_pos = bool(
+                is_causal_exempt
+                and (
+                    verdict in _BAD_TRAILING_VERDICTS
+                    or (verdict == VERDICT_TRADE_OFF_SPECIALIST and hd <= 0.0)
+                )
+            )
             bhd = finite_float(rec.get("base_hidden_delta"))
             unadopted_failed_loses = bool(rec.get("base_unadopted_failed") and hd <= 0.0)
             cmp_hd = hd if unadopted_failed_loses else (bhd if bhd is not None else hd)
@@ -902,6 +1046,7 @@ def _synthesize_deterministic_entries(
                 and not rec.get("local_baseline_mismatch")
                 and not is_scissors
                 and not (is_base_protected and cmp_hd <= 0.0)
+                and not causal_exempt_non_pos
             ):
                 l2h_total += 1
                 if (ld > 0 and cmp_hd > 0) or (ld < 0 and cmp_hd < 0):
@@ -921,8 +1066,10 @@ def _synthesize_deterministic_entries(
                     supporting_gens.add(gen)
                     recent_outcomes.append("pos")
             elif verdict in _NEGATIVE_VERDICTS:
-                if is_scissors or is_base_protected:
+                if is_scissors or is_base_protected or is_causal_exempt:
                     neutral += 1
+                    if is_causal_exempt:
+                        causal_exempt_count += 1
                     recent_outcomes.append("noise")
                 else:
                     harmful += 1
@@ -946,13 +1093,22 @@ def _synthesize_deterministic_entries(
                         severe_unconfounded = True
             elif verdict == VERDICT_INEFFECTIVE_NOOP:
                 neutral += 1
-                noops += 1
-                recent_outcomes.append("noop")
+                if is_causal_exempt:
+                    causal_exempt_count += 1
+                    recent_outcomes.append("noise")
+                else:
+                    noops += 1
+                    recent_outcomes.append("noop")
             elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
-                tradeoffs += 1
-                if hd > 0.002:
-                    pos_tradeoffs += 1
-                recent_outcomes.append("tradeoff")
+                if causal_exempt_non_pos:
+                    neutral += 1
+                    causal_exempt_count += 1
+                    recent_outcomes.append("noise")
+                else:
+                    tradeoffs += 1
+                    if hd > 0.002:
+                        pos_tradeoffs += 1
+                    recent_outcomes.append("tradeoff")
             else:
                 neutral += 1
                 recent_outcomes.append("noise")
@@ -967,19 +1123,20 @@ def _synthesize_deterministic_entries(
             shifted_non_inc = bool(
                 bhd is not None and is_base_protected and hd <= 0.0 and bdef is not None and bdef < -0.001
             )
-            if not shifted_non_inc:
+            if not shifted_non_inc and not causal_exempt_non_pos:
                 for h, hv in (rec.get("horizons") or {}).items():
                     is_int_h = (isinstance(h, int) and not isinstance(h, bool)) or str(h).isdigit()
                     hk: int | str = int(h) if is_int_h else str(h)
                     h_effects.setdefault(hk, []).append(float(hv))
             rec_base_groups = rec.get("base_groups") if isinstance(rec.get("base_groups"), Mapping) else None
             rec_base_groups_ok = bool(rec.get("base_groups_reliable", True))
-            if shifted_non_inc and rec_base_groups and rec_base_groups_ok:
-                for g, gv in rec_base_groups.items():
-                    g_effects.setdefault(str(g), []).append(float(gv))
-            elif not shifted_non_inc:
-                for g, gv in (rec.get("groups") or {}).items():
-                    g_effects.setdefault(str(g), []).append(float(gv))
+            if not causal_exempt_non_pos:
+                if shifted_non_inc and rec_base_groups and rec_base_groups_ok:
+                    for g, gv in rec_base_groups.items():
+                        g_effects.setdefault(str(g), []).append(float(gv))
+                elif not shifted_non_inc:
+                    for g, gv in (rec.get("groups") or {}).items():
+                        g_effects.setdefault(str(g), []).append(float(gv))
             ref_item: dict[str, Any] = {
                 "gen": gen,
                 "cand": str(rec.get("label") or rec.get("name") or ""),
@@ -1006,6 +1163,9 @@ def _synthesize_deterministic_entries(
             and r.get("verdict") in _NEGATIVE_VERDICTS
             and not _has_positive_template_scissors(r)
             and not _has_non_incumbent_base_protection(r)
+            and not _is_causal_invariant_accuracy_exempt(
+                mech_id, r, target_mechs=tags_by_rec_id.get(id(r))
+            )
         )
         post_adopt_micro = sum(
             1 for r in recs
@@ -1150,14 +1310,25 @@ def _synthesize_deterministic_entries(
                 guidance = "可作为踏脚石组合候选，优先与作用在不同时距/维度的正增益机制叠加。"
         else:
             status = "provisional"
-            if harmful > helpful:
-                category = "dead_end"
-            elif mech_id == "harness_workflow_prose":
-                category = "harness_ops"
-            else:
+            if is_causal_invariant_tag(mech_id) and causal_exempt_count > 0 and harmful == 0:
                 category = "confirmed_mechanism"
-            condition = f"历史信号偏弱或混杂（正 {helpful} / 负 {harmful} / 中性 {neutral}）"
-            guidance = "避免孤立微调，需通过单因子消融确认净贡献后再决定去留。"
+                condition = (
+                    "核心因果/物理合规不变量标签（反事实/主动控制探针零退化通过；"
+                    "按设计免于同批模型/特征/制品改动带来的过拟合证伪归责）"
+                )
+                guidance = (
+                    "保留该因果合规不变量约束；若同批候选隐藏期退化，请排查捆绑的模型族、特征或制品改动，"
+                    "切勿因过拟合模型波及而废除因果不变量。"
+                )
+            else:
+                if harmful > helpful:
+                    category = "dead_end"
+                elif mech_id == "harness_workflow_prose":
+                    category = "harness_ops"
+                else:
+                    category = "confirmed_mechanism"
+                condition = f"历史信号偏弱或混杂（正 {helpful} / 负 {harmful} / 中性 {neutral}）"
+                guidance = "避免孤立微调，需通过单因子消融确认净贡献后再决定去留。"
 
         inherited_from_status: str | None = None
         if inherited:
@@ -1313,6 +1484,26 @@ def verify_playbook_delta(
             if op_type in ("REFUTE", "DEPRECATE") and _has_non_incumbent_base_protection(matched):
                 bad_reason = f"non_incumbent_base_improved_evidence:{matched.get('label')}"
                 break
+            if (
+                op_mech_ids
+                and all(is_causal_invariant_tag(m) for m in op_mech_ids)
+                and (
+                    op_type in ("REFUTE", "DEPRECATE")
+                    or (
+                        op_type == "ADD"
+                        and (
+                            str(raw_op.get("category") or "") == "overfit_trap"
+                            or str(raw_op.get("status") or "") == "refuted"
+                        )
+                    )
+                )
+                and all(_is_causal_invariant_accuracy_exempt(m, matched) for m in op_mech_ids)
+            ):
+                bad_reason = (
+                    f"causal_invariant_exempt_from_accuracy_blame:"
+                    f"{','.join(op_mech_ids)}:{matched.get('label')}"
+                )
+                break
             if op_type in ("REFUTE", "DEPRECATE") and (
                 matched.get("early_pruned") or str(matched.get("reason") or "") == "pruned_after_replicate_0"
             ):
@@ -1411,7 +1602,7 @@ def apply_playbook_deltas(
         if not tags and mech_id:
             tags = [mech_id]
         dims = list(dict.fromkeys(mech_to_dim.get(t, "residual_dynamics") for t in tags)) or ["residual_dynamics"]
-        rs = _ref_stats(refs_clean, records_by_key=records_by_key)
+        rs = _ref_stats(refs_clean, records_by_key=records_by_key, mech_id=mech_id)
         has_adopted_ref = any(
             (int(r.get("gen") or 0), str(r.get("cand") or "")) in adopted_ref_keys for r in refs_clean
         )
@@ -1526,8 +1717,11 @@ def apply_playbook_deltas(
                             continue
                         tgt_seen[rk] = dict(r)
                         direct_extra.append(dict(r))
+                    tgt_mech_id = str(
+                        tgt.get("mechanism_id") or str(tgt.get("id") or "").removeprefix("exp-")
+                    )
                     if direct_extra:
-                        ds = _ref_stats(direct_extra, records_by_key=records_by_key)
+                        ds = _ref_stats(direct_extra, records_by_key=records_by_key, mech_id=tgt_mech_id)
                         tgt["helpful_count"] = int(tgt.get("helpful_count") or 0) + ds["pos"]
                         tgt["harmful_count"] = int(tgt.get("harmful_count") or 0) + ds["neg"]
                         tgt["neutral_count"] = int(tgt.get("neutral_count") or 0) + max(
@@ -1554,7 +1748,9 @@ def apply_playbook_deltas(
                     tgt["last_updated_gen"] = max(
                         int(tgt.get("last_updated_gen") or 0), int(entry.get("last_updated_gen") or 0), gen
                     )
-                    ms = _ref_stats(list(tgt_seen.values()), records_by_key=records_by_key)
+                    ms = _ref_stats(
+                        list(tgt_seen.values()), records_by_key=records_by_key, mech_id=tgt_mech_id
+                    )
                     m_help = int(tgt.get("helpful_count") or 0)
                     m_harm = int(tgt.get("harmful_count") or 0)
                     m_neu = int(tgt.get("neutral_count") or 0)
@@ -1617,8 +1813,11 @@ def apply_playbook_deltas(
                 new_refs.append(rec_copy)
             if new_refs:
                 entry["evidence_refs"] = (existing_refs + new_refs)[-8:]
-            all_rs = _ref_stats(list(entry_seen.values()), records_by_key=records_by_key)
-            new_rs = _ref_stats(new_refs, records_by_key=records_by_key)
+            entry_mech_id = str(entry.get("mechanism_id") or eid.removeprefix("exp-"))
+            all_rs = _ref_stats(
+                list(entry_seen.values()), records_by_key=records_by_key, mech_id=entry_mech_id
+            )
+            new_rs = _ref_stats(new_refs, records_by_key=records_by_key, mech_id=entry_mech_id)
 
             def _record_non_positive(target: dict[str, Any] = entry, stats: dict[str, Any] = new_rs) -> None:
                 if stats["neg"]:
@@ -1989,7 +2188,9 @@ def curate_round_deltas(
                     **common,
                 })
             elif verdict in _BAD_TRAILING_VERDICTS:
-                if is_eng_tag:
+                if is_eng_tag or _is_causal_invariant_accuracy_exempt(
+                    mech_id, rec, target_mechs=target_mechs
+                ):
                     continue
                 # Never emit permanent REFUTE ops from template-positive scissors divergence,
                 # non-incumbent-base candidates that improved over their own base,
@@ -2009,7 +2210,10 @@ def curate_round_deltas(
                     **common,
                 })
             elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
-                if is_eng_tag:
+                if is_eng_tag or (
+                    hd_val <= 0.0
+                    and _is_causal_invariant_accuracy_exempt(mech_id, rec, target_mechs=target_mechs)
+                ):
                     continue
                 # P0-2: Do not emit Playbook REFINE_CONDITION solely from unreliable R=1 relay base_groups!
                 if (
@@ -2472,6 +2676,7 @@ def render_evolve_experience_summary(playbook: Mapping[str, Any], *, stagnant_ro
 
 __all__ = [
     "ALL_VERDICTS",
+    "CAUSAL_INVARIANT_TAGS",
     "DIMENSION_ALIASES",
     "DIMENSION_LABELS",
     "ENGINEERING_OPS_TAGS",
@@ -2496,6 +2701,7 @@ __all__ = [
     "build_experience_playbook",
     "canonical_exploration_dimension",
     "curate_round_deltas",
+    "is_causal_invariant_tag",
     "is_engineering_ops_tag",
     "playbook_dead_ends",
     "render_evolve_experience_summary",

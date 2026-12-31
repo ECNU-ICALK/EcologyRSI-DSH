@@ -4036,6 +4036,253 @@ def _render_incumbent_runtime_errors_section(
     return out
 
 
+def _safe_episode_note_summary(
+    record: Mapping[str, Any] | None,
+    *,
+    fallback_note: str = "",
+    limit: int = 160,
+) -> tuple[str, float | None]:
+    """Extract safe visible/local-stage episode note & local delta (zero hidden-stage leakage)."""
+
+    if not isinstance(record, Mapping):
+        return _clip(fallback_note, limit), None
+    scored = record.get("scored") if isinstance(record.get("scored"), Mapping) else {}
+    source_pool = (
+        (record.get("evaluations") or ())
+        if scored.get("auto_ratchet")
+        else (record.get("submissions") or ())
+    )
+    sub_rec = next(
+        (s for s in source_pool if isinstance(s, Mapping) and s.get("n") == scored.get("n")),
+        None,
+    )
+    if sub_rec is None and source_pool:
+        last_item = source_pool[-1]
+        if isinstance(last_item, Mapping):
+            sub_rec = last_item
+    sub_note = str((sub_rec or {}).get("note") or "").strip()
+    agent_note = next(
+        (
+            str(n.get("text") or "").strip()
+            for n in (record.get("notes") or ())
+            if isinstance(n, Mapping)
+            and n.get("kind") in ("finding", "lesson")
+            and str(n.get("text") or "").strip()
+        ),
+        "",
+    )
+    if not agent_note:
+        agent_note = next(
+            (
+                str(n.get("text") or "").strip()
+                for n in (record.get("notes") or ())
+                if isinstance(n, Mapping) and str(n.get("text") or "").strip()
+            ),
+            "",
+        )
+    if sub_note and agent_note and sub_note != agent_note and agent_note not in sub_note and len(sub_note) < 80:
+        note_raw = f"{sub_note}；{agent_note}"
+    else:
+        note_raw = sub_note or agent_note or str(fallback_note or "").strip()
+
+    local_delta: float | None = None
+    sel = (sub_rec or {}).get("local_selection") if isinstance(sub_rec, Mapping) else None
+    if isinstance(sel, Mapping):
+        ld_v = finite_float(sel.get("delta"))
+        if ld_v is not None:
+            local_delta = ld_v
+    if local_delta is None:
+        start_l = finite_float(((record.get("start") or {}).get("local") or {}).get("score"))
+        scored_l = finite_float(_scored_local(dict(record)))
+        if start_l is not None and scored_l is not None:
+            local_delta = scored_l - start_l
+    return _clip(note_raw, limit), local_delta
+
+
+def collect_positive_voi_reprobe_episodes(
+    view: Mapping[str, Any],
+    records: Mapping[str, Mapping[str, Any]] | None = None,
+    names: Mapping[str, str] | None = None,
+    *,
+    template_scores: Mapping[tuple[str, str], float] | None = None,
+    min_delta: float = 1e-6,
+    max_rows: int = 6,
+) -> list[dict[str, Any]]:
+    """Collect active-incumbent VOI reprobe episodes that beat ``template_direct`` (``delta_over_template > 0``).
+
+    Strictly reuses safe visible/local-stage episode note metadata (zero hidden-stage raw data leakage)
+    so the outer evolver can harvest latent incumbent template bugs before holdout verification.
+    """
+
+    raw_reprobes = view.get("voi_reprobes")
+    if not isinstance(raw_reprobes, Sequence) or isinstance(raw_reprobes, (str, bytes)):
+        return []
+    incumbent = str(view.get("incumbent") or "").strip()
+    rec_map = records if isinstance(records, Mapping) else {}
+    name_map = names if isinstance(names, Mapping) else {}
+    tpl_map = template_scores if isinstance(template_scores, Mapping) else {}
+
+    dedup: dict[str, dict[str, Any]] = {}
+    for rp in raw_reprobes:
+        if not isinstance(rp, Mapping):
+            continue
+        rp_inc = str(rp.get("incumbent") or "").strip()
+        if incumbent and rp_inc and rp_inc != incumbent:
+            continue
+        rp_gen = int(rp.get("generation") or 0)
+        rp_decision = str(rp.get("decision") or "").strip()
+        h_dig = rp_inc or incumbent
+        ep_entries_by_id: dict[str, Mapping[str, Any]] = {}
+        ep_entries_by_task: dict[str, Mapping[str, Any]] = {}
+        raw_eps = rp.get("episodes")
+        if isinstance(raw_eps, Sequence) and not isinstance(raw_eps, (str, bytes)):
+            for ep_item in raw_eps:
+                if not isinstance(ep_item, Mapping):
+                    continue
+                eid = str(ep_item.get("episode") or "").strip()
+                etid = str(ep_item.get("task") or "").strip()
+                if eid:
+                    ep_entries_by_id[eid] = ep_item
+                if etid:
+                    ep_entries_by_task[etid] = ep_item
+
+        candidates: list[tuple[str, str, float | None, float | None, float | None, bool, str]] = []
+        task_details = rp.get("task_details")
+        if isinstance(task_details, Mapping) and task_details:
+            for tid_raw, detail in sorted(task_details.items()):
+                if not isinstance(detail, Mapping):
+                    continue
+                tid = str(tid_raw or "").strip()
+                ep_id = str(detail.get("episode") or "").strip()
+                if not ep_id and tid in ep_entries_by_task:
+                    ep_id = str(ep_entries_by_task[tid].get("episode") or "").strip()
+                scored_start = bool(detail.get("scored_start"))
+                ep_sc = finite_float(detail.get("episode_score"))
+                tpl_sc = finite_float(detail.get("template_score"))
+                if tpl_sc is None and h_dig and tid:
+                    tpl_sc = finite_float(tpl_map.get((h_dig, tid)))
+                d_over = finite_float(detail.get("delta_over_template"))
+                if d_over is None:
+                    d_over = finite_float(detail.get("episode_over_template"))
+                if d_over is None and ep_sc is not None and tpl_sc is not None:
+                    d_over = ep_sc - tpl_sc
+                fb_note = str(detail.get("note") or detail.get("diagnosis") or "").strip()
+                candidates.append((tid, ep_id, ep_sc, tpl_sc, d_over, scored_start, fb_note))
+        elif isinstance(raw_eps, Sequence) and not isinstance(raw_eps, (str, bytes)):
+            for ep_item in raw_eps:
+                if not isinstance(ep_item, Mapping):
+                    continue
+                tid = str(ep_item.get("task") or "").strip()
+                ep_id = str(ep_item.get("episode") or "").strip()
+                scored_start = bool(ep_item.get("scored_start"))
+                ep_sc = finite_float(ep_item.get("score"))
+                ep_h = str(ep_item.get("harness") or h_dig).strip()
+                tpl_sc = finite_float(ep_item.get("template_score"))
+                if tpl_sc is None and ep_h and tid:
+                    tpl_sc = finite_float(tpl_map.get((ep_h, tid)))
+                d_over = finite_float(ep_item.get("delta_over_template"))
+                if d_over is None:
+                    d_over = finite_float(ep_item.get("episode_over_template"))
+                if d_over is None and ep_sc is not None and tpl_sc is not None:
+                    d_over = ep_sc - tpl_sc
+                fb_note = str(ep_item.get("note") or ep_item.get("diagnosis") or "").strip()
+                candidates.append((tid, ep_id, ep_sc, tpl_sc, d_over, scored_start, fb_note))
+
+        for tid, ep_id, ep_sc, tpl_sc, d_over, scored_start, fb_note in candidates:
+            if not tid or scored_start or d_over is None or d_over <= float(min_delta):
+                continue
+            rec = rec_map.get(ep_id) if ep_id else None
+            if isinstance(rec, Mapping):
+                sc_obj = rec.get("scored") if isinstance(rec.get("scored"), Mapping) else {}
+                if sc_obj.get("start"):
+                    continue
+                if sc_obj.get("status") is not None and not score_usable(
+                    sc_obj.get("status"), sc_obj.get("rejudged")
+                ):
+                    continue
+                if ep_sc is None:
+                    ep_sc = finite_float(sc_obj.get("score"))
+            ep_meta = ep_entries_by_id.get(ep_id) or ep_entries_by_task.get(tid) or {}
+            if ep_meta.get("score_status") is not None and not score_usable(
+                ep_meta.get("score_status"), ep_meta.get("score_rejudged")
+            ):
+                continue
+            note_summary, local_delta = _safe_episode_note_summary(rec, fallback_note=fb_note)
+            ep_slug = ep_id.replace(":", "-") if ep_id else ""
+            key = ep_id or f"g{rp_gen}:{tid}"
+            row = {
+                "generation": rp_gen,
+                "decision": rp_decision,
+                "episode": ep_id,
+                "ep_slug": ep_slug,
+                "task_id": tid,
+                "incumbent": h_dig,
+                "version": f"{name_map.get(h_dig, '')} `{h_dig[:8]}`".strip() if h_dig else "在任",
+                "template_score": tpl_sc,
+                "episode_score": ep_sc,
+                "delta_over_template": round(float(d_over), 6),
+                "local_delta": round(float(local_delta), 6) if local_delta is not None else None,
+                "code_dir": f"episodes/{ep_slug}/submission/" if ep_slug else "",
+                "note": note_summary,
+            }
+            prev = dedup.get(key)
+            if prev is None or (rp_gen, float(d_over)) > (
+                int(prev.get("generation") or 0),
+                float(prev.get("delta_over_template") or 0.0),
+            ):
+                dedup[key] = row
+
+    ranked = sorted(
+        dedup.values(),
+        key=lambda r: (
+            -int(r.get("generation") or 0),
+            -float(r.get("delta_over_template") or 0.0),
+            str(r.get("task_id") or ""),
+            str(r.get("episode") or ""),
+        ),
+    )
+    return ranked[: max(1, int(max_rows))]
+
+
+def _render_voi_reprobe_highlights_section(
+    view: Mapping[str, Any],
+    records: Mapping[str, Mapping[str, Any]] | None = None,
+    names: Mapping[str, str] | None = None,
+    *,
+    template_scores: Mapping[tuple[str, str], float] | None = None,
+) -> list[str]:
+    rows = collect_positive_voi_reprobe_episodes(
+        view,
+        records,
+        names,
+        template_scores=template_scores,
+    )
+    if not rows:
+        return []
+    out = [
+        "### 在任版本 VOI 复测正向发现（Incumbent VOI Reprobe Highlights · 潜在模板缺陷/可收割修复）",
+        "",
+        "以下在任版本 VOI 复测回合超越了同任务模板直评（`Δ vs 模板 > 0`），"
+        "即使套组整体仍维持 `fast_track`，单任务正向复测也常直接定位在任模板中的潜藏缺陷（如边界处理或状态判断偏差）。"
+        "下表仅引用内循环在可见/本地期写下的安全笔记（零隐藏期数据泄露），建议在留出验证前核查对应代码并收割通用修复：",
+        "",
+        "| 世代 | 回合 | 任务 | 模板直评 | 复测隐藏分 | Δ vs 模板 | 本地 Δ | 代码目录 | 复测诊断/笔记摘要 |",
+        "|---|---|---|---:|---:|---:|---:|---|---|",
+    ]
+    for row in rows:
+        ep_txt = f"`{row['episode']}`" if row.get("episode") else "–"
+        code_txt = f"`evidence/{row['code_dir']}`" if row.get("code_dir") else "–"
+        note_txt = _clip(str(row.get("note") or ""), 140).replace("|", "/").replace("\n", " ") or "–"
+        out.append(
+            f"| G{int(row['generation'])} | {ep_txt} | `{row['task_id']}` | "
+            f"{_signed(row.get('template_score'), 4)} | {_signed(row.get('episode_score'), 4)} | "
+            f"{_signed(row.get('delta_over_template'), 4)} | {_signed(row.get('local_delta'), 4)} | "
+            f"{code_txt} | {note_txt} |"
+        )
+    out.append("")
+    return out
+
+
 def _render_recurring_failed_probes_section(
     view: Mapping[str, Any],
     records: Mapping[str, Mapping[str, Any]] | None = None,
@@ -4352,6 +4599,11 @@ def triage(
     incumbent_error_lines = _render_incumbent_runtime_errors_section(view, records)
     if incumbent_error_lines:
         lines += incumbent_error_lines
+    voi_highlight_lines = _render_voi_reprobe_highlights_section(
+        view, records, names, template_scores=tpl_score_map
+    )
+    if voi_highlight_lines:
+        lines += voi_highlight_lines
 
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")
@@ -4488,7 +4740,8 @@ def triage(
         overfits.sort(key=lambda row: (-row[0], row[1].get("episode", "")))
         lines += [
             f"- **本地→隐藏期过拟合反转（Local − Hidden > {OVERFIT_GAP:.2f}）**：共 {len(overfits)} 个替换模板的回合"
-            "出现显著回撤（建议检查特征过拟合、正则强度或在 `hooks/audit_submission.py` 中增加门禁审计）：",
+            "出现显著回撤（建议检查特征过拟合、正则强度，或在 `hooks/audit_submission.py` 中实现 "
+            "`audit(summary, selection, files) -> list[str]` 返回告警字符串列表、切勿打印至 stdout）：",
             "",
             "| 回合 | 版本 | 任务 | 评分程序本地分 | 隐藏期得分 | 回撤 (本地−隐藏) |",
             "|---|---|---|---|---|---|",
@@ -4552,8 +4805,12 @@ def triage(
             f"触发均分 {_signed(mean_a, 4)} vs 未触发 {_signed(mean_i, 4)}{diff_txt}。"
         )
     else:
-        lines.append("- **提交审计钩子（`hooks/audit_submission.py`）**："
-                     "尚未在任何回合触发告警（当前 Harness 未配置或未命中告警）。")
+        lines.append(
+            "- **提交审计钩子（`hooks/audit_submission.py`）**："
+            "尚未在任何回合触发告警（当前 Harness 未配置或未命中告警；"
+            "若需配置，须实现 3 参契约 `audit(summary, selection, files) -> list[str]`，"
+            "仅返回告警字符串列表，切勿打印到 `stdout`）。"
+        )
 
     rescue_acted = [float(rec["scored"]["score"]) for _, rec in scored_items
                     if (rec.get("finished") or {}).get("rescue_triggered")]
@@ -5906,6 +6163,34 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             ep_generations.setdefault(item["episode"], gen)
             if item.get("harness"):
                 ep_harnesses.setdefault(item["episode"], str(item["harness"]))
+    for rp in view.get("voi_reprobes") or ():
+        if not isinstance(rp, Mapping):
+            continue
+        rp_gen = int(rp.get("generation") or 0)
+        rp_inc = str(rp.get("incumbent") or "").strip()
+        for ep_item in rp.get("episodes") or ():
+            if not isinstance(ep_item, Mapping):
+                continue
+            ep_id = str(ep_item.get("episode") or "").strip()
+            if not ep_id or ep_item.get("fast_track"):
+                continue
+            roles.setdefault(ep_id, f"第 {rp_gen} 代在任 VOI 复测")
+            ep_generations.setdefault(ep_id, rp_gen)
+            ep_h = str(ep_item.get("harness") or rp_inc).strip()
+            if ep_h:
+                ep_harnesses.setdefault(ep_id, ep_h)
+        td_map = rp.get("task_details")
+        if isinstance(td_map, Mapping):
+            for detail in td_map.values():
+                if not isinstance(detail, Mapping):
+                    continue
+                ep_id = str(detail.get("episode") or "").strip()
+                if not ep_id:
+                    continue
+                roles.setdefault(ep_id, f"第 {rp_gen} 代在任 VOI 复测")
+                ep_generations.setdefault(ep_id, rp_gen)
+                if rp_inc:
+                    ep_harnesses.setdefault(ep_id, rp_inc)
     # a round names every attempt it made, and a ledger can lose an episode's events (on 2026-11-30 the live one
     # had been rewritten without them): an episode with no events of its own has nothing to show
     recorded = ledger.events_by_runs(list(roles))
@@ -5974,6 +6259,12 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         ):
             if disc["episode"] in records:
                 materialize_set.add(disc["episode"])
+        for voi_row in collect_positive_voi_reprobe_episodes(
+            view, records, names, template_scores=tpl_scores
+        ):
+            ep_id = str(voi_row.get("episode") or "")
+            if ep_id and ep_id in records:
+                materialize_set.add(ep_id)
         for _gap, _h, _t, ordered in shared_contrast_pairs[:CONTRAST_PAIRS]:
             for ep_rec in (ordered[-1], ordered[0]):
                 ep_id = ep_rec.get("episode")
@@ -6335,7 +6626,8 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     }
 
 
-__all__ = ["archive", "collect_recurring_failed_probes", "contrast_pairs", "contrasts", "episode_summary",
-           "innovations", "lessons", "model_artifacts_summary", "overview", "prior_runs", "program_diff",
-           "related_runs", "render_modules_evidence", "render_modules_starter_guide", "same_tasks",
+__all__ = ["archive", "collect_positive_voi_reprobe_episodes", "collect_recurring_failed_probes",
+           "contrast_pairs", "contrasts", "episode_summary", "innovations", "lessons",
+           "model_artifacts_summary", "overview", "prior_runs", "program_diff", "related_runs",
+           "render_modules_evidence", "render_modules_starter_guide", "same_tasks",
            "transcript", "triage", "version_label", "write_evidence"]

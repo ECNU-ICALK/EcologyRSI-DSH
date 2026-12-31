@@ -145,6 +145,7 @@ from ..evaluation.gates import (
     GatePolicy,
     adoption_reason_rank,
     evaluate_candidate_gates,
+    evaluate_pareto_modularize,
     extract_active_control_info,
     select_winning_adoption,
 )
@@ -184,7 +185,7 @@ from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
 from ..kernel.ledger import Ledger, LedgerConflict, RunWriterLease, writer_lease
 from ..task.spec import TaskSpec
-from ..task.suite import signed_rank_reachable, suite_spec
+from ..task.suite import SuiteGates, signed_rank_reachable, suite_spec
 from .ancestry import provenance_runs
 from .beam import (
     COLD_START_NAIVE_LOCAL_SCORE,
@@ -8639,19 +8640,23 @@ class Evolution:
         return out
 
     @staticmethod
-    def _count_active_predictor_modules_added(
+    def _active_predictor_modules_added_stats(
         incumbent: Harness,
         candidate_harness: Harness | None,
-    ) -> int:
-        """Count newly added verified non-boilerplate ``scope='predictor'``/``'shared'`` modules
-        actively imported by ``template/``."""
+    ) -> tuple[int, int]:
+        """Return ``(verified_predictor_modules_added, new_module_lines)`` for newly added
+        non-boilerplate ``scope='predictor'``/``'shared'`` modules actively imported by ``template/``.
+
+        Excludes scaffold boilerplate modules/files, unimported modules, symlinks, and
+        ``contract_test.py`` so boilerplate stubs can never inflate ``new_module_lines``.
+        """
 
         if candidate_harness is None:
-            return 0
+            return 0, 0
         inc_root = getattr(incumbent, "root", None)
         cand_root = getattr(candidate_harness, "root", None)
         if not isinstance(inc_root, Path) or not isinstance(cand_root, Path):
-            return 0
+            return 0, 0
         inc_mods: set[str] = set()
         cand_specs = []
         with contextlib.suppress(Exception):
@@ -8662,27 +8667,93 @@ class Evolution:
             cand_mdir = cand_root / "modules"
             if cand_mdir.is_dir() and not cand_mdir.is_symlink():
                 cand_specs = [m for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable]
-        new_mod_ids: list[str] = []
+        real_new_specs = []
         for mod_spec in sorted(cand_specs, key=lambda m: m.id):
             if mod_spec.id in inc_mods:
                 continue
-            impl_path = mod_spec.root / f"{mod_spec.entrypoint_module}.py"
-            if impl_path.is_symlink() or not impl_path.is_file():
+            entry_path = mod_spec.root / f"{mod_spec.entrypoint_module}.py"
+            if entry_path.is_symlink() or not entry_path.is_file():
                 continue
-            try:
-                src_text = impl_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            impl_path = mod_spec.root / "impl.py"
+            check_files = [entry_path] if entry_path == impl_path else [entry_path, impl_path]
+            is_stub = False
+            read_ok = False
+            for cp in check_files:
+                if cp.is_symlink() or not cp.is_file():
+                    continue
+                try:
+                    src_text = cp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                read_ok = True
+                if _is_scaffold_boilerplate_impl(src_text):
+                    is_stub = True
+                    break
+            if not read_ok or is_stub:
                 continue
-            if _is_scaffold_boilerplate_impl(src_text):
-                continue
-            new_mod_ids.append(mod_spec.id)
-        if not new_mod_ids:
-            return 0
+            real_new_specs.append(mod_spec)
+        if not real_new_specs:
+            return 0, 0
         cand_tpl = cand_root / "template"
         if not cand_tpl.is_dir():
-            return 0
-        usage = scan_predictor_module_usage(cand_tpl, new_mod_ids)
-        return sum(1 for mid in new_mod_ids if usage.get(mid, 0) > 0)
+            return 0, 0
+        usage = scan_predictor_module_usage(cand_tpl, [m.id for m in real_new_specs])
+        active_specs = [m for m in real_new_specs if usage.get(m.id, 0) > 0]
+        if not active_specs:
+            return 0, 0
+        new_module_lines = 0
+        for mod_spec in active_specs:
+            for py_p in sorted(mod_spec.root.rglob("*.py")):
+                if py_p.is_symlink() or not py_p.is_file() or py_p.name == "contract_test.py":
+                    continue
+                try:
+                    py_src = py_p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if _is_scaffold_boilerplate_impl(py_src):
+                    continue
+                new_module_lines += len(py_src.splitlines())
+        return len(active_specs), new_module_lines
+
+    @staticmethod
+    def _count_active_predictor_modules_added(
+        incumbent: Harness,
+        candidate_harness: Harness | None,
+    ) -> int:
+        """Count newly added verified non-boilerplate ``scope='predictor'``/``'shared'`` modules
+        actively imported by ``template/``."""
+
+        added_count, _ = Evolution._active_predictor_modules_added_stats(incumbent, candidate_harness)
+        return added_count
+
+    @staticmethod
+    def _estimate_modularize_details(
+        incumbent: Harness,
+        candidate_harness: Harness | None,
+        *,
+        pair_det: bool,
+    ) -> tuple[int | None, int | None, int, int]:
+        """Compute ``(inc_pred_lines, cand_pred_lines, verified_predictor_modules_added, new_module_lines)``."""
+
+        if not pair_det or candidate_harness is None:
+            return None, None, 0, 0
+        inc_root = getattr(incumbent, "root", None)
+        cand_root = getattr(candidate_harness, "root", None)
+        if not isinstance(inc_root, Path) or not isinstance(cand_root, Path):
+            return None, None, 0, 0
+        inc_pred = inc_root / "template" / "predictor.py"
+        cand_pred = cand_root / "template" / "predictor.py"
+        if not inc_pred.is_file() or not cand_pred.is_file():
+            return None, None, 0, 0
+        try:
+            inc_lines = len(inc_pred.read_text(encoding="utf-8", errors="replace").splitlines())
+            cand_lines = len(cand_pred.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            return None, None, 0, 0
+        added_mods, new_mod_lines = Evolution._active_predictor_modules_added_stats(
+            incumbent, candidate_harness
+        )
+        return inc_lines, cand_lines, added_mods, new_mod_lines
 
     @staticmethod
     def _estimate_modularize_metrics(
@@ -8693,23 +8764,100 @@ class Evolution:
     ) -> tuple[int | None, int | None, int]:
         """Compute ``(incumbent_predictor_lines, candidate_predictor_lines, verified_predictor_modules_added)``."""
 
-        if not pair_det or candidate_harness is None:
-            return None, None, 0
-        inc_root = getattr(incumbent, "root", None)
-        cand_root = getattr(candidate_harness, "root", None)
-        if not isinstance(inc_root, Path) or not isinstance(cand_root, Path):
-            return None, None, 0
-        inc_pred = inc_root / "template" / "predictor.py"
-        cand_pred = cand_root / "template" / "predictor.py"
-        if not inc_pred.is_file() or not cand_pred.is_file():
-            return None, None, 0
-        try:
-            inc_lines = len(inc_pred.read_text(encoding="utf-8", errors="replace").splitlines())
-            cand_lines = len(cand_pred.read_text(encoding="utf-8", errors="replace").splitlines())
-        except OSError:
-            return None, None, 0
-        added_mods = Evolution._count_active_predictor_modules_added(incumbent, candidate_harness)
+        inc_lines, cand_lines, added_mods, _ = Evolution._estimate_modularize_details(
+            incumbent, candidate_harness, pair_det=pair_det
+        )
         return inc_lines, cand_lines, added_mods
+
+    @staticmethod
+    def _decision_hard_gates_ok_for_pareto_modularize(
+        decision: Mapping[str, Any],
+        gates: SuiteGates,
+    ) -> bool:
+        """Verify a score-only rejected ``compare_suite`` decision passed all hard safety/probe/diag gates."""
+
+        reason = str(decision.get("reason") or "").strip()
+        if reason not in ("below_practical_delta", "interval_crosses_zero"):
+            return False
+        if decision.get("diagnostic_violations") or decision.get("diagnostic_errors"):
+            return False
+        tasks = decision.get("tasks") or ()
+        if not tasks or any(not bool(t.get("passed")) for t in tasks if isinstance(t, Mapping)):
+            return False
+        dec_horizons = decision.get("horizons") or {}
+        for horizon, cap in getattr(gates, "max_horizon_loss", ()) or ():
+            matches = [
+                float(hv)
+                for hk, raw_v in dec_horizons.items()
+                if (
+                    (isinstance(hk, int) and hk == horizon)
+                    or str(hk) == str(horizon)
+                    or (":" in str(hk) and str(hk).rpartition(":")[2] == str(horizon))
+                )
+                and (hv := finite_float(raw_v)) is not None
+            ]
+            if not matches or any(val < -float(cap) for val in matches):
+                return False
+        if str(decision.get("basis") or "") == "stratified_bootstrap":
+            min_d = float(getattr(gates, "min_delta", 0.0) or 0.0)
+            task_cap = float(getattr(gates, "task_cap", 0.0) or 0.0)
+            if min_d > 0.0 and (min_d < 0.005 or min_d >= 0.05):
+                eff_plateau_tol = 0.40 * min_d
+                eff_group_tol_base = min_d
+            else:
+                eff_plateau_tol = PLATEAU_TASK_TOLERANCE
+                eff_group_tol_base = STRATIFIED_GROUP_TOL
+            group_tol = min(eff_group_tol_base, task_cap) if task_cap > 0.0 else eff_group_tol_base
+            safe_group_floor = min(eff_plateau_tol, group_tol)
+            for grp_info in (decision.get("groups") or {}).values():
+                if not isinstance(grp_info, Mapping):
+                    continue
+                if int(grp_info.get("tasks") or 0) < 2:
+                    continue
+                g_delta = finite_float(grp_info.get("delta"))
+                if g_delta is None or g_delta < -safe_group_floor - 1e-12:
+                    return False
+        return True
+
+    @staticmethod
+    def _try_apply_pareto_modularize_new_module_lines(
+        decision: dict[str, Any],
+        *,
+        policy: GatePolicy,
+        gates: SuiteGates,
+        incumbent_predictor_lines: int | None,
+        candidate_predictor_lines: int | None,
+        verified_predictor_modules_added: int,
+        new_module_lines: int,
+    ) -> bool:
+        """Apply unified ``pareto_modularize`` SSoT with ``new_module_lines`` parity on score-only rejections."""
+
+        if decision.get("adopted") or new_module_lines <= 0 or verified_predictor_modules_added < 1:
+            return False
+        interval = decision.get("interval")
+        if not isinstance(interval, (list, tuple)) or len(interval) < 2:
+            return False
+        hard_ok = Evolution._decision_hard_gates_ok_for_pareto_modularize(decision, gates)
+        if not hard_ok:
+            return False
+        qualified = evaluate_pareto_modularize(
+            policy,
+            mean_delta=finite_float(decision.get("delta")),
+            ci_lo=finite_float(interval[0]),
+            incumbent_predictor_lines=incumbent_predictor_lines,
+            candidate_predictor_lines=candidate_predictor_lines,
+            verified_predictor_modules_added=verified_predictor_modules_added,
+            new_module_lines=new_module_lines,
+            active_predictor_modules_imported=bool(verified_predictor_modules_added > 0),
+            hard_gates_passed=hard_ok,
+            score_reason=str(decision.get("reason") or ""),
+        )
+        if qualified:
+            decision["adopted"] = True
+            decision["reason"] = "pareto_modularize"
+            decision["pareto_modularize_adopted"] = True
+            return True
+        return False
 
     @staticmethod
     def _estimate_deterministic_runtime_speedup(
@@ -11265,16 +11413,17 @@ class Evolution:
                         theirs_by_task_cand,
                         pair_det=pair_det,
                     )
-                    inc_pred_l_c, cand_pred_l_c, added_mods_c = self._estimate_modularize_metrics(
+                    inc_pred_l_c, cand_pred_l_c, added_mods_c, new_mod_lines_c = self._estimate_modularize_details(
                         incumbent,
                         candidate.get("harness"),
                         pair_det=pair_det,
                     )
-                    active_mods_any_c = (
-                        added_mods_c
-                        if pair_det
-                        else self._count_active_predictor_modules_added(incumbent, candidate.get("harness"))
-                    )
+                    if pair_det:
+                        active_mods_any_c, new_mod_lines_any_c = added_mods_c, new_mod_lines_c
+                    else:
+                        active_mods_any_c, new_mod_lines_any_c = self._active_predictor_modules_added_stats(
+                            incumbent, candidate.get("harness")
+                        )
                     # Ex-ante Bonferroni alpha split for naive-seed rounds eligible for deterministic
                     # template-vs-seed-agent escape (guarantees joint union FWER <= 1 - gates.confidence).
                     seed_escape_eligible = bool(
@@ -11307,6 +11456,25 @@ class Evolution:
                     ).to_dict()
                     if active_mods_any_c > 0:
                         decision["verified_predictor_modules_added"] = active_mods_any_c
+                    if new_mod_lines_any_c > 0:
+                        decision["new_module_lines"] = new_mod_lines_any_c
+                    if (
+                        pair_det
+                        and not pruned
+                        and not blocking_missing
+                        and not decision.get("adopted")
+                        and new_mod_lines_c > 0
+                        and added_mods_c > 0
+                    ):
+                        self._try_apply_pareto_modularize_new_module_lines(
+                            decision,
+                            policy=self._gate_policy(),
+                            gates=self.suite.gates,
+                            incumbent_predictor_lines=inc_pred_l_c,
+                            candidate_predictor_lines=cand_pred_l_c,
+                            verified_predictor_modules_added=added_mods_c,
+                            new_module_lines=new_mod_lines_c,
+                        )
                     decision["pooled_delta"] = decision.get("delta")
                     decision["within_round_delta"] = (
                         round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)
