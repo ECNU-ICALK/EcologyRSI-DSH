@@ -80,13 +80,26 @@ COLD_START_NAIVE_LOCAL_SCORE = 0.05
 COLD_START_PIVOT_MIN_LINES = 8
 COLD_START_PIVOT_MIN_CHARS = 300
 HARD_OVERLAP_EDITS = 0.65
+LESSONS_ERASURE_MIN_INCUMBENT_LINES = 4
+LESSONS_ERASURE_MAX_DELETE_RATIO = 0.50
+LESSONS_ERASURE_MIN_REMAINING_LINES = 3
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _MD_HR_RE = re.compile(r"^\s*[-*_=]{3,}\s*$")
+_MD_HEADING_ONLY_RE = re.compile(r"^\s*#{1,6}\s+\S")
 _MD_LEAD_DECOR_RE = re.compile(r"^\s*(?:[#>*+-]+\s+|\d+[.)]\s+)+")
 _MD_INLINE_DECOR_RE = re.compile(r"[`*_~]+")
 _PROSE_COMMENT_LINE_RE = re.compile(
     r"^\s*(?://|<!--|#\s*(?:cosmetic|note|todo|fixme|changelog|comment)\b)",
+    re.IGNORECASE,
+)
+_LESSONS_PLACEHOLDER_RE = re.compile(
+    r"^\s*[（(]?\s*(?:"
+    r"(?:目前|当前)?暂无(?:经验|记录|内容)?[。．.！!]?(?:\s*回合结束后.*)?"
+    r"|none\s+yet\.?"
+    r"|no\s+lessons\s+yet\.?"
+    r"|empty|n/a|tbd|placeholder"
+    r")\s*[）)]?\s*$",
     re.IGNORECASE,
 )
 
@@ -116,6 +129,8 @@ class DiffClassification:
     modules_changed: bool = False
     module_paths: tuple[str, ...] = ()
     module_scopes: tuple[str, ...] = ()
+    lessons_erased: bool = False
+    lessons_erasure_detail: dict[str, Any] | None = None
 
     @property
     def predictor_only_modules(self) -> bool:
@@ -318,6 +333,109 @@ def normalize_strategy_prose_lines(text: str) -> list[str]:
     return out
 
 
+def substantive_lessons_lines(text: str) -> list[str]:
+    """Return normalized substantive content lines from ``memory/lessons.md``.
+
+    Excludes blank lines, pure markdown headings, horizontal rules, comments, and empty seed placeholders.
+    """
+
+    no_html = _HTML_COMMENT_RE.sub("\n", text or "")
+    out: list[str] = []
+    for raw in no_html.splitlines():
+        stripped = raw.strip()
+        if (
+            not stripped
+            or _MD_HR_RE.match(stripped)
+            or _PROSE_COMMENT_LINE_RE.match(stripped)
+            or _MD_HEADING_ONLY_RE.match(stripped)
+        ):
+            continue
+        if _LESSONS_PLACEHOLDER_RE.match(stripped):
+            continue
+        cleaned = _MD_LEAD_DECOR_RE.sub("", stripped)
+        cleaned = _MD_INLINE_DECOR_RE.sub("", cleaned)
+        cleaned = " ".join(cleaned.split()).strip(" \t.,;:!?()[]{}\"'").lower()
+        if cleaned and not _LESSONS_PLACEHOLDER_RE.match(cleaned):
+            out.append(cleaned)
+    return out
+
+
+def detect_lessons_erasure(incumbent_text: str, candidate_text: str) -> dict[str, Any]:
+    """Detect wholesale erasure of accumulated ``memory/lessons.md`` content.
+
+    Triggers when incumbent has ``>= 4`` substantive lines AND candidate deletes ``> 50%`` of them
+    down to ``< 3`` substantive lines (including overwriting back to the empty seed placeholder).
+    """
+
+    inc_lines = substantive_lessons_lines(incumbent_text)
+    cand_lines = substantive_lessons_lines(candidate_text)
+    inc_count = len(inc_lines)
+    cand_count = len(cand_lines)
+    cand_set = set(cand_lines)
+    deleted_count = sum(1 for ln in inc_lines if ln not in cand_set)
+    deleted_ratio = (float(deleted_count) / float(inc_count)) if inc_count > 0 else 0.0
+    erased = bool(
+        inc_count >= LESSONS_ERASURE_MIN_INCUMBENT_LINES
+        and deleted_ratio > LESSONS_ERASURE_MAX_DELETE_RATIO + 1e-12
+        and cand_count < LESSONS_ERASURE_MIN_REMAINING_LINES
+    )
+    return {
+        "erased": erased,
+        "incumbent_lines": inc_count,
+        "candidate_lines": cand_count,
+        "deleted_lines": deleted_count,
+        "deleted_ratio": round(deleted_ratio, 4),
+    }
+
+
+def preserve_incumbent_lessons(incumbent_root: Path, target_root: Path) -> bool:
+    """Preserve incumbent ``memory/lessons.md`` on a non-incumbent fork when incumbent has strictly more lessons.
+
+    - If ``incumbent`` has strictly more substantive lesson lines than ``target``:
+      - When ``target`` has 0 substantive lines (empty seed placeholder or missing), copy incumbent's
+        ``memory/lessons.md`` verbatim.
+      - When ``target`` also holds unique substantive lines, merge them onto incumbent's ``memory/lessons.md``
+        without dropping any incumbent lessons.
+    Returns ``True`` iff ``target_root / 'memory' / 'lessons.md'`` was updated.
+    """
+
+    inc_path = Path(incumbent_root) / "memory" / "lessons.md"
+    if inc_path.is_symlink() or not inc_path.is_file():
+        return False
+    inc_text = _read_text_nofollow(inc_path, 200_000)
+    inc_norm = substantive_lessons_lines(inc_text)
+    if not inc_norm:
+        return False
+    tgt_path = Path(target_root) / "memory" / "lessons.md"
+    if tgt_path.is_symlink():
+        return False
+    tgt_text = _read_text_nofollow(tgt_path, 200_000) if tgt_path.is_file() else ""
+    tgt_norm = substantive_lessons_lines(tgt_text)
+    if len(inc_norm) <= len(tgt_norm):
+        return False
+    tgt_path.parent.mkdir(parents=True, exist_ok=True)
+    if not tgt_norm:
+        tgt_path.write_text(inc_text, encoding="utf-8")
+        return True
+    inc_norm_set = set(inc_norm)
+    extra_raw: list[str] = []
+    seen_extra: set[str] = set()
+    no_html = _HTML_COMMENT_RE.sub("\n", tgt_text)
+    for raw in no_html.splitlines():
+        norm_list = substantive_lessons_lines(raw)
+        if not norm_list:
+            continue
+        key = norm_list[0]
+        if key not in inc_norm_set and key not in seen_extra:
+            seen_extra.add(key)
+            extra_raw.append(raw.rstrip())
+    merged = inc_text.rstrip("\n") + "\n"
+    if extra_raw:
+        merged += "\n" + "\n".join(extra_raw) + "\n"
+    tgt_path.write_text(merged, encoding="utf-8")
+    return True
+
+
 def prose_line_diff_metrics(text_a: str, text_b: str) -> tuple[int, int]:
     """Return ``(distinct_changed_norm_lines, changed_nonws_chars)`` via global set symmetric difference.
 
@@ -457,16 +575,23 @@ def classify_candidate_diff(
     cand_shell = extract_non_template_shell(candidate_root, candidate_agent, pinned=pinned)
     substantive_diff = has_substantive_non_template_diff(inc_shell, cand_shell)
 
+    inc_lessons_txt = str((inc_shell.get("files") or {}).get("memory/lessons.md") or "")
+    cand_lessons_txt = str((cand_shell.get("files") or {}).get("memory/lessons.md") or "")
+    erasure_info = detect_lessons_erasure(inc_lessons_txt, cand_lessons_txt)
+    lessons_erased = bool(erasure_info["erased"])
+
     has_non_predictor_mods = modules_changed and not is_predictor_only_modules(module_scopes)
     bounded_lessons_only_ok = bool(
         non_template_changed
         and not has_non_predictor_mods
+        and not lessons_erased
         and is_bounded_doc_fn is not None
         and is_bounded_doc_fn({"memory/lessons.md": TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH["memory/lessons.md"]})
     )
     trivial_doc_edit_ok = bool(
         non_template_changed
         and not has_non_predictor_mods
+        and not lessons_erased
         and is_bounded_doc_fn is not None
         and is_bounded_doc_fn(TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH)
     )
@@ -488,6 +613,8 @@ def classify_candidate_diff(
         modules_changed=modules_changed,
         module_paths=module_paths,
         module_scopes=module_scopes,
+        lessons_erased=lessons_erased,
+        lessons_erasure_detail=erasure_info if lessons_erased else None,
     )
 
 
@@ -1054,10 +1181,13 @@ def template_term_problems(
             path = Path(directory) / name
             if path.is_symlink() or not path.is_file() or path.suffix not in SUFFIXES:
                 continue
+            rel = path.relative_to(tpl_dir).as_posix()
+            rel_parts = Path(rel).parts
+            if len(rel_parts) >= 3 and rel_parts[0] == "modules" and rel_parts[-1] == "contract_test.py":
+                continue
             text = path.read_text(encoding="utf-8", errors="replace")
             found = sorted({match.group(0) for match in pattern.finditer(text)}, key=str.lower)
             if found:
-                rel = path.relative_to(tpl_dir).as_posix()
                 shown = f"{prefix}/{rel}" if prefix else rel
                 problems.append(f"{shown} names task-specific terms: {', '.join(found[:5])}")
     return problems
@@ -1070,6 +1200,9 @@ __all__ = [
     "COLD_START_PIVOT_MIN_LINES",
     "HARD_OVERLAP_EDITS",
     "HISTORICAL_STOCK_ECOTK_SHA256",
+    "LESSONS_ERASURE_MAX_DELETE_RATIO",
+    "LESSONS_ERASURE_MIN_INCUMBENT_LINES",
+    "LESSONS_ERASURE_MIN_REMAINING_LINES",
     "SUBSTANTIVE_HOOK_MD_MIN_CHARS",
     "SUBSTANTIVE_INSTRUCTIONS_MIN_CHARS",
     "SUBSTANTIVE_MEMORY_MIN_CHARS",
@@ -1082,6 +1215,7 @@ __all__ = [
     "classify_candidate_diff",
     "compute_overlap_score",
     "dead_end_satisfies_cold_start_pivot",
+    "detect_lessons_erasure",
     "edit_overlap",
     "extract_non_template_shell",
     "has_substantive_non_template_diff",
@@ -1092,10 +1226,12 @@ __all__ = [
     "is_template_overlap_eligible",
     "net_ecotk_scaffold_overlap",
     "normalize_strategy_prose_lines",
+    "preserve_incumbent_lessons",
     "prior_cold_start_template_lost_to_seed",
     "prose_line_diff_metrics",
     "restore_missing_stock_ecotk",
     "strip_ast_docstrings",
+    "substantive_lessons_lines",
     "template_term_problems",
     "template_uses_ecotk",
 ]

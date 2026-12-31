@@ -73,6 +73,10 @@ MODE_A_ALLOWED_PACKAGES: tuple[str, ...] = (
     "lightgbm",
     "xgboost",
 )
+MODE_A_PACKAGE_ALIASES: Mapping[str, str] = {
+    "scikit-learn": "sklearn",
+    "scikit_learn": "sklearn",
+}
 
 RUNTIME_MODULES_PACKAGE = "harness_modules"
 MODULE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
@@ -406,7 +410,11 @@ def load_module_spec(module_dir: Path) -> ModuleSpec:
     if not ENTRYPOINT_RE.fullmatch(entrypoint):
         raise ConfigError(f"{where}.entrypoint {entrypoint!r} must have format '<file_stem>:<callable>'")
     timeout_ms = meta.int("timeout_ms", TIMEOUT_MS_DEFAULT, lo=TIMEOUT_MS_MIN, hi=TIMEOUT_MS_MAX)
-    requires = meta.strs("requires", ())
+    raw_requires = meta.strs("requires", ())
+    requires = tuple(
+        MODE_A_PACKAGE_ALIASES.get(str(pkg).strip().lower(), str(pkg).strip())
+        for pkg in raw_requires
+    )
     bad_reqs = [pkg for pkg in requires if pkg not in MODE_A_ALLOWED_PACKAGES]
     if bad_reqs:
         raise ConfigError(
@@ -1645,6 +1653,7 @@ def is_scaffold_boilerplate_impl(source_text: str) -> bool:
 __all__ = [
     "ENTRYPOINT_RE",
     "MODE_A_ALLOWED_PACKAGES",
+    "MODE_A_PACKAGE_ALIASES",
     "MODULE_ID_RE",
     "MODULE_KINDS",
     "MODULE_SCHEMA",
