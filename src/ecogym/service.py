@@ -1396,9 +1396,46 @@ class Service:
                         "请检查留出数据完整性或关闭 auto_verify_on_finish 后再启动。",
                     )
                 values.setdefault("repeats", suite.repeats)  # the suite's design
+                from .evolution import loop as _evo_loop
+
+                dc_fields = getattr(_evo_loop.EvolveConfig, "__dataclass_fields__", None)
+                default_conc_raw = (
+                    dc_fields["concurrency"].default
+                    if isinstance(dc_fields, Mapping) and "concurrency" in dc_fields
+                    else 4
+                )
+                default_conc = (
+                    int(default_conc_raw)
+                    if isinstance(default_conc_raw, int) and not isinstance(default_conc_raw, bool)
+                    else 4
+                )
+                req_conc = int(values["concurrency"]) if "concurrency" in values else default_conc
+                runtime_hw = _evo_loop.detect_runtime_hardware(str(values.get("model_device") or "auto"))
+                hw_conc_rec = _evo_loop.recommend_hardware_concurrency(
+                    req_conc,
+                    runtime_hw,
+                    model_tools_enabled=mt_enabled,
+                )
+                if hw_conc_rec.get("clamped"):
+                    values["concurrency"] = int(hw_conc_rec["recommended_concurrency"])
+                    _LOG.warning(
+                        "Hardware-aware concurrency clamp on start_evolution (%s): %s",
+                        suite.id,
+                        hw_conc_rec.get("reason") or f"{req_conc}->{values['concurrency']}",
+                    )
+                if (
+                    mt_enabled
+                    and not hw_conc_rec.get("forced")
+                    and hw_conc_rec.get("recommended_max_gpu_jobs")
+                ):
+                    from .episodes.governor import configure_gpu_limit
+
+                    configure_gpu_limit(int(hw_conc_rec["recommended_max_gpu_jobs"]))
                 config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
                                       **values)
                 evolution = Evolution(config, self.ledger_path)
+                if hasattr(evolution, "_hardware_concurrency_report"):
+                    evolution._hardware_concurrency_report = dict(hw_conc_rec)
                 run_id = evolution.start(label=str(body.get("label", ""))[:200])
             except (KeyError, TypeError, ValueError, OSError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
@@ -1423,7 +1460,10 @@ class Service:
                 if start_token in self._starting:
                     self._starting.discard(start_token)
                     self._starting_done.notify_all()
-        return {"run_id": run_id}
+        return {
+            "run_id": run_id,
+            **({"hardware_concurrency": hw_conc_rec} if hw_conc_rec.get("clamped") else {}),
+        }
 
     def _launch(self, run_id: str, evolution: Any) -> None:
         """Start a run's thread; the caller holds ``_jobs``. The thread forgets the run when it ends."""
@@ -1964,20 +2004,26 @@ class Service:
             if concurrency is not None and int(concurrency) >= 1:
                 child_body["concurrency"] = int(concurrency)
 
-            # Hardware-tier awareness on Mode B rollovers: detect material GPU downgrade (e.g. A100 -> T4)
-            # and safely adapt concurrency / GPU job cap while emitting a structured warning.
-            from .evolution.loop import classify_gpu_tier, detect_runtime_hardware
+            # Hardware-tier & CPU/RAM awareness on rollovers: detect material GPU downgrade (e.g. A100 -> T4)
+            # as well as host CPU/RAM/GPU concurrency caps and safely adapt while emitting structured telemetry.
+            from .evolution import loop as _evo_loop
 
-            current_hw = detect_runtime_hardware(str(child_body.get("model_device") or "auto"))
+            current_hw = _evo_loop.detect_runtime_hardware(str(child_body.get("model_device") or "auto"))
             raw_parent_hw = view.get("hardware")
-            parent_hw = classify_gpu_tier(raw_parent_hw) if isinstance(raw_parent_hw, Mapping) else None
+            parent_hw = _evo_loop.classify_gpu_tier(raw_parent_hw) if isinstance(raw_parent_hw, Mapping) else None
+            mt_rollover = bool(child_body.get("model_tools_enabled", False))
+            orig_conc = int(child_body.get("concurrency") or parent_cfg.get("concurrency") or 8)
+            hw_conc_rec = _evo_loop.recommend_hardware_concurrency(
+                orig_conc,
+                current_hw,
+                model_tools_enabled=mt_rollover,
+            )
             hw_downgrade_warning: dict[str, Any] | None = None
             if (
-                bool(child_body.get("model_tools_enabled", False))
+                mt_rollover
                 and parent_hw is not None
                 and int(parent_hw.get("tier_rank") or 0) > int(current_hw.get("tier_rank") or 0)
             ):
-                orig_conc = int(child_body.get("concurrency") or parent_cfg.get("concurrency") or 8)
                 cur_rank = int(current_hw.get("tier_rank") or 0)
                 if cur_rank <= 0:
                     conc_cap = 2
@@ -1986,6 +2032,8 @@ class Service:
                 else:
                     conc_cap = 8
                 adapted_conc = min(orig_conc, conc_cap)
+                if not hw_conc_rec.get("forced"):
+                    adapted_conc = min(adapted_conc, int(hw_conc_rec["recommended_concurrency"]))
                 child_body["concurrency"] = adapted_conc
                 rec_gpu_jobs = max(1, int(current_hw.get("recommended_max_gpu_jobs") or 1)) if cur_rank > 0 else 0
                 prev_gpu_jobs_env = environ.get("ECOGYM_MAX_GPU_JOBS")
@@ -2019,6 +2067,17 @@ class Service:
                     ),
                 }
                 _LOG.warning("%s", hw_downgrade_warning["message"])
+            elif (
+                hw_conc_rec.get("clamped")
+                and (parent_hw is not None or str(current_hw.get("device") or "").lower() == "cuda")
+            ):
+                child_body["concurrency"] = int(hw_conc_rec["recommended_concurrency"])
+                _LOG.warning(
+                    "Hardware-aware concurrency clamp on rollover (%s -> ri=%s): %s",
+                    run_id,
+                    plan["rollover_index"],
+                    hw_conc_rec.get("reason") or f"{orig_conc}->{child_body['concurrency']}",
+                )
 
             started = self.start_evolution(child_body)
             child_run_id = str(started["run_id"])
@@ -2035,6 +2094,7 @@ class Service:
                         "rollover_session_hours": eff_hours,
                         "deadline_unix": child_deadline,
                         "hardware": current_hw,
+                        **({"hardware_concurrency": hw_conc_rec} if hw_conc_rec.get("clamped") else {}),
                         **({"parent_hardware": parent_hw} if parent_hw is not None else {}),
                         **(
                             {"hardware_downgrade_warning": hw_downgrade_warning}
@@ -2051,6 +2111,7 @@ class Service:
                 "max_rollovers": eff_max_rollovers,
                 "deadline_unix": child_deadline,
                 "hardware": current_hw,
+                **({"hardware_concurrency": hw_conc_rec} if hw_conc_rec.get("clamped") else {}),
                 **(
                     {"hardware_downgrade_warning": hw_downgrade_warning}
                     if hw_downgrade_warning is not None

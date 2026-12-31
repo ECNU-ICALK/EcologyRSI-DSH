@@ -61,6 +61,7 @@ Holdout tasks and sealed stages are touched only by
 
 from __future__ import annotations
 
+import ast
 import collections
 import contextlib
 import gzip
@@ -177,6 +178,7 @@ from ..harness import (
     store,
     term_problems,
 )
+from ..harness import modules as harness_modules_mod
 from ..harness.modules import load_modules_from_dir, scan_predictor_module_usage
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
@@ -297,6 +299,189 @@ _MODEL_BROKER_REF_LOCK = threading.Lock()
 _ACTIVE_MODEL_RUNS = 0
 _RUNTIME_HW_LOCK = threading.Lock()
 _RUNTIME_HW_CACHE: dict[str, dict[str, Any]] = {}
+SEED_ESCAPE_PRIMARY_ALPHA_SHARE = 0.80  # ex-ante Bonferroni alpha split preserving INV-8 FWER <= 0.05
+SEED_ESCAPE_FALLBACK_ALPHA_SHARE = 0.20
+
+_SCAFFOLD_BOILERPLATE_TEMPLATES: tuple[str, ...] = (
+    # scaffold_module: scope == "audit_rule"
+    (
+        "def run(summary, selection, files):\n"
+        "    del selection, files\n"
+        "    warnings = []\n"
+        "    if isinstance(summary, dict):\n"
+        "        cov = summary.get('coverage')\n"
+        "        if isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 1.0:\n"
+        "            warnings.append(f'incomplete local coverage: {float(cov):.2%}')\n"
+        "    return warnings\n"
+    ),
+    # scaffold_module: scope in ("agent_tool", "shared")
+    (
+        "import numpy as np\n"
+        "def run(values, *, shrink=0.25):\n"
+        "    arr = np.asarray(values, dtype=float).ravel()\n"
+        "    finite = arr[np.isfinite(arr)]\n"
+        "    if finite.size == 0:\n"
+        "        return {'n': 0, 'last': 0.0, 'mean': 0.0, 'anchored': 0.0}\n"
+        "    w = max(0.0, min(1.0, float(shrink)))\n"
+        "    last = float(finite[-1])\n"
+        "    mean = float(np.mean(finite))\n"
+        "    anchored = (1.0 - w) * last + w * mean\n"
+        "    return {'n': int(finite.size), 'last': last, 'mean': mean, 'anchored': float(anchored)}\n"
+    ),
+    # scaffold_module: scope == "predictor"
+    (
+        "import numpy as np\n"
+        "def run(values, *, shrink=0.25):\n"
+        "    arr = np.asarray(values, dtype=float).ravel()\n"
+        "    finite = arr[np.isfinite(arr)]\n"
+        "    if finite.size == 0:\n"
+        "        return 0.0\n"
+        "    w = max(0.0, min(1.0, float(shrink)))\n"
+        "    return float((1.0 - w) * float(finite[-1]) + w * float(np.mean(finite)))\n"
+    ),
+)
+
+_BOILERPLATE_KEEP_NAMES: frozenset[str] = frozenset({
+    "bool", "dict", "float", "int", "isinstance", "max", "min", "np", "numpy", "run",
+})
+
+
+def _normalize_boilerplate_ast(source_text: str) -> str | None:
+    """Return an AST-normalized signature ignoring comments, docstrings, and local identifier renames."""
+
+    if not isinstance(source_text, str) or not source_text.strip():
+        return None
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+
+    def _strip_docstring(stmts: list[ast.stmt]) -> list[ast.stmt]:
+        if (
+            stmts
+            and isinstance(stmts[0], ast.Expr)
+            and isinstance(stmts[0].value, ast.Constant)
+            and isinstance(stmts[0].value.value, str)
+        ):
+            return stmts[1:]
+        return stmts
+
+    tree.body = _strip_docstring(tree.body)
+    np_aliases: set[str] = set()
+    cleaned_body: list[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            new_names = []
+            for alias in stmt.names:
+                if alias.name == "numpy":
+                    np_aliases.add(alias.asname or alias.name)
+                    new_names.append(ast.alias(name="numpy", asname="np"))
+                else:
+                    new_names.append(alias)
+            stmt.names = new_names
+        elif isinstance(stmt, ast.FunctionDef):
+            stmt.body = _strip_docstring(stmt.body)
+        cleaned_body.append(stmt)
+    tree.body = cleaned_body
+
+    local_map: dict[str, str] = {}
+
+    def _map_local(name: str) -> str:
+        if name in np_aliases:
+            return "np"
+        if name in _BOILERPLATE_KEEP_NAMES:
+            return name
+        if name not in local_map:
+            local_map[name] = f"_v{len(local_map)}"
+        return local_map[name]
+
+    class _AlphaRenamer(ast.NodeTransformer):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+            ):
+                arg.arg = _map_local(arg.arg)
+            if node.args.vararg is not None:
+                node.args.vararg.arg = _map_local(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                node.args.kwarg.arg = _map_local(node.args.kwarg.arg)
+            # Normalize numeric default values on kwonly defaults (e.g. shrink=0.25 vs shrink=0.5)
+            node.args.kw_defaults = [
+                ast.Constant(value=0.0)
+                if (isinstance(d, ast.Constant) and isinstance(d.value, (int, float)) and not isinstance(d.value, bool))
+                else d
+                for d in node.args.kw_defaults
+            ]
+            return self.generic_visit(node)
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            node.id = _map_local(node.id)
+            return node
+
+    norm = _AlphaRenamer().visit(tree)
+    ast.fix_missing_locations(norm)
+    return ast.dump(norm, include_attributes=False)
+
+
+_SCAFFOLD_BOILERPLATE_SIGNATURES: frozenset[str] = frozenset(
+    sig for tpl in _SCAFFOLD_BOILERPLATE_TEMPLATES if (sig := _normalize_boilerplate_ast(tpl)) is not None
+)
+
+
+def _is_scaffold_boilerplate_impl_fallback(source_text: str) -> bool:
+    """Local AST-normalized fallback matching WS-3's ``ecogym.harness.modules.is_scaffold_boilerplate_impl``."""
+
+    sig = _normalize_boilerplate_ast(source_text)
+    return bool(sig is not None and sig in _SCAFFOLD_BOILERPLATE_SIGNATURES)
+
+
+def _is_scaffold_boilerplate_impl(source_text: str) -> bool:
+    """Delegate to canonical L7 ``ecogym.harness.modules.is_scaffold_boilerplate_impl`` when available."""
+
+    canonical_fn = getattr(harness_modules_mod, "is_scaffold_boilerplate_impl", None)
+    if callable(canonical_fn):
+        return bool(canonical_fn(source_text))
+    return _is_scaffold_boilerplate_impl_fallback(source_text)
+
+
+def seed_escape_confidence_split(confidence: float) -> tuple[float, float]:
+    """Ex-ante Bonferroni alpha split for naive-seed rounds eligible for ``deterministic_template_beats_seed_agent``.
+
+    Splits ``alpha = 1 - confidence`` into ``(primary_conf, escape_conf)`` with
+    ``(1 - primary_conf) + (1 - escape_conf) == alpha`` so the joint union FWER of primary stochastic
+    comparison and deterministic-template-vs-seed-agent escape is provably bounded by ``alpha`` (INV-8).
+    """
+
+    conf = max(0.5, min(0.999999, float(confidence)))
+    alpha = max(1e-9, 1.0 - conf)
+    primary_conf = 1.0 - alpha * SEED_ESCAPE_PRIMARY_ALPHA_SHARE
+    escape_conf = 1.0 - alpha * SEED_ESCAPE_FALLBACK_ALPHA_SHARE
+    return primary_conf, escape_conf
+
+
+def _detect_host_ram_gb() -> float | None:
+    """Best-effort, zero-dependency host physical memory probe in GiB."""
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = float(parts[1])
+                        if math.isfinite(kb) and kb > 0.0:
+                            return round(kb / (1024.0 * 1024.0), 2)
+    with contextlib.suppress(AttributeError, ValueError, OSError):
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+            gb = (float(pages) * float(page_size)) / float(1024 ** 3)
+            if math.isfinite(gb) and gb > 0.0:
+                return round(gb, 2)
+    return None
 
 
 def classify_gpu_tier(hw: Mapping[str, Any]) -> dict[str, Any]:
@@ -319,6 +504,15 @@ def classify_gpu_tier(hw: Mapping[str, Any]) -> dict[str, Any]:
         and not isinstance(raw_vram, bool)
         and math.isfinite(float(raw_vram))
         and float(raw_vram) > 0.0
+        else None
+    )
+    raw_ram = hw.get("ram_gb")
+    ram_gb: float | None = (
+        round(float(raw_ram), 2)
+        if isinstance(raw_ram, (int, float))
+        and not isinstance(raw_ram, bool)
+        and math.isfinite(float(raw_ram))
+        and float(raw_ram) > 0.0
         else None
     )
     sm_maj = hw.get("cuda_sm_major")
@@ -355,6 +549,7 @@ def classify_gpu_tier(hw: Mapping[str, Any]) -> dict[str, Any]:
             "tier_rank": 0,
             "recommended_max_gpu_jobs": 0,
             "cpu_count": cpu_count,
+            **({"ram_gb": ram_gb} if ram_gb is not None else {}),
         }
     explicit_bf16 = hw.get("bf16_supported")
     if cuda_sm_major is not None:
@@ -391,11 +586,139 @@ def classify_gpu_tier(hw: Mapping[str, Any]) -> dict[str, Any]:
         "tier_rank": tier_rank,
         "recommended_max_gpu_jobs": rec_jobs,
         "cpu_count": cpu_count,
+        **({"ram_gb": ram_gb} if ram_gb is not None else {}),
+    }
+
+
+def recommend_hardware_concurrency(
+    requested_concurrency: int,
+    hw: Mapping[str, Any] | None,
+    *,
+    model_tools_enabled: bool = False,
+) -> dict[str, Any]:
+    """Recommend hardware-safe episode concurrency and judge/GPU caps from physical host resources.
+
+    Applies purely physical, domain-agnostic resource bounds on BOTH fresh runs (``ri=0``) and
+    rollovers unless ``ECOGYM_FORCE_CONCURRENCY=1`` is explicitly set:
+    - ``cpu_cap = max(2, cpu_count * 2)`` (when ``cpu_count`` is explicitly present in ``hw``);
+    - ``ram_cap = max(2, int(ram_gb // 3))`` (when ``ram_gb`` is explicitly present in ``hw``);
+    - when ``model_tools_enabled=True``, GPU tier cap: ``legacy_fp16`` -> ``4``, ``mid_bf16`` -> ``8``,
+      ``datacenter_bf16`` -> ``12`` (CPU-only hosts rely on ``cpu_cap`` / ``ram_cap``).
+
+    Minimal/mocked ``hw`` dicts omitting ``cpu_count`` and ``ram_gb`` leave those caps unset so unit
+    tests never experience unexpected clamping.
+    """
+
+    req = max(1, int(requested_concurrency))
+    forced = str(os.environ.get("ECOGYM_FORCE_CONCURRENCY") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    if not isinstance(hw, Mapping) or not hw:
+        return {
+            "requested_concurrency": req,
+            "recommended_concurrency": req,
+            "clamped": False,
+            "forced": forced,
+            "limiting_factors": [],
+            "caps": {"cpu_cap": None, "ram_cap": None, "gpu_cap": None},
+            "recommended_max_judges": None,
+            "recommended_max_gpu_jobs": None,
+            "cpu_count": None,
+            "ram_gb": None,
+            "gpu_tier": None,
+            "reason": None,
+        }
+
+    raw_cpu = hw.get("cpu_count")
+    cpu_count: int | None = (
+        int(raw_cpu)
+        if isinstance(raw_cpu, int) and not isinstance(raw_cpu, bool) and int(raw_cpu) > 0
+        else None
+    )
+    raw_ram = hw.get("ram_gb")
+    ram_gb: float | None = (
+        round(float(raw_ram), 2)
+        if isinstance(raw_ram, (int, float))
+        and not isinstance(raw_ram, bool)
+        and math.isfinite(float(raw_ram))
+        and float(raw_ram) > 0.0
+        else None
+    )
+    cpu_cap: int | None = max(2, cpu_count * 2) if cpu_count is not None else None
+    ram_cap: int | None = max(2, int(ram_gb // 3.0)) if ram_gb is not None else None
+
+    has_gpu_info = any(
+        k in hw for k in ("device", "effective_device", "gpu_name", "cuda_device_name", "cuda_available", "gpu_tier")
+    )
+    classified = classify_gpu_tier(hw) if has_gpu_info else None
+    gpu_tier = str(classified.get("gpu_tier") or "").strip().lower() if isinstance(classified, Mapping) else None
+    tier_rank = int(classified.get("tier_rank") or 0) if isinstance(classified, Mapping) else 0
+    gpu_cap: int | None = None
+    rec_gpu_jobs: int | None = None
+    if model_tools_enabled and gpu_tier:
+        if gpu_tier == "legacy_fp16" or tier_rank == 1:
+            gpu_cap = 4
+        elif gpu_tier == "mid_bf16" or tier_rank == 2:
+            gpu_cap = 8
+        elif gpu_tier == "datacenter_bf16" or tier_rank >= 3:
+            gpu_cap = 12
+        if tier_rank > 0 and isinstance(classified, Mapping):
+            raw_gj = classified.get("recommended_max_gpu_jobs")
+            if isinstance(raw_gj, int) and not isinstance(raw_gj, bool) and raw_gj > 0:
+                rec_gpu_jobs = raw_gj
+
+    active_caps = [
+        (name, val)
+        for name, val in (("cpu", cpu_cap), ("ram", ram_cap), ("gpu_tier", gpu_cap))
+        if val is not None
+    ]
+    hard_cap = min((val for _, val in active_caps), default=None)
+    if forced or hard_cap is None or req <= hard_cap:
+        effective = req
+        clamped = False
+        limiting_factors: list[str] = []
+    else:
+        effective = max(1, min(req, hard_cap))
+        clamped = effective < req
+        limiting_factors = [name for name, val in active_caps if val == hard_cap and val < req]
+
+    rec_max_judges: int | None = (
+        max(1, min(effective, cpu_count)) if cpu_count is not None else None
+    )
+    reason: str | None = None
+    if clamped:
+        detail_parts: list[str] = []
+        if cpu_cap is not None and cpu_cap < req:
+            detail_parts.append(f"cpu_count={cpu_count} (cap={cpu_cap})")
+        if ram_cap is not None and ram_cap < req:
+            detail_parts.append(f"ram_gb={ram_gb:.1f} (cap={ram_cap})")
+        if gpu_cap is not None and gpu_cap < req:
+            gpu_label = (classified.get("gpu_name") if isinstance(classified, Mapping) else None) or gpu_tier
+            detail_parts.append(f"gpu={gpu_label}/{gpu_tier} (cap={gpu_cap})")
+        reason = (
+            f"clamped concurrency {req}->{effective} for hardware safety ("
+            + ", ".join(detail_parts)
+            + "; set ECOGYM_FORCE_CONCURRENCY=1 to override)"
+        )
+
+    return {
+        "requested_concurrency": req,
+        "recommended_concurrency": effective,
+        "clamped": clamped,
+        "forced": forced,
+        "limiting_factors": limiting_factors,
+        "caps": {"cpu_cap": cpu_cap, "ram_cap": ram_cap, "gpu_cap": gpu_cap},
+        "recommended_max_judges": rec_max_judges,
+        "recommended_max_gpu_jobs": rec_gpu_jobs,
+        "cpu_count": cpu_count,
+        "ram_gb": ram_gb,
+        "gpu_tier": gpu_tier,
+        "reason": reason,
     }
 
 
 def detect_runtime_hardware(requested_device: str = "auto", *, refresh: bool = False) -> dict[str, Any]:
-    """Fast, cached host hardware probe (``gpu_name``, ``cuda_sm``, ``vram_gb``, ``gpu_tier``)."""
+    """Fast, cached host hardware probe (``gpu_name``, ``cuda_sm``, ``vram_gb``, ``ram_gb``, ``gpu_tier``)."""
 
     req = str(requested_device or "auto").strip().lower() or "auto"
     if not refresh:
@@ -404,6 +727,7 @@ def detect_runtime_hardware(requested_device: str = "auto", *, refresh: bool = F
             if cached is not None:
                 return dict(cached)
     cpu_count = os.cpu_count() or 1
+    ram_gb = _detect_host_ram_gb()
     raw: dict[str, Any] = {
         "device": "cpu",
         "gpu_name": None,
@@ -413,6 +737,7 @@ def detect_runtime_hardware(requested_device: str = "auto", *, refresh: bool = F
         "vram_gb": None,
         "bf16_supported": False,
         "cpu_count": cpu_count,
+        **({"ram_gb": ram_gb} if ram_gb is not None else {}),
     }
     if req != "cpu":
         nvidia_smi = shutil.which("nvidia-smi") or (
@@ -4005,6 +4330,7 @@ class Evolution:
         self._gates: dict[str, ServiceGate] = {}  # model -> its gate, for the models the run was started with
         self._run_model_context: ModelToolsContext | None = None
         self._active_run_id: str = ""
+        self._hardware_concurrency_report: dict[str, Any] | None = None
         self.method_registry = None
         if config.method_registry and config.method_research != "internal":
             from .methods import MethodRegistry
@@ -5139,12 +5465,22 @@ class Evolution:
             providers.check(ref)  # route, model and key: refuse a run whose agents could not get a reply
             providers.probe(ref)  # and one tiny request: settings may list a model the key cannot use
         runtime_hw = detect_runtime_hardware(self.config.model_device)
+        hw_conc_report = (
+            dict(self._hardware_concurrency_report)
+            if isinstance(self._hardware_concurrency_report, Mapping)
+            else recommend_hardware_concurrency(
+                self.config.concurrency,
+                runtime_hw,
+                model_tools_enabled=self._model_tools_enabled(),
+            )
+        )
         self._log(run_id, "evolve_started", {
             "label": label, "config": self.config.to_dict(), "ecogym": __version__,
             # the process that runs it, from the start: one that dies before its first round (opening the benches
             # takes a while) reads as stale and is resumed by the service, instead of looking ownerless forever
             "owner": owner(),
             "hardware": runtime_hw,
+            "hardware_concurrency": hw_conc_report,
             "auto_rollover": bool(self.config.auto_rollover),
             "rollover_session_hours": float(self.config.rollover_session_hours),
             "max_rollovers": int(self.config.max_rollovers),
@@ -5164,7 +5500,16 @@ class Evolution:
 
         global _ACTIVE_MODEL_RUNS
         started = time.monotonic()
-        configure_judge_limit(self.config.concurrency)
+        judge_limit = self.config.concurrency
+        with contextlib.suppress(Exception):
+            hw_rec_run = recommend_hardware_concurrency(
+                self.config.concurrency,
+                detect_runtime_hardware(self.config.model_device),
+                model_tools_enabled=self._model_tools_enabled(),
+            )
+            if not hw_rec_run.get("forced") and hw_rec_run.get("recommended_max_judges") is not None:
+                judge_limit = min(judge_limit, int(hw_rec_run["recommended_max_judges"]))
+        configure_judge_limit(judge_limit)
         if self.config.concurrency >= 8:
             for thread_var in _HIGH_CONCURRENCY_THREAD_VARS:
                 os.environ.setdefault(thread_var, "1")
@@ -7580,6 +7925,12 @@ class Evolution:
             if isinstance(inc_diag_rec, Mapping) and inc_diag_rec.get("diagnostic_status")
             else None
         )
+        inc_ep_vrs_raw = tuple(
+            self._entry_diagnostic_violation_rate(e) for e in incumbent_entries
+        )
+        inc_ep_vrs: tuple[float | None, ...] = (
+            inc_ep_vrs_raw if any(v is not None for v in inc_ep_vrs_raw) else ()
+        )
         if not has_probes and not has_diags:
             return {
                 "probe_passed": None,
@@ -7593,6 +7944,7 @@ class Evolution:
                 "diagnostic_status": "not_declared",
                 "incumbent_diagnostic_violation_rate": None,
                 "incumbent_diagnostic_status": None,
+                "incumbent_episode_violation_rates": inc_ep_vrs,
                 "failed_probes": (),
             }
 
@@ -7812,6 +8164,7 @@ class Evolution:
                 "diagnostic_status": diag_status,
                 "incumbent_diagnostic_violation_rate": inc_diag_rate,
                 "incumbent_diagnostic_status": inc_diag_status,
+                "incumbent_episode_violation_rates": inc_ep_vrs,
                 "failed_probes": (),
             }
         if not probe_evals:
@@ -7828,6 +8181,7 @@ class Evolution:
                     "diagnostic_status": diag_status,
                     "incumbent_diagnostic_violation_rate": inc_diag_rate,
                     "incumbent_diagnostic_status": inc_diag_status,
+                    "incumbent_episode_violation_rates": inc_ep_vrs,
                     "failed_probes": (),
                 }
             if skipped_inactive_count > 0 and skipped_inactive_count == len(own_entries):
@@ -7843,6 +8197,7 @@ class Evolution:
                     "diagnostic_status": diag_status,
                     "incumbent_diagnostic_violation_rate": inc_diag_rate,
                     "incumbent_diagnostic_status": inc_diag_status,
+                    "incumbent_episode_violation_rates": inc_ep_vrs,
                     "failed_probes": (),
                 }
             if require_probes:
@@ -7858,6 +8213,7 @@ class Evolution:
                     "diagnostic_status": diag_status,
                     "incumbent_diagnostic_violation_rate": inc_diag_rate,
                     "incumbent_diagnostic_status": inc_diag_status,
+                    "incumbent_episode_violation_rates": inc_ep_vrs,
                     "failed_probes": ("probe_missing",),
                 }
             return {
@@ -7872,6 +8228,7 @@ class Evolution:
                 "diagnostic_status": diag_status,
                 "incumbent_diagnostic_violation_rate": inc_diag_rate,
                 "incumbent_diagnostic_status": inc_diag_status,
+                "incumbent_episode_violation_rates": inc_ep_vrs,
                 "failed_probes": (),
             }
         probe_passed = all(bool(item["probe_passed"]) for item in probe_evals)
@@ -7920,8 +8277,26 @@ class Evolution:
             "diagnostic_status": diag_status,
             "incumbent_diagnostic_violation_rate": inc_diag_rate,
             "incumbent_diagnostic_status": inc_diag_status,
+            "incumbent_episode_violation_rates": inc_ep_vrs,
             "failed_probes": failed_probes,
         }
+
+    @staticmethod
+    def _entry_diagnostic_violation_rate(entry: Mapping[str, Any]) -> float | None:
+        """Extract a single episode entry's finite diagnostic violation rate if declared & valid."""
+
+        if not isinstance(entry, Mapping):
+            return None
+        dsum = entry.get("diagnostics")
+        if not isinstance(dsum, Mapping):
+            return None
+        st = str(dsum.get("diagnostic_status") or dsum.get("status") or "").strip().lower()
+        if st in ("not_declared", "skipped_empty", "error", "missing") or dsum.get("error"):
+            return None
+        vr = finite_float(dsum.get("violation_rate"))
+        if vr is None:
+            vr = finite_float(dsum.get("max_violation_rate"))
+        return vr
 
     @staticmethod
     def _incumbent_active_control_summary(
@@ -8268,7 +8643,8 @@ class Evolution:
         incumbent: Harness,
         candidate_harness: Harness | None,
     ) -> int:
-        """Count newly added verified ``scope='predictor'``/``'shared'`` modules actively imported by ``template/``."""
+        """Count newly added verified non-boilerplate ``scope='predictor'``/``'shared'`` modules
+        actively imported by ``template/``."""
 
         if candidate_harness is None:
             return 0
@@ -8277,7 +8653,7 @@ class Evolution:
         if not isinstance(inc_root, Path) or not isinstance(cand_root, Path):
             return 0
         inc_mods: set[str] = set()
-        cand_mods: set[str] = set()
+        cand_specs = []
         with contextlib.suppress(Exception):
             inc_mdir = inc_root / "modules"
             if inc_mdir.is_dir() and not inc_mdir.is_symlink():
@@ -8285,8 +8661,21 @@ class Evolution:
         with contextlib.suppress(Exception):
             cand_mdir = cand_root / "modules"
             if cand_mdir.is_dir() and not cand_mdir.is_symlink():
-                cand_mods = {m.id for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable}
-        new_mod_ids = sorted(cand_mods - inc_mods)
+                cand_specs = [m for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable]
+        new_mod_ids: list[str] = []
+        for mod_spec in sorted(cand_specs, key=lambda m: m.id):
+            if mod_spec.id in inc_mods:
+                continue
+            impl_path = mod_spec.root / f"{mod_spec.entrypoint_module}.py"
+            if impl_path.is_symlink() or not impl_path.is_file():
+                continue
+            try:
+                src_text = impl_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _is_scaffold_boilerplate_impl(src_text):
+                continue
+            new_mod_ids.append(mod_spec.id)
         if not new_mod_ids:
             return 0
         cand_tpl = cand_root / "template"
@@ -8369,7 +8758,10 @@ class Evolution:
 
         reason = str(decision.get("reason") or "").strip()
         rank = adoption_reason_rank(reason)
-        if rank == 0 and reason == "deterministic_template_superior_nondegrading":
+        if rank == 0 and reason in (
+            "deterministic_template_superior_nondegrading",
+            "deterministic_template_beats_seed_agent",
+        ):
             rank = 3
         elif rank == 0 and decision.get("adopted"):
             rank = 2
@@ -8387,6 +8779,12 @@ class Evolution:
     ) -> TaskPair:
         """Build a ``TaskPair`` threading all v2 probe, active-control, diagnostic, and pairing metadata."""
 
+        raw_inc_ep_vrs = v2_meta.get("incumbent_episode_violation_rates")
+        inc_ep_vrs: tuple[float | None, ...] = (
+            tuple(raw_inc_ep_vrs)
+            if isinstance(raw_inc_ep_vrs, (list, tuple)) and len(raw_inc_ep_vrs) == len(their_evals)
+            else ()
+        )
         return TaskPair(
             task.id,
             own_evals,
@@ -8404,6 +8802,7 @@ class Evolution:
             incumbent_active_control_pass_rate=v2_meta.get("incumbent_active_control_pass_rate"),
             incumbent_diagnostic_violation_rate=v2_meta.get("incumbent_diagnostic_violation_rate"),
             incumbent_diagnostic_status=v2_meta.get("incumbent_diagnostic_status"),
+            incumbent_episode_violation_rates=inc_ep_vrs,
             zero_variance_paired=bool(zero_variance_paired),
         )
 
@@ -8725,6 +9124,234 @@ class Evolution:
             "candidate_episode_mean": round(float(cand_ep_mean), 6) if cand_ep_mean is not None else None,
             "non_degrading_vs_template": bool(non_degrading_vs_tpl),
             **({"incumbent_spike_exempt_tasks": sorted(regressed_tids)} if regressed_tids else {}),
+        }
+
+    def _check_deterministic_template_beats_seed_agent(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        candidate: Mapping[str, Any],
+        entries: Sequence[dict[str, Any]],
+        stochastic_decision: Mapping[str, Any],
+        snapshot: Snapshot,
+        plan_id: str,
+        *,
+        confidence: float,
+        n_candidates: int | None = None,
+        incumbent_entries_by_task: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+        incumbent_is_naive_template: bool = True,
+    ) -> dict[str, Any] | None:
+        """Principled cold-start ``seed`` escape: compare ``cand_tpl`` directly against ``seed``'s stochastic
+        agent rollouts via official paired ``compare_suite`` (NEVER against naive ``seed_tpl = 0.0``).
+
+        Requires ALL hard gates passed (probes, active-control, ``0%`` diagnostic violations, zero credible
+        task regressions), non-degradation under candidate agent rollouts, and strict statistical superiority
+        of the deterministic candidate template alone over ``seed``'s stochastic agent pool at FWER-controlled
+        ``confidence`` (preserving ``INV-8`` null FWER <= 0.05 and ``INV-3`` affine/scale invariance).
+        """
+
+        if not incumbent_is_naive_template or not _is_fast_track_eligible_candidate(candidate):
+            return None
+        orig_reason = str(stochastic_decision.get("reason") or "")
+        if orig_reason not in ("interval_crosses_zero", "below_practical_delta"):
+            return None
+        if (
+            stochastic_decision.get("probe_failures")
+            or stochastic_decision.get("diagnostic_violations")
+            or stochastic_decision.get("diagnostic_errors")
+        ):
+            return None
+        stoch_tasks = [t for t in (stochastic_decision.get("tasks") or ()) if isinstance(t, Mapping)]
+        if not stoch_tasks:
+            return None
+        if any(
+            str(t.get("reason") or "") == "nonfinite_score" or not bool(t.get("passed", True))
+            for t in stoch_tasks
+        ):
+            return None
+        # Require strictly 0% diagnostic violations on candidate stochastic rollouts whenever reported
+        for t in stoch_tasks:
+            d_vr = finite_float(t.get("diagnostic_violation_rate"))
+            if d_vr is not None and d_vr > 1e-9:
+                return None
+        stoch_delta = finite_float(stochastic_decision.get("delta"))
+        stoch_iv = stochastic_decision.get("interval")
+        stoch_ci_hi = (
+            finite_float(stoch_iv[1])
+            if isinstance(stoch_iv, (list, tuple)) and len(stoch_iv) >= 2
+            else None
+        )
+        if stoch_delta is None or stoch_delta <= 0.0 or (stoch_ci_hi is not None and stoch_ci_hi <= 0.0):
+            return None
+        cand_name = str(candidate.get("name") or "")
+        cand_harness = candidate.get("harness")
+        if not cand_name or cand_harness is None or not self.tasks:
+            return None
+
+        # Gather seed's stochastic agent episodes per task (the exact baseline pool, NEVER naive seed_tpl=0.0)
+        seed_by_task: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(incumbent_entries_by_task, Mapping):
+            for task in self.tasks:
+                t_eps = [dict(e) for e in incumbent_entries_by_task.get(task.id, ()) if usable(e)]
+                if t_eps:
+                    seed_by_task[task.id] = t_eps
+        else:
+            for e in entries:
+                if e.get("role") == "incumbent" and e.get("harness") == incumbent.digest and usable(e):
+                    tid = str(e.get("task") or "")
+                    if tid:
+                        seed_by_task.setdefault(tid, []).append(dict(e))
+        if any(task.id not in seed_by_task or not seed_by_task[task.id] for task in self.tasks):
+            return None
+
+        # Gather deterministic candidate template evaluations per task (reuse scored_start if present;
+        # fast-track only missing candidate tasks; NEVER evaluate naive seed template)
+        cand_tpl_entries: dict[str, dict[str, Any]] = {}
+        for e in entries:
+            if (
+                usable(e)
+                and bool(e.get("scored_start"))
+                and e.get("role") == "candidate"
+                and e.get("candidate") == cand_name
+            ):
+                tid = str(e.get("task") or "")
+                if tid and tid not in cand_tpl_entries:
+                    cand_tpl_entries[tid] = dict(e)
+
+        missing_cand_tasks = [t for t in self.tasks if t.id not in cand_tpl_entries]
+        if missing_cand_tasks:
+            esc_plan_id = digest({"schema": "ecogym.seed-escape/1", "plan": plan_id, "cand": cand_name})
+            try:
+                ft_cand = self._fast_track_templates(
+                    run_id,
+                    generation,
+                    [(cand_harness, "candidate", cand_name)],
+                    snapshot,
+                    f"{esc_plan_id}-c",
+                    tasks=missing_cand_tasks,
+                    notify=False,
+                )
+                for e in ft_cand:
+                    tid = str(e.get("task") or "")
+                    if tid and usable(e) and tid not in cand_tpl_entries:
+                        cand_tpl_entries[tid] = dict(e)
+            except Cancelled:
+                raise
+            except Exception:
+                return None
+
+        if any(t.id not in cand_tpl_entries for t in self.tasks):
+            return None
+
+        all_seed_entries = [e for task in self.tasks for e in seed_by_task[task.id]]
+        esc_all_entries = [*cand_tpl_entries.values(), *all_seed_entries]
+        esc_probe_cache = self._prefetch_round_v2_metadata(
+            run_id, generation, [dict(candidate)], esc_all_entries, incumbent_harness=incumbent
+        )
+        escape_pairs: list[TaskPair] = []
+        cand_tpl_scores: list[float] = []
+        seed_agent_scores: list[float] = []
+        for task in self.tasks:
+            c_ent = cand_tpl_entries[task.id]
+            s_ents = seed_by_task[task.id]
+            try:
+                c_eval = self._evaluation(c_ent)
+                s_evals = tuple(self._evaluation(se) for se in s_ents)
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+            c_sc = finite_float(c_ent.get("score"))
+            if c_sc is None:
+                c_sc = finite_float(c_eval.score())
+            s_scs = [
+                sv
+                for se, sev in zip(s_ents, s_evals, strict=True)
+                if (sv := finite_float(se.get("score")) or finite_float(sev.score())) is not None
+            ]
+            if c_sc is None or len(s_scs) != len(s_evals):
+                return None
+            cand_tpl_scores.append(float(c_sc))
+            seed_agent_scores.append(sum(s_scs) / len(s_scs))
+            v2_meta = self._task_pair_v2_metadata(
+                task,
+                [c_ent],
+                (c_eval,),
+                cand_harness,
+                run_id=run_id,
+                generation=generation,
+                incumbent_entries=s_ents,
+                shared_probe_cache=esc_probe_cache,
+            )
+            tpl_d_vr = finite_float(v2_meta.get("diagnostic_violation_rate"))
+            if tpl_d_vr is not None and tpl_d_vr > 1e-9:
+                return None
+            escape_pairs.append(self._build_task_pair(task, (c_eval,), s_evals, v2_meta))
+
+        cand_tpl_mean = sum(cand_tpl_scores) / len(cand_tpl_scores)
+        seed_agent_mean = sum(seed_agent_scores) / len(seed_agent_scores)
+        if not (cand_tpl_mean > seed_agent_mean):
+            return None
+
+        raw_md = getattr(getattr(self, "suite", None), "gates", None)
+        md_val = finite_float(getattr(raw_md, "min_delta", None))
+        eff_min_delta = md_val if (md_val is not None and md_val > 0.0) else AUTO_FAST_TRACK_DEFAULT_MIN_DELTA
+        cand_ep_scores = [
+            val for t in stoch_tasks if (val := finite_float(t.get("candidate"))) is not None
+        ]
+        cand_ep_mean = (sum(cand_ep_scores) / len(cand_ep_scores)) if cand_ep_scores else None
+        non_degrading_vs_tpl = bool(
+            cand_ep_mean is not None and cand_ep_mean >= cand_tpl_mean - 0.5 * eff_min_delta - 1e-9
+        )
+        if not non_degrading_vs_tpl:
+            return None
+
+        esc_task_groups = {t.id: t.dataset for t in self.tasks if getattr(t, "dataset", "")}
+        esc_grp_probe_counts = self._pair_group_probe_counts(
+            escape_pairs,
+            incumbent_entries_by_task=seed_by_task,
+            task_groups=esc_task_groups,
+        )
+        esc_decision = compare_suite(
+            escape_pairs,
+            self.suite.gates,
+            {
+                "run": run_id,
+                "generation": generation,
+                "candidate": cand_name,
+                "seed_escape": "cand_tpl_vs_seed_agent",
+            },
+            confidence=confidence,
+            n_candidates=n_candidates,
+            deterministic=False,
+            candidate_is_deterministic=True,
+            incumbent_is_naive_template=True,
+            candidate_is_template_only=True,
+            group_probe_counts=esc_grp_probe_counts or None,
+            allow_pareto=False,
+        )
+        strict_beats_seed = bool(
+            esc_decision.adopted
+            and esc_decision.reason == "improved"
+            and esc_decision.interval[0] > 0.0
+            and esc_decision.delta > float(self.suite.gates.min_delta)
+            and not esc_decision.probe_failures
+            and not esc_decision.diagnostic_violations
+            and not esc_decision.diagnostic_errors
+            and all(t.passed for t in esc_decision.tasks)
+        )
+        return {
+            "mode": "deterministic_template_beats_seed_agent",
+            "passed": bool(strict_beats_seed and non_degrading_vs_tpl),
+            "adopted": bool(esc_decision.adopted),
+            "reason": str(esc_decision.reason),
+            "delta": round(float(esc_decision.delta), 6),
+            "interval": [round(float(esc_decision.interval[0]), 6), round(float(esc_decision.interval[1]), 6)],
+            "confidence": round(float(confidence), 6),
+            "basis": str(esc_decision.basis),
+            "candidate_template_mean": round(float(cand_tpl_mean), 6),
+            "seed_agent_mean": round(float(seed_agent_mean), 6),
+            "candidate_episode_mean": round(float(cand_ep_mean), 6) if cand_ep_mean is not None else None,
+            "non_degrading_vs_template": bool(non_degrading_vs_tpl),
         }
 
     def _gen0_bootstrap_baseline(self, view: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -10648,11 +11275,25 @@ class Evolution:
                         if pair_det
                         else self._count_active_predictor_modules_added(incumbent, candidate.get("harness"))
                     )
+                    # Ex-ante Bonferroni alpha split for naive-seed rounds eligible for deterministic
+                    # template-vs-seed-agent escape (guarantees joint union FWER <= 1 - gates.confidence).
+                    seed_escape_eligible = bool(
+                        inc_is_naive_round
+                        and not fast_tracked
+                        and not pair_det
+                        and not is_ft_companion
+                        and cand_is_tpl_only
+                    )
+                    if seed_escape_eligible:
+                        primary_conf_c, seed_escape_conf_c = seed_escape_confidence_split(confidence)
+                    else:
+                        primary_conf_c, seed_escape_conf_c = confidence, confidence
                     decision = compare_suite(
                         pairs,
                         self.suite.gates,
                         {"run": run_id, "generation": generation, "candidate": candidate["name"]},
-                        confidence=confidence,
+                        confidence=primary_conf_c,
+                        n_candidates=len(candidates),
                         incumbent_is_naive_template=inc_is_naive_round,
                         incumbent_template_probes=inc_tpl_probes_round or None,
                         candidate_is_template_only=cand_is_tpl_only,
@@ -10712,26 +11353,50 @@ class Evolution:
                         and not pair_det
                         and _is_fast_track_eligible_candidate(candidate)
                     ):
-                        det_sym = self._check_deterministic_template_nondegrading_superiority(
-                            run_id,
-                            generation,
-                            incumbent,
-                            candidate,
-                            entries,
-                            decision,
-                            snapshot,
-                            plan["id"],
-                            confidence=confidence,
-                            incumbent_is_naive_template=inc_is_naive_round,
-                        )
-                        if det_sym is not None:
-                            decision["deterministic_template_check"] = det_sym
-                            if det_sym.get("passed"):
-                                decision["stochastic_reason"] = decision.get("reason")
-                                decision["adopted"] = True
-                                decision["reason"] = "deterministic_template_superior_nondegrading"
-                                decision["deterministic_template_delta"] = det_sym["delta"]
-                                decision["deterministic_template_interval"] = list(det_sym["interval"])
+                        if inc_is_naive_round:
+                            seed_esc = self._check_deterministic_template_beats_seed_agent(
+                                run_id,
+                                generation,
+                                incumbent,
+                                candidate,
+                                entries,
+                                decision,
+                                snapshot,
+                                plan["id"],
+                                confidence=seed_escape_conf_c,
+                                n_candidates=len(candidates),
+                                incumbent_entries_by_task=theirs_by_task_cand,
+                                incumbent_is_naive_template=True,
+                            )
+                            if seed_esc is not None:
+                                decision["deterministic_template_check"] = seed_esc
+                                if seed_esc.get("passed"):
+                                    decision["stochastic_reason"] = decision.get("reason")
+                                    decision["adopted"] = True
+                                    decision["reason"] = "deterministic_template_beats_seed_agent"
+                                    decision["deterministic_template_delta"] = seed_esc["delta"]
+                                    decision["deterministic_template_interval"] = list(seed_esc["interval"])
+                        else:
+                            det_sym = self._check_deterministic_template_nondegrading_superiority(
+                                run_id,
+                                generation,
+                                incumbent,
+                                candidate,
+                                entries,
+                                decision,
+                                snapshot,
+                                plan["id"],
+                                confidence=confidence,
+                                incumbent_is_naive_template=inc_is_naive_round,
+                            )
+                            if det_sym is not None:
+                                decision["deterministic_template_check"] = det_sym
+                                if det_sym.get("passed"):
+                                    decision["stochastic_reason"] = decision.get("reason")
+                                    decision["adopted"] = True
+                                    decision["reason"] = "deterministic_template_superior_nondegrading"
+                                    decision["deterministic_template_delta"] = det_sym["delta"]
+                                    decision["deterministic_template_interval"] = list(det_sym["interval"])
                 else:
                     reason = "pruned_after_replicate_0" if pruned else "missing_tasks:" + ",".join(blocking_missing)
                     decision = {"adopted": False, "reason": reason, "delta": None,
@@ -19094,6 +19759,7 @@ def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, 
 
 
 __all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",
-           "claim_resume", "compute_holdout_verify_reserve_seconds", "estimate_upcoming_round_seconds", "finish_run",
-           "measured_sources", "orchestration_sources", "owner", "parse_model_ring", "resolve_holdout_target_repeats",
-           "result_of", "run_models", "spent_by", "stale", "usable"]
+           "claim_resume", "classify_gpu_tier", "compute_holdout_verify_reserve_seconds", "detect_runtime_hardware",
+           "estimate_upcoming_round_seconds", "finish_run", "measured_sources", "orchestration_sources", "owner",
+           "parse_model_ring", "recommend_hardware_concurrency", "resolve_holdout_target_repeats", "result_of",
+           "run_models", "seed_escape_confidence_split", "spent_by", "stale", "usable"]

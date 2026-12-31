@@ -75,6 +75,7 @@ from .gates import (
     evaluate_pareto_modularize,
     evaluate_pareto_speedup,
     evaluate_protocol_feasibility,
+    filter_clean_incumbent_indices,
     lexicographic_dominates_infeasible,
 )
 from .harness import Evaluation
@@ -122,6 +123,7 @@ class TaskPair:
     incumbent_active_control_pass_rate: float | None = None
     incumbent_diagnostic_violation_rate: float | None = None
     incumbent_diagnostic_status: str | None = None
+    incumbent_episode_violation_rates: tuple[float | None, ...] = ()
     zero_variance_paired: bool = False  # exact reused incumbent episodes on behaviorally-unchanged task (delta == 0.0)
 
 
@@ -1317,6 +1319,7 @@ def _pair_step_unit(pair: TaskPair) -> str:
 
 def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                   confidence: float | None = None, deterministic: bool = False,
+                  candidate_is_deterministic: bool = False,
                   n_candidates: int | None = None,
                   incumbent_is_naive_template: bool = False,
                   incumbent_template_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
@@ -1357,17 +1360,19 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     active_indices = [idx for idx, is_zvp in enumerate(zvp_flags) if not is_zvp]
     n_active = len(active_indices)
     df_rep = sum(
-        max(0, len(pairs[idx].candidate) - 1) + max(0, len(pairs[idx].incumbent) - 1)
+        (0 if candidate_is_deterministic else max(0, len(pairs[idx].candidate) - 1))
+        + max(0, len(pairs[idx].incumbent) - 1)
         for idx in active_indices
     )
+    cand_min_reps = 1 if candidate_is_deterministic else VETO_REPLICATES
     has_replicated_pairs = bool(n_active >= 1) and all(
-        len(pairs[idx].candidate) >= VETO_REPLICATES and len(pairs[idx].incumbent) >= VETO_REPLICATES
+        len(pairs[idx].candidate) >= cand_min_reps and len(pairs[idx].incumbent) >= VETO_REPLICATES
         for idx in active_indices
     )
     under_rep_active = sum(
         1
         for idx in active_indices
-        if min(len(pairs[idx].candidate), len(pairs[idx].incumbent)) < VETO_REPLICATES
+        if len(pairs[idx].candidate) < cand_min_reps or len(pairs[idx].incumbent) < VETO_REPLICATES
     )
     max_under_rep_allowed = max(1, n_active // 4) if n_active >= 3 else 0
     has_stratified_replication = bool(
@@ -1526,7 +1531,11 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             vc_b = 0.0
             vi_b = 0.0
             inv_n2 = 1.0 / float(n_tasks * n_tasks)
-            if len(cand_scores) >= 2 and all(math.isfinite(x) for x in cand_scores):
+            if (
+                not candidate_is_deterministic
+                and len(cand_scores) >= 2
+                and all(math.isfinite(x) for x in cand_scores)
+            ):
                 sc_var = float(np.var(cand_scores, ddof=1))
                 obs_cand_vars.append(sc_var)
                 vc_t = sc_var / len(cand_scores)
@@ -1538,7 +1547,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 group_rep_arms.setdefault(grp_key, []).append((vc_t, vc_b, len(cand_scores) - 1))
                 c_arr = np.asarray(cand_scores, dtype=float)
                 v_rep_res += (np.var(c_arr[picks_c], axis=1, ddof=1) / float(len(cand_scores))) * inv_n2
-            elif not deterministic:
+            elif not deterministic and not candidate_is_deterministic:
                 missing_cand_rep_arms += 1
             if len(inc_scores) >= 2 and all(math.isfinite(x) for x in inc_scores):
                 si_var = float(np.var(inc_scores, ddof=1))
@@ -1593,7 +1602,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 )
                 task_prepivot_meta.append({
                     "replicated": bool(
-                        len(pair.candidate) >= VETO_REPLICATES and len(pair.incumbent) >= VETO_REPLICATES
+                        len(pair.candidate) >= cand_min_reps and len(pair.incumbent) >= VETO_REPLICATES
                     ),
                     "v_true": v_true_t,
                     "v_boot": v_boot_t,
@@ -1609,13 +1618,88 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 })
             delta = point_c - point_i
             group_gains.setdefault(grp_key, []).append(delta)
+            d_rate_chk = (
+                float(pair.diagnostic_violation_rate)
+                if isinstance(pair.diagnostic_violation_rate, (int, float))
+                and not isinstance(pair.diagnostic_violation_rate, bool)
+                and math.isfinite(float(pair.diagnostic_violation_rate))
+                else None
+            )
+            d_status_chk = str(pair.diagnostic_status).strip().lower() if pair.diagnostic_status else None
+            inc_d_rate_chk = (
+                float(pair.incumbent_diagnostic_violation_rate)
+                if isinstance(pair.incumbent_diagnostic_violation_rate, (int, float))
+                and not isinstance(pair.incumbent_diagnostic_violation_rate, bool)
+                and math.isfinite(float(pair.incumbent_diagnostic_violation_rate))
+                else None
+            )
             if not (math.isfinite(point_c) and math.isfinite(point_i) and math.isfinite(delta)):
                 passed, reason = False, "nonfinite_score"
             elif high < 0.0 and -delta > gates.task_cap:
                 # one run per side: the interval holds day-block noise only, not the agent's run-to-run spread. A
                 # deterministic comparison has no such spread, so its single judgment confirms the loss
-                confirmed = deterministic or min(len(pair.candidate), len(pair.incumbent)) >= VETO_REPLICATES
-                passed, reason = (False, "credible_regression") if confirmed else (True, "unconfirmed_regression")
+                confirmed = (
+                    deterministic
+                    or (candidate_is_deterministic and len(pair.incumbent) >= VETO_REPLICATES)
+                    or min(len(pair.candidate), len(pair.incumbent)) >= VETO_REPLICATES
+                )
+                if not confirmed:
+                    passed, reason = True, "unconfirmed_regression"
+                else:
+                    # Feasibility-first lexicographic task_cap guard (matching V35): when the candidate has 0.0
+                    # diagnostic violations on this task while one or more incumbent episodes violated
+                    # diagnostics (violation_rate > 0), exclude those violated incumbent episodes from this
+                    # task's task_cap upper-bound baseline while keeping main suite delta/CI untouched.
+                    clean_inc_idx, viol_inc_idx = filter_clean_incumbent_indices(
+                        d_rate_chk,
+                        d_status_chk,
+                        pair.incumbent_episode_violation_rates,
+                        incumbent_aggregate_violation_rate=inc_d_rate_chk,
+                        n_incumbent=len(pair.incumbent),
+                    )
+                    if viol_inc_idx:
+                        if not clean_inc_idx:
+                            passed, reason = True, "incumbent_violated_task_cap_exempt"
+                        else:
+                            clean_confirmed = (
+                                deterministic
+                                or (candidate_is_deterministic and len(clean_inc_idx) >= VETO_REPLICATES)
+                                or min(len(pair.candidate), len(clean_inc_idx)) >= VETO_REPLICATES
+                            )
+                            if not clean_confirmed:
+                                passed, reason = True, "unconfirmed_feasible_regression"
+                            else:
+                                clean_rng = np.random.default_rng(
+                                    int(
+                                        digest({
+                                            "schema": "ecogym.suite-clean-taskcap/1",
+                                            "seed": seed,
+                                            "task": pair.task,
+                                        })[:16],
+                                        16,
+                                    )
+                                )
+                                clean_inc_arr = incumbent[list(clean_inc_idx), :]
+                                clean_picks_i = clean_rng.integers(
+                                    0, clean_inc_arr.shape[0], size=(resamples, clean_inc_arr.shape[0])
+                                )
+                                clean_gain = (
+                                    candidate[picks_c, columns].mean(axis=1)
+                                    - clean_inc_arr[clean_picks_i, columns].mean(axis=1)
+                                )
+                                clean_high = percentile(np.sort(clean_gain), 1.0 - task_tail)
+                                clean_point_i = float(np.mean([inc_scores[j] for j in clean_inc_idx]))
+                                clean_delta = point_c - clean_point_i
+                                if (
+                                    math.isfinite(clean_delta)
+                                    and clean_high < 0.0
+                                    and -clean_delta > gates.task_cap
+                                ):
+                                    passed, reason = False, "credible_regression"
+                                else:
+                                    passed, reason = True, "incumbent_violated_task_cap_exempt"
+                    else:
+                        passed, reason = False, "credible_regression"
             else:
                 passed, reason = True, "better" if delta > 0 else "within_uncertainty"
         failed_probes = tuple(str(name) for name in pair.failed_probes if str(name))
@@ -1997,10 +2081,15 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                     regressed_groups.append(grp)
         uncapped_task_losses = [
             verdict.task for verdict in verdicts
-            if math.isfinite(verdict.delta)
+            if not verdict.passed
+            and math.isfinite(verdict.delta)
             and -verdict.delta > gates.task_cap
             and verdict.interval[1] < 0.0
-            and (deterministic or min(verdict.replicates) >= VETO_REPLICATES)
+            and (
+                deterministic
+                or (candidate_is_deterministic and verdict.replicates[1] >= VETO_REPLICATES)
+                or min(verdict.replicates) >= VETO_REPLICATES
+            )
         ]
     stratified_safety_ok = (basis != "stratified_bootstrap") or (
         not uncapped_task_losses and not regressed_groups
