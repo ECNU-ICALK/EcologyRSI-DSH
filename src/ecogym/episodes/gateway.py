@@ -1338,9 +1338,104 @@ _READ_ONLY_TOOL_NAMES = frozenset({"read", "read_file", "view_file", "cat", "lis
 _EDIT_TOOLS = frozenset({
     "write", "edit", "write_file", "edit_file", "create_file", "patch", "apply_patch",
 })
-_WRITE_OR_PROGRESS_TOOLS = _EDIT_TOOLS | frozenset({
-    "submit", "evaluate_local", "note", "ask_expert", "keep_start",
+_EVAL_MILESTONE_TOOLS = frozenset({
+    "evaluate_local",
+    "submit",
+    "keep_start",
+    "check_candidate",
+    "screen_templates",
+    "train_standalone_model",
+    "probe_pretrained_model",
+    "dry_run_custom_trainer",
 })
+_MCP_PROGRESS_TOOLS = _EVAL_MILESTONE_TOOLS | frozenset({
+    "scaffold_module",
+    "reset_candidate",
+    "install_model_package",
+    "download_model_weights",
+    "probe_method",
+    "record_method",
+    "run_module",
+})
+_EVOLVER_SESSION_TOOL_MARKERS = frozenset({
+    "check_candidate",
+    "screen_templates",
+    "scaffold_module",
+    "reset_candidate",
+    "train_standalone_model",
+    "probe_pretrained_model",
+    "dry_run_custom_trainer",
+})
+_WRITE_OR_PROGRESS_TOOLS = _EDIT_TOOLS | _MCP_PROGRESS_TOOLS | frozenset({"note", "ask_expert"})
+ZERO_PROGRESS_SHELL_WARN_TURNS = 30
+ZERO_PROGRESS_SHELL_HARD_WARN_TURNS = 45
+ZERO_PROGRESS_SHELL_ABORT_TURNS = 60
+POST_EVAL_SHELL_ABORT_TURNS = 120
+_SCRATCH_PATH_SUFFIXES = (".log", ".tmp", ".out", ".err", ".bak")
+_EPISODE_CODE_PATH_MARKERS = (
+    "predictor.py",
+    "submission/",
+    "modules/",
+    "template/",
+    "ecotk/",
+    "hooks/",
+)
+_EVOLVER_CODE_PATH_MARKERS = (
+    *_EPISODE_CODE_PATH_MARKERS,
+    "candidates/",
+    "proposals/",
+    "memory/",
+    "agents.md",
+    "harness.toml",
+)
+
+
+def _extract_edit_path(raw_args: str) -> str:
+    if not raw_args:
+        return ""
+    try:
+        parsed = json.loads(raw_args)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    for key in ("path", "file_path", "filePath", "filename", "file", "target_file", "TargetFile", "Path"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _is_scratch_path(norm_path: str) -> bool:
+    if not norm_path:
+        return False
+    stripped = norm_path.lstrip("./")
+    return bool(
+        norm_path.startswith("/tmp/")
+        or stripped.startswith("tmp/")
+        or "/tmp/" in norm_path
+        or norm_path.endswith(_SCRATCH_PATH_SUFFIXES)
+    )
+
+
+def _is_code_progress_edit(short_name: str, raw_args: str, *, is_evolver: bool = False) -> bool:
+    """Return True when an edit/write tool call modifies real workspace code rather than throwaway scratch."""
+
+    if short_name not in _EDIT_TOOLS:
+        return False
+    raw_path = _extract_edit_path(raw_args)
+    markers = _EVOLVER_CODE_PATH_MARKERS if is_evolver else _EPISODE_CODE_PATH_MARKERS
+    if raw_path:
+        norm = raw_path.replace("\\", "/").strip().lower()
+        if _is_scratch_path(norm):
+            return False
+        if any(m in norm for m in markers):
+            return True
+        return bool(is_evolver and (norm.endswith(".py") or norm.endswith(".toml")))
+    if short_name in ("patch", "apply_patch") and raw_args:
+        low = raw_args.replace("\\", "/").lower()
+        return any(m in low for m in markers)
+    return False
 _TOOL_ERROR_PREFIX_RE = re.compile(
     r"^\s*(?:tool\s+result\s*\([^)]*\)\s*:?\s*)?"
     r"(?:\[?\s*error\s*\]?\s*:|toolerror\s*:|tool\s+error\s*:|failed\s*:|"
@@ -1952,6 +2047,12 @@ class _ToolLoopBreaker:
         poll_turn_threshold: int = 8,
         error_repeat_threshold: int = 3,
         edit_oscillation_cycles: int = 3,
+        zero_progress_shell_warn_turns: int = ZERO_PROGRESS_SHELL_WARN_TURNS,
+        zero_progress_shell_hard_warn_turns: int = ZERO_PROGRESS_SHELL_HARD_WARN_TURNS,
+        zero_progress_shell_abort_turns: int = ZERO_PROGRESS_SHELL_ABORT_TURNS,
+        post_eval_shell_abort_turns: int = POST_EVAL_SHELL_ABORT_TURNS,
+        eval_progress_callback: Callable[[], bool] | None = None,
+        session_kind: str = "auto",
     ) -> None:
         self.repeat_threshold = max(3, int(repeat_threshold))
         self.noop_threshold = max(2, int(noop_threshold))
@@ -1959,6 +2060,23 @@ class _ToolLoopBreaker:
         self.poll_turn_threshold = max(3, int(poll_turn_threshold))
         self.error_repeat_threshold = max(2, int(error_repeat_threshold))
         self.edit_oscillation_cycles = max(2, int(edit_oscillation_cycles))
+        self.zero_progress_shell_abort_turns = max(3, int(zero_progress_shell_abort_turns))
+        self.post_eval_shell_abort_turns = max(
+            self.zero_progress_shell_abort_turns, int(post_eval_shell_abort_turns)
+        )
+        self.zero_progress_shell_warn_turns = max(
+            1, min(int(zero_progress_shell_warn_turns), self.zero_progress_shell_abort_turns - 1)
+        )
+        self.zero_progress_shell_hard_warn_turns = max(
+            self.zero_progress_shell_warn_turns,
+            min(int(zero_progress_shell_hard_warn_turns), self.zero_progress_shell_abort_turns - 1),
+        )
+        self._eval_progress_callback: Callable[[], bool] | None = eval_progress_callback
+        self._session_kind: str = str(session_kind or "auto").strip().lower()
+        self._is_evolver_session: bool = self._session_kind == "evolver"
+        self._has_eval_progress: bool = False
+        self._turns_since_progress: int = 0
+        self._shell_warn_level: int = 0
         self._history: collections.deque[tuple[str, bool, bool]] = collections.deque(
             maxlen=max(self.repeat_threshold, self.poll_turn_threshold, 16)
         )
@@ -1982,7 +2100,87 @@ class _ToolLoopBreaker:
         self._reset_poll()
         self._reset_error()
         self._reset_noop_hint()
+        self._reset_shell_progress_streak()
         self._edit_osc_hint_emitted = False
+
+    def _reset_shell_progress_streak(self) -> None:
+        self._turns_since_progress = 0
+        self._shell_warn_level = 0
+        if self._pending_hint_kind in ("zero_progress_shell_warn", "zero_progress_shell_hard_warn"):
+            self._pending_hint = None
+            self._pending_hint_kind = ""
+
+    @property
+    def turns_since_progress(self) -> int:
+        return self._turns_since_progress
+
+    def set_eval_progress_callback(
+        self,
+        callback: Callable[[], bool] | None,
+        *,
+        session_kind: str | None = None,
+    ) -> None:
+        self._eval_progress_callback = callback
+        if session_kind is not None:
+            self._session_kind = str(session_kind or "auto").strip().lower()
+            if self._session_kind == "evolver":
+                self._is_evolver_session = True
+            elif self._session_kind == "episode":
+                self._is_evolver_session = False
+
+    def _effective_shell_budget(self) -> tuple[int, int, int]:
+        cb_has_eval = False
+        cb = self._eval_progress_callback
+        if callable(cb):
+            with contextlib.suppress(Exception):
+                cb_has_eval = bool(cb())
+        elevated = bool(self._is_evolver_session or self._has_eval_progress or cb_has_eval)
+        if elevated:
+            abort_n = self.post_eval_shell_abort_turns
+            if abort_n <= self.zero_progress_shell_abort_turns:
+                return (
+                    self.zero_progress_shell_warn_turns,
+                    self.zero_progress_shell_hard_warn_turns,
+                    abort_n,
+                )
+            warn_n = max(self.zero_progress_shell_warn_turns, min(abort_n - 2, round(abort_n * 0.5)))
+            hard_n = max(warn_n + 1, min(abort_n - 1, round(abort_n * 0.75)))
+            return warn_n, hard_n, abort_n
+        return (
+            self.zero_progress_shell_warn_turns,
+            self.zero_progress_shell_hard_warn_turns,
+            self.zero_progress_shell_abort_turns,
+        )
+
+    def _maybe_schedule_shell_budget_hint(self, warn_n: int, hard_n: int, abort_n: int) -> None:
+        # Never overwrite a higher-priority hard error / error / poll / repeat / edit_osc notice.
+        if self._pending_hint_kind in ("noop_hard_error", "error", "poll", "repeat", "edit_osc"):
+            return
+        n = self._turns_since_progress
+        remaining = max(1, abort_n - n)
+        action_guide = (
+            "edit candidate/module code and run mcp__ecogym__check_candidate or mcp__ecogym__screen_templates"
+            if self._is_evolver_session
+            else "apply your best change to submission/predictor.py and run mcp__ecogym__evaluate_local "
+            "(or mcp__ecogym__submit / mcp__ecogym__keep_start)"
+        )
+        if n >= hard_n and self._shell_warn_level < 2:
+            self._shell_warn_level = 2
+            self._pending_hint = (
+                f"WARNING [zero_progress_shell_loop] [ecogym notice]: You have executed {n} consecutive "
+                f"shell-only turns without any evaluation, submission, or code-edit progress "
+                f"(abort limit: {abort_n}; {remaining} shell turns left). "
+                f"STOP pure bash iteration immediately — {action_guide}, or this session will be aborted."
+            )
+            self._pending_hint_kind = "zero_progress_shell_hard_warn"
+        elif n >= warn_n and self._shell_warn_level < 1:
+            self._shell_warn_level = 1
+            self._pending_hint = (
+                f"[ecogym notice] You have executed {n} consecutive shell-only turns without any "
+                f"evaluation, submission, or code-edit progress (abort limit: {abort_n}). "
+                f"Wrap up shell inspection soon and {action_guide}."
+            )
+            self._pending_hint_kind = "zero_progress_shell_warn"
 
     @property
     def pending_hint(self) -> str | None:
@@ -2183,6 +2381,13 @@ class _ToolLoopBreaker:
         return None
 
     def observe(self, reply: Any, *, request: Any = None, now: float | None = None) -> str | None:
+        if self._session_kind == "auto" and not self._is_evolver_session and request is not None:
+            for declared in _extract_request_tool_names(request):
+                dec_short = declared.lower().split("__")[-1].split(":")[-1]
+                if dec_short in _EVOLVER_SESSION_TOOL_MARKERS:
+                    self._is_evolver_session = True
+                    break
+
         calls = _extract_reply_tool_calls(reply)
         if not calls:
             self._history.clear()
@@ -2202,6 +2407,9 @@ class _ToolLoopBreaker:
 
         edit_sigs: list[str] = []
         has_milestone = False
+        any_eval_milestone = False
+        any_shell_progress = False
+        has_shell = False
         sigs: list[str] = []
         all_noop = True
         all_poll = True
@@ -2212,11 +2420,37 @@ class _ToolLoopBreaker:
                 edit_sigs.append(self._exact_action_sig(name, raw_args))
             if "submit" in short_name or short_name == "keep_start":
                 has_milestone = True
+            if short_name in _EVAL_MILESTONE_TOOLS or "submit" in short_name or "evaluate" in short_name:
+                any_eval_milestone = True
+                any_shell_progress = True
+            elif short_name in _MCP_PROGRESS_TOOLS or _is_code_progress_edit(
+                short_name, raw_args, is_evolver=self._is_evolver_session
+            ):
+                any_shell_progress = True
+            if short_name in _SHELL_TOOL_NAMES:
+                has_shell = True
             sig, is_noop, is_poll, is_progress = self._normalize_call(name, raw_args)
             sigs.append(sig)
             all_noop = all_noop and is_noop
             all_poll = all_poll and is_poll
             any_progress = any_progress or is_progress
+
+        if any_eval_milestone:
+            self._has_eval_progress = True
+
+        shell_budget_hit: str | None = None
+        shell_budget_tuple: tuple[int, int, int] | None = None
+        if any_shell_progress:
+            self._reset_shell_progress_streak()
+        elif has_shell:
+            self._turns_since_progress += 1
+            warn_n, hard_n, abort_n = self._effective_shell_budget()
+            shell_budget_tuple = (warn_n, hard_n, abort_n)
+            if self._turns_since_progress >= abort_n:
+                shell_budget_hit = (
+                    f"zero_progress_shell_loop ({self._turns_since_progress} consecutive shell-only turns "
+                    f"without evaluation/submission/code progress; cap={abort_n})"
+                )
 
         if has_milestone:
             self._edit_history.clear()
@@ -2235,6 +2469,10 @@ class _ToolLoopBreaker:
             self._history.clear()
             self._reset_poll()
             self._reset_noop_hint()
+            if shell_budget_hit is not None:
+                return shell_budget_hit
+            if shell_budget_tuple is not None:
+                self._maybe_schedule_shell_budget_hint(*shell_budget_tuple)
             return None
 
         # Rule 0b: cumulative consecutive polling bash wall-clock (>= poll_wall_seconds, default 180s)
@@ -2367,6 +2605,12 @@ class _ToolLoopBreaker:
             distinct = set(recent)
             if len(distinct) <= 2:
                 return f"degenerate cyclic tool-call loop ({len(distinct)} repeating signatures over {cycle_win} turns)"
+
+        # Rule 4: exogenous zero-progress non-MCP shell-turn budget (catches slightly varying bash loops).
+        if shell_budget_hit is not None:
+            return shell_budget_hit
+        if shell_budget_tuple is not None:
+            self._maybe_schedule_shell_budget_hint(*shell_budget_tuple)
         return None
 
 
@@ -3051,6 +3295,12 @@ class Gateway:
                  tool_loop_threshold: int = 10, noop_loop_threshold: int = 3,
                  poll_loop_wall_seconds: float = 180.0, poll_loop_turn_threshold: int = 8,
                  error_loop_threshold: int = 3,
+                 zero_progress_shell_warn_turns: int = ZERO_PROGRESS_SHELL_WARN_TURNS,
+                 zero_progress_shell_hard_warn_turns: int = ZERO_PROGRESS_SHELL_HARD_WARN_TURNS,
+                 zero_progress_shell_abort_turns: int = ZERO_PROGRESS_SHELL_ABORT_TURNS,
+                 post_eval_shell_abort_turns: int = POST_EVAL_SHELL_ABORT_TURNS,
+                 eval_progress_callback: Callable[[], bool] | None = None,
+                 session_kind: str = "auto",
                  search_mode: str | None = None,
                  free_search_backends: dict[str, Any] | None = None,
                  require_mcp_tools: bool | None = None,
@@ -3161,6 +3411,12 @@ class Gateway:
             "poll_wall_seconds": poll_loop_wall_seconds,
             "poll_turn_threshold": poll_loop_turn_threshold,
             "error_repeat_threshold": error_loop_threshold,
+            "zero_progress_shell_warn_turns": zero_progress_shell_warn_turns,
+            "zero_progress_shell_hard_warn_turns": zero_progress_shell_hard_warn_turns,
+            "zero_progress_shell_abort_turns": zero_progress_shell_abort_turns,
+            "post_eval_shell_abort_turns": post_eval_shell_abort_turns,
+            "eval_progress_callback": eval_progress_callback,
+            "session_kind": session_kind,
         }
         self._tool_loop_breaker = _ToolLoopBreaker(**self._tool_loop_breaker_kwargs)
         self._main_thread_key: str | None = None
@@ -3985,6 +4241,22 @@ class Gateway:
             )
         return thread_key, breaker, False
 
+    def set_eval_progress_callback(
+        self,
+        callback: Callable[[], bool] | None,
+        *,
+        session_kind: str | None = None,
+    ) -> None:
+        """Bind an exogenous evaluation-progress callback (e.g. ``tools.evaluations > 0``) to loop breakers."""
+
+        with self._lock:
+            self._tool_loop_breaker_kwargs["eval_progress_callback"] = callback
+            if session_kind is not None:
+                self._tool_loop_breaker_kwargs["session_kind"] = str(session_kind or "auto").strip().lower()
+            self._tool_loop_breaker.set_eval_progress_callback(callback, session_kind=session_kind)
+            for br in self._thread_loop_breakers.values():
+                br.set_eval_progress_callback(callback, session_kind=session_kind)
+
     def reset_tool_loop_breakers(self) -> None:
         """Reset all per-thread loop-breaker and SSE repetition-streak state (called between fresh continuations)."""
 
@@ -4704,6 +4976,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         entry["noop_hint_injected"] = pending_hint
                         if pending_kind == "noop_hard_error":
                             entry["noop_hard_error_injected"] = True
+                        elif pending_kind in ("zero_progress_shell_warn", "zero_progress_shell_hard_warn"):
+                            entry["shell_loop_hint_injected"] = pending_hint
                         with gateway._lock:
                             gateway.noop_hints_emitted += 1
                             if pending_kind == "noop_hard_error":
@@ -5567,7 +5841,7 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "COMBINED_
            "MAX_SSE_DEGENERATE_RECOVERY_RETRIES",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
            "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
-           "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
+           "OVERLOAD_STATUSES", "POST_EVAL_SHELL_ABORT_TURNS", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
            "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
            "SLOW_WAIT_COMPENSATION_MAX_SECONDS", "SLOW_WAIT_COMPENSATION_SHARE", "SLOW_WAIT_COMPENSATION_WEIGHT",
            "SSE_KEEPALIVE_INTERVAL", "STALL_ABORT_UNCOMPENSATED_SHARE",
@@ -5588,7 +5862,8 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "COMBINED_
            "UPSTREAM_SLOW_WAIT_DISPATCH_THRESHOLD_SECONDS", "UPSTREAM_SLOW_WAIT_WINDOW_SECONDS",
            "UPSTREAM_TIMEOUT", "UPSTREAM_TRANSIENT_RETRY_BASE_DELAY", "UPSTREAM_TRANSIENT_RETRY_MAX_ATTEMPTS",
            "UPSTREAM_TRANSIENT_RETRY_MAX_DELAY", "UPSTREAM_TRANSIENT_RETRY_STATUSES",
-           "WRAP_UP_GRACE", "AimdConcurrencyController", "Gateway", "GatewayTimeouts",
+           "WRAP_UP_GRACE", "ZERO_PROGRESS_SHELL_ABORT_TURNS", "ZERO_PROGRESS_SHELL_HARD_WARN_TURNS",
+           "ZERO_PROGRESS_SHELL_WARN_TURNS", "AimdConcurrencyController", "Gateway", "GatewayTimeouts",
            "_ThroughputTracker", "_UpstreamLimiter", "_inject_hard_tool_error", "_is_noop_bash",
            "_is_valid_model_reply", "_parse_retry_after",
            "_throughput_tracker_for", "assemble", "effective_dispatch_concurrency", "get_model_health",

@@ -44,7 +44,7 @@ from ..evaluation.bootstrap import iid_counts, moving_counts
 from ..evaluation.gates import CALIBRATED_PROBE_FLOOR, CALIBRATED_PROBE_RATCHET_CAP
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.scoring import BlockSums, cell_objectives, objective
-from ..evaluation.suite import evaluate_probe_gate
+from ..evaluation.suite import evaluate_probe_gate, extract_diagnostic_violation_rate
 from ..harness.modules import (
     RUNTIME_MODULES_PACKAGE,
     ModuleSpec,
@@ -175,7 +175,10 @@ _DEFAULT_JUDGE_PROGRAM = judge_program
 LOCAL_PROBE_MAX_SECONDS = 60.0
 LOCAL_PROBE_MAX_FIT_SECONDS = 150.0  # fallback cap when standalone probe run is invoked without inline fit reuse
 LOCAL_PROBE_MAX_TOTAL_SECONDS = 210.0
+MODE_B_RATCHET_UPGRADE_GRACE_SECONDS = 180.0
 LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS = 15.0
+ERROR_ELIMINATION_SCORE_TOL = 1e-4  # non-inferiority tolerance for strict runtime error elimination tie-break
+ERROR_ELIMINATION_MAX_VIOLATION_RATE = 0.05  # diagnostic violation gate ceiling for error-elimination tie-break
 WALK_FORWARD_PROBE_DROP_CAP = 0.15
 WALK_FORWARD_PROBE_WARN_DROP = 0.05
 _PROBE_SIGN_EPS = 1e-9
@@ -1641,6 +1644,33 @@ def apply_probe_non_regression_guard(
                 "require_probes 门控已拦截本次替换。"
             )
 
+    # Error-elimination tie-breaks (delta ~= 0 robustness fixes) require strictly non-degrading local probes
+    # even when drop <= drop_cap or require_probes=False, so crash fixes never trade away probe compliance.
+    if selection.get("error_elimination_tiebreak") and not probe_failed_gates:
+        err_fix_probe_degraded = bool(
+            has_cand_error
+            or cand_ac_zero_collapse
+            or cand_pr + 1e-9 < start_pr
+            or (
+                start_ac_r is not None
+                and cand_ac_r is not None
+                and cand_ac_r + 1e-9 < start_ac_r
+            )
+            or bool(start_inv["passed_names"] & cand_inv["failed_names"])
+            or (
+                start_inv["pass_rate"] is not None
+                and cand_inv["pass_rate"] is not None
+                and start_inv["pass_rate"] > 0.0
+                and cand_inv["pass_rate"] + 1e-9 < start_inv["pass_rate"]
+            )
+        )
+        if err_fix_probe_degraded:
+            probe_failed_gates.append("probe_regression_error_tiebreak")
+            probe_warns.append(
+                f"运行时错误消除平局打破要求本地探针严格不退步（{start_pr:.1%} -> {cand_pr:.1%}），"
+                "已拦截探针退步的修复候选。"
+            )
+
     if probe_failed_gates:
         all_failed_gates = list(prior_failed_gates)
         for gate_name in probe_failed_gates:
@@ -1931,6 +1961,50 @@ def _assess_pre_fold_degeneracy(
     }
 
 
+def _count_report_errors(report: Mapping[str, Any] | None) -> int:
+    """Count recorded runtime prediction errors on a local judge report or summary."""
+
+    if not isinstance(report, Mapping):
+        return 0
+    raw = report.get("errors")
+    if isinstance(raw, (list, tuple)):
+        return sum(1 for item in raw if item is not None and str(item).strip())
+    if isinstance(raw, str) and raw.strip():
+        return 1
+    raw_cnt = report.get("error_count")
+    if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) and math.isfinite(float(raw_cnt)):
+        return max(0, int(raw_cnt))
+    return 0
+
+
+def _evaluation_coverage(evaluation: Evaluation) -> float:
+    """Return finite prediction coverage on eligible cells of ``evaluation`` in ``[0.0, 1.0]``."""
+
+    cell_elig = getattr(evaluation.stage, "cell_eligible", None)
+    if cell_elig is not None:
+        elig_count = int(np.count_nonzero(cell_elig))
+        if elig_count <= 0:
+            return 0.0
+        return float(np.count_nonzero(np.isfinite(evaluation.predicted) & cell_elig)) / float(elig_count)
+    if evaluation.predicted.size == 0:
+        return 0.0
+    return float(np.isfinite(evaluation.predicted).mean())
+
+
+def _is_probe_timeout_failure(probes: Mapping[str, Any] | None) -> bool:
+    """Return True when a local probe result failed or skipped due to timeout / budget exhaustion."""
+
+    if not isinstance(probes, Mapping):
+        return False
+    status = str(probes.get("status") or "").strip().lower()
+    err = str(probes.get("error") or "").strip().lower()
+    return bool(
+        probes.get("wall_deadline_exceeded")
+        or status in ("timeout", "fit_timeout", "skipped_low_budget")
+        or "timeout" in err
+    )
+
+
 def walk_forward_selection(
     candidate: Evaluation,
     start: Evaluation,
@@ -1949,6 +2023,12 @@ def walk_forward_selection(
     probe_drop_cap: float = WALK_FORWARD_PROBE_DROP_CAP,
     min_probe_pass_rate: float | None = None,
     target_probe_bar: float | None = None,
+    candidate_errors: int | None = None,
+    start_errors: int | None = None,
+    candidate_coverage: float | None = None,
+    candidate_violation_rate: float | None = None,
+    start_violation_rate: float | None = None,
+    max_violation_rate: float | None = None,
     _two_fold_prelim: bool = False,
 ) -> dict[str, Any]:
     """Non-short-circuiting two-fold causal walk-forward selection gated by paired moving-block SE."""
@@ -2279,7 +2359,75 @@ def walk_forward_selection(
     if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h) or not math.isfinite(min_win):
         _add_fail("nonfinite_score")
 
+    # Strict runtime error-elimination tie-break (ONLY active when start_errors > 0 and candidate strictly
+    # reduces runtime prediction errors with full coverage, non-inferior score >= -1e-4, non-degrading
+    # diagnostic violation rate within gate, and non-degrading local probes). NEVER weakens the 0.003
+    # anti-noise threshold when start_errors == 0.
+    eff_cand_cov = (
+        float(candidate_coverage)
+        if (
+            isinstance(candidate_coverage, (int, float))
+            and not isinstance(candidate_coverage, bool)
+            and math.isfinite(float(candidate_coverage))
+        )
+        else _evaluation_coverage(candidate)
+    )
+    eff_max_vr = (
+        float(max_violation_rate)
+        if (
+            isinstance(max_violation_rate, (int, float))
+            and not isinstance(max_violation_rate, bool)
+            and math.isfinite(float(max_violation_rate))
+        )
+        else ERROR_ELIMINATION_MAX_VIOLATION_RATE
+    )
+    cand_vr_ok = True
+    if candidate_violation_rate is not None:
+        if (
+            not isinstance(candidate_violation_rate, (int, float))
+            or isinstance(candidate_violation_rate, bool)
+            or not math.isfinite(float(candidate_violation_rate))
+        ):
+            cand_vr_ok = False
+        else:
+            cand_vr_val = float(candidate_violation_rate)
+            if cand_vr_val > eff_max_vr + 1e-12 or (
+                isinstance(start_violation_rate, (int, float))
+                and not isinstance(start_violation_rate, bool)
+                and math.isfinite(float(start_violation_rate))
+                and cand_vr_val > float(start_violation_rate) + 1e-12
+            ):
+                cand_vr_ok = False
+    probes_non_degrading_for_err_fix = bool(
+        candidate_probes is None
+        or (
+            cand_probe_status_for_pre not in ("error", "skipped_low_budget")
+            and (
+                start_pr_for_pre is None
+                or (cand_pr_for_pre is not None and cand_pr_for_pre + 1e-9 >= start_pr_for_pre)
+            )
+            and (
+                start_ac_r is None
+                or (cand_ac_r is not None and cand_ac_r + 1e-9 >= start_ac_r)
+            )
+            and not inv_regressed_for_fix
+        )
+    )
+    error_elimination_eligible = bool(
+        isinstance(start_errors, int)
+        and not isinstance(start_errors, bool)
+        and start_errors > 0
+        and isinstance(candidate_errors, int)
+        and not isinstance(candidate_errors, bool)
+        and 0 <= candidate_errors < start_errors
+        and math.isfinite(eff_cand_cov)
+        and eff_cand_cov >= 1.0 - 1e-12
+        and cand_vr_ok
+        and probes_non_degrading_for_err_fix
+    )
+
     uq_probe_fix_bypass = False
+    error_elimination_uq_bypass = False
     if math.isfinite(uq_delta):
         if uq_delta + SCORE_TOLERANCE < eff_margin:
             if (
@@ -2294,14 +2442,26 @@ def walk_forward_selection(
                 or (active_control_probe_fix and uq_delta > SCORE_TOLERANCE)
             ):
                 uq_probe_fix_bypass = True
+            elif (
+                error_elimination_eligible
+                and uq_delta + SCORE_TOLERANCE >= -ERROR_ELIMINATION_SCORE_TOL
+            ):
+                error_elimination_uq_bypass = True
             else:
                 _add_fail("overall_gain_below_margin")
         if (
             tighten_strong_template
             and start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
             and uq_delta <= SCORE_TOLERANCE
+            and not error_elimination_uq_bypass
         ):
-            _add_fail("overall_gain_below_margin")
+            if (
+                error_elimination_eligible
+                and uq_delta + SCORE_TOLERANCE >= -ERROR_ELIMINATION_SCORE_TOL
+            ):
+                error_elimination_uq_bypass = True
+            else:
+                _add_fail("overall_gain_below_margin")
 
     has_uq_window_regression = bool(len(win_gains) >= WINDOW_COUNT and window_loss_exceeded)
     if has_uq_window_regression:
@@ -2337,13 +2497,40 @@ def walk_forward_selection(
 
     if not pre_available:
         passed_p1 = len(failed_gates) == 0
+        p1_err_tiebreak = bool(passed_p1 and error_elimination_uq_bypass)
+        p1_reason = (
+            "error_elimination_tiebreak"
+            if p1_err_tiebreak
+            else ("passed_single_fold" if passed_p1 else failed_gates[0])
+        )
         p1_result: dict[str, Any] = {
             **base,
             **horizon_meta,
             "passed": passed_p1,
-            "reason": "passed_single_fold" if passed_p1 else failed_gates[0],
+            "reason": p1_reason,
             "failed_gates": list(failed_gates),
             "walk_forward_score": cand_score,
+            **(
+                {
+                    "error_elimination_tiebreak": True,
+                    "start_errors": int(start_errors or 0),
+                    "candidate_errors": int(candidate_errors or 0),
+                    **(
+                        {"candidate_violation_rate": round(float(candidate_violation_rate), 6)}
+                        if isinstance(candidate_violation_rate, (int, float))
+                        and math.isfinite(float(candidate_violation_rate))
+                        else {}
+                    ),
+                    **(
+                        {"start_violation_rate": round(float(start_violation_rate), 6)}
+                        if isinstance(start_violation_rate, (int, float))
+                        and math.isfinite(float(start_violation_rate))
+                        else {}
+                    ),
+                }
+                if p1_err_tiebreak
+                else {}
+            ),
             **(
                 {
                     "probe_fix_unblocked": True,
@@ -2671,12 +2858,17 @@ def walk_forward_selection(
     if not math.isfinite(pre_delta) or not math.isfinite(min_pre_h) or not math.isfinite(min_wf_h):
         _add_fail("nonfinite_score")
 
+    eff_err_pre_floor = (
+        min(pre_floor, -ERROR_ELIMINATION_SCORE_TOL)
+        if error_elimination_eligible
+        else pre_floor
+    )
     pre_noise_tolerated = bool(
         math.isfinite(pre_delta)
         and pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR
-        and pre_delta + SCORE_TOLERANCE >= pre_floor
+        and pre_delta + SCORE_TOLERANCE >= eff_err_pre_floor
     )
-    if math.isfinite(pre_delta) and pre_delta + SCORE_TOLERANCE < pre_floor:
+    if math.isfinite(pre_delta) and pre_delta + SCORE_TOLERANCE < eff_err_pre_floor:
         _add_fail("pre_fold_regression")
 
     if wf_horizon_exceeded:
@@ -2725,6 +2917,7 @@ def walk_forward_selection(
             }
 
     probe_fix_unblocked = False
+    error_elimination_wf_bypass = False
     active_control_unblocked = bool(
         active_control_probe_fix
         and math.isfinite(uq_delta)
@@ -2756,10 +2949,25 @@ def walk_forward_selection(
             or active_control_unblocked
         ):
             probe_fix_unblocked = True
+        elif (
+            error_elimination_eligible
+            and math.isfinite(uq_delta)
+            and uq_delta + SCORE_TOLERANCE >= -ERROR_ELIMINATION_SCORE_TOL
+            and wf_delta + SCORE_TOLERANCE >= -ERROR_ELIMINATION_SCORE_TOL
+        ):
+            error_elimination_wf_bypass = True
         else:
             _add_fail("walk_forward_gain_below_margin")
 
     passed_all = len(failed_gates) == 0
+    wf_err_tiebreak = bool(
+        passed_all and error_elimination_eligible and (error_elimination_uq_bypass or error_elimination_wf_bypass)
+    )
+    wf_reason = (
+        "error_elimination_tiebreak"
+        if wf_err_tiebreak
+        else ("passed" if passed_all else failed_gates[0])
+    )
     enriched: dict[str, Any] = {
         **base,
         "effective_mean_margin": eff_wf_margin,
@@ -2807,8 +3015,29 @@ def walk_forward_selection(
         **({"se_wf_paired": round(se_wf, 6)} if se_wf is not None else {}),
         **horizon_meta,
         "passed": passed_all,
-        "reason": "passed" if passed_all else failed_gates[0],
+        "reason": wf_reason,
         "failed_gates": list(failed_gates),
+        **(
+            {
+                "error_elimination_tiebreak": True,
+                "start_errors": int(start_errors or 0),
+                "candidate_errors": int(candidate_errors or 0),
+                **(
+                    {"candidate_violation_rate": round(float(candidate_violation_rate), 6)}
+                    if isinstance(candidate_violation_rate, (int, float))
+                    and math.isfinite(float(candidate_violation_rate))
+                    else {}
+                ),
+                **(
+                    {"start_violation_rate": round(float(start_violation_rate), 6)}
+                    if isinstance(start_violation_rate, (int, float))
+                    and math.isfinite(float(start_violation_rate))
+                    else {}
+                ),
+            }
+            if wf_err_tiebreak
+            else {}
+        ),
         **({"warnings": list(selection_warnings)} if selection_warnings else {}),
         **({"pre_noise_tolerated": True} if (passed_all and pre_noise_tolerated) else {}),
         **(
@@ -4377,6 +4606,7 @@ class EpisodeTools:
         self._unique_eval_deltas: list[tuple[str, float]] = []
         self._passing_evals: list[dict[str, Any]] = []
         self._best_passing_eval: dict[str, Any] | None = None
+        self.last_ratchet_upgrade_outcome: str | None = None
         self._model_tool_devices_used: set[str] = set()
         self.model_tool_seconds: float = 0.0
         self.last_se_uq_paired: float | None = None
@@ -4793,6 +5023,7 @@ class EpisodeTools:
                 return None
             self._start_pre_failures = 0
             self.start["pre_evaluation"] = evaluation
+            self.start["pre_errors"] = _count_report_errors(report)
             if self.start_cache is not None and start_digest:
                 self.start_cache.set_pre(self.bench, start_digest, self.limits, evaluation, **ctx_extra)
             return evaluation
@@ -5106,6 +5337,11 @@ class EpisodeTools:
             LOCAL_PROBE_MAX_SECONDS,
             min(LOCAL_PROBE_MAX_TOTAL_SECONDS, desired_fit + 30.0),
         )
+        if ignore_deadline and self.model_context is not None and max_total_seconds is not None:
+            desired_total = max(
+                desired_total,
+                min(LOCAL_PROBE_MAX_TOTAL_SECONDS, max(LOCAL_PROBE_MAX_SECONDS, float(max_total_seconds))),
+            )
         cap_s = desired_total if ignore_deadline else min(desired_total, max(10.0, left - 5.0))
         if max_total_seconds is not None:
             cap_s = min(cap_s, max(10.0, float(max_total_seconds)))
@@ -5287,9 +5523,12 @@ class EpisodeTools:
 
         Returns the upgraded candidate dict when it still passes local selection & probe gates at n=24,
         or ``None`` (fail-closed) if upgraded probes fail, error, or cannot run within bounded grace.
+        Records a structured outcome in ``self.last_ratchet_upgrade_outcome`` (``upgraded``,
+        ``timeout_reverted``, ``probe_failed_reverted``, or ``skipped``).
         """
 
         if not self.require_probes or not getattr(self.bench.task, "probes", None):
+            self.last_ratchet_upgrade_outcome = "skipped"
             return cand
         cur_probes = cand.get("probes") if isinstance(cand.get("probes"), Mapping) else None
         cur_n = _probe_summary_sample_size(
@@ -5298,10 +5537,12 @@ class EpisodeTools:
         )
         cur_tier = str(cand.get("probe_tier") or "")
         if cur_tier != "fast_eval" and cur_n >= LOCAL_SUBMIT_PROBE_SAMPLE_SIZE:
+            self.last_ratchet_upgrade_outcome = "skipped"
             return cand
         digest = str(cand.get("digest") or "")
         raw_program = cand.get("program")
         if not digest or not raw_program:
+            self.last_ratchet_upgrade_outcome = "probe_failed_reverted"
             return None
         program = Path(raw_program)
         summary = dict(cand.get("local") or {"status": "ok"})
@@ -5309,14 +5550,30 @@ class EpisodeTools:
             cached_eval_entry = self._local_cache.get((digest, LOCAL_STAGE))
         cached_report = cached_eval_entry[0] if cached_eval_entry is not None else None
         evaluation = cached_eval_entry[1] if cached_eval_entry is not None else None
-        eff_grace = (
+        base_grace = (
             max(0.0, float(grace_seconds))
             if grace_seconds is not None
             else max(LOCAL_PROBE_MAX_SECONDS, float(self.grace_seconds or 0.0))
         )
+        # Mode B (TSFM/TabFM GPU warmup + n=24 counterfactual probes) requires wider wall grace than Mode A
+        # so passing fast_eval ratchets are not silently dropped during post-timeout n=24 upgrade.
+        if grace_seconds is None and self.model_context is not None:
+            eff_grace = max(base_grace, MODE_B_RATCHET_UPGRADE_GRACE_SECONDS)
+        else:
+            eff_grace = base_grace
         if eff_grace < LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS:
+            self.last_ratchet_upgrade_outcome = "timeout_reverted"
             return None
-        bounded_cap = min(LOCAL_PROBE_MAX_TOTAL_SECONDS, eff_grace)
+        wall_ceiling = LOCAL_PROBE_MAX_TOTAL_SECONDS
+        raw_lim_total = getattr(self.limits, "total_seconds", None)
+        if (
+            isinstance(raw_lim_total, (int, float))
+            and not isinstance(raw_lim_total, bool)
+            and math.isfinite(float(raw_lim_total))
+            and float(raw_lim_total) >= LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS
+        ):
+            wall_ceiling = min(wall_ceiling, float(raw_lim_total))
+        bounded_cap = min(wall_ceiling, eff_grace)
         upgraded_probes = self._run_local_probes(
             program,
             digest,
@@ -5329,6 +5586,7 @@ class EpisodeTools:
             max_total_seconds=bounded_cap,
         )
         if upgraded_probes is None:
+            self.last_ratchet_upgrade_outcome = "timeout_reverted"
             return None
         base_sel = dict(cand.get("local_selection") or {})
         if cached_report is not None and evaluation is not None and program.is_dir():
@@ -5365,13 +5623,20 @@ class EpisodeTools:
             ignore_deadline=True,
         )
         if not (accepted and sel.get("passed")):
+            sel_reason = str(sel.get("reason") or "").strip().lower()
+            if _is_probe_timeout_failure(upgraded_probes) or "timeout" in sel_reason or "low_budget" in sel_reason:
+                self.last_ratchet_upgrade_outcome = "timeout_reverted"
+            else:
+                self.last_ratchet_upgrade_outcome = "probe_failed_reverted"
             return None
+        self.last_ratchet_upgrade_outcome = "upgraded"
         return {
             **cand,
             "local_selection": sel,
             "probes": upgraded_probes,
             "probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
             "probe_tier": "submit_full",
+            "ratchet_upgrade_outcome": "upgraded",
         }
 
     def _cached_candidate_probes(
@@ -5821,6 +6086,60 @@ class EpisodeTools:
             )
             start_probes = self._cached_start_probes()
             _, _, start_ac_rate = _extract_local_active_control(start_probes)
+            start_uq_errors = _count_report_errors(self.start.get("report") or self.start.get("local"))
+            cand_uq_errors = _count_report_errors(report)
+            raw_cand_cov = report.get("coverage")
+            cand_cov = (
+                float(raw_cand_cov)
+                if isinstance(raw_cand_cov, (int, float))
+                and not isinstance(raw_cand_cov, bool)
+                and math.isfinite(float(raw_cand_cov))
+                else _evaluation_coverage(evaluation)
+            )
+            raw_gate_vr = getattr(getattr(self.bench.task, "gates", None), "max_diagnostic_violation_rate", None)
+            max_diag_vr = (
+                float(raw_gate_vr)
+                if isinstance(raw_gate_vr, (int, float))
+                and not isinstance(raw_gate_vr, bool)
+                and math.isfinite(float(raw_gate_vr))
+                else ERROR_ELIMINATION_MAX_VIOLATION_RATE
+            )
+
+            def _eval_violation_rate(ev: Evaluation | None) -> float | None:
+                if ev is None or not getattr(self.bench.task, "diagnostics", None):
+                    return None
+                eval_diag_fn = getattr(self.bench, "evaluate_diagnostics", None)
+                if not callable(eval_diag_fn):
+                    return None
+                try:
+                    diag_rep = eval_diag_fn(ev)
+                except Exception:
+                    return None
+                return extract_diagnostic_violation_rate(diag_rep)
+
+            def _start_uq_violation_rate() -> float | None:
+                if "diagnostic_violation_rate" in self.start:
+                    return self.start["diagnostic_violation_rate"]
+                vr = _eval_violation_rate(self.start.get("evaluation"))
+                self.start["diagnostic_violation_rate"] = vr
+                return vr
+
+            def _combine_vr(a: float | None, b: float | None) -> float | None:
+                vals = [
+                    float(v)
+                    for v in (a, b)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                ]
+                return max(vals) if vals else None
+
+            uq_cand_vr: float | None = None
+            uq_start_vr: float | None = None
+            cached_start_pre_errors = int(self.start.get("pre_errors") or 0)
+            if (start_uq_errors > 0 and cand_uq_errors < start_uq_errors) or (
+                cached_start_pre_errors > 0 and cand_uq_errors <= start_uq_errors
+            ):
+                uq_cand_vr = _eval_violation_rate(evaluation)
+                uq_start_vr = _start_uq_violation_rate()
             probe_repair_floor = (
                 float(self.min_probe_pass_rate)
                 if (self.min_probe_pass_rate is not None and float(self.min_probe_pass_rate) > 0.0)
@@ -5905,6 +6224,25 @@ class EpisodeTools:
             has_task_probes = bool(getattr(self.bench.task, "probes", None))
             pre_stage = calibration_pre_stage(self.bench)
             if pre_stage is None:
+                if (
+                    cand_probes is None
+                    and digest
+                    and program is not None
+                    and has_task_probes
+                    and start_uq_errors > 0
+                    and cand_uq_errors < start_uq_errors
+                ):
+                    cand_probes = self._run_local_probes(
+                        program,
+                        digest,
+                        evaluation,
+                        summary,
+                        cancel=cancel,
+                        check_open=check_open,
+                        ignore_deadline=not check_open,
+                        grace_seconds=grace_seconds,
+                        probe_sample_size=probe_sample_size,
+                    )
                 res = walk_forward_selection(
                     evaluation,
                     self.start["evaluation"],
@@ -5915,6 +6253,12 @@ class EpisodeTools:
                     has_task_probes=has_task_probes,
                     min_probe_pass_rate=self.min_probe_pass_rate,
                     target_probe_bar=self.target_probe_bar,
+                    candidate_errors=cand_uq_errors,
+                    start_errors=start_uq_errors,
+                    candidate_coverage=cand_cov,
+                    candidate_violation_rate=uq_cand_vr,
+                    start_violation_rate=uq_start_vr,
+                    max_violation_rate=max_diag_vr,
                 )
                 if not res["passed"]:
                     fetched_p = _maybe_fetch_repair_probes(res, two_fold_prelim=False)
@@ -5930,9 +6274,20 @@ class EpisodeTools:
                             has_task_probes=has_task_probes,
                             min_probe_pass_rate=self.min_probe_pass_rate,
                             target_probe_bar=self.target_probe_bar,
+                            candidate_errors=cand_uq_errors,
+                            start_errors=start_uq_errors,
+                            candidate_coverage=cand_cov,
+                            candidate_violation_rate=uq_cand_vr,
+                            start_violation_rate=uq_start_vr,
+                            max_violation_rate=max_diag_vr,
                         )
                 self._record_paired_se(res)
                 return True, res
+            prelim_start_errors = (
+                start_uq_errors + cached_start_pre_errors
+                if (cached_start_pre_errors > 0 and cand_uq_errors <= start_uq_errors)
+                else start_uq_errors
+            )
             prelim = walk_forward_selection(
                 evaluation,
                 self.start["evaluation"],
@@ -5943,6 +6298,12 @@ class EpisodeTools:
                 has_task_probes=has_task_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
                 target_probe_bar=self.target_probe_bar,
+                candidate_errors=cand_uq_errors,
+                start_errors=prelim_start_errors,
+                candidate_coverage=cand_cov,
+                candidate_violation_rate=uq_cand_vr,
+                start_violation_rate=uq_start_vr,
+                max_violation_rate=max_diag_vr,
                 _two_fold_prelim=True,
             )
             if not prelim["passed"]:
@@ -5959,6 +6320,12 @@ class EpisodeTools:
                         has_task_probes=has_task_probes,
                         min_probe_pass_rate=self.min_probe_pass_rate,
                         target_probe_bar=self.target_probe_bar,
+                        candidate_errors=cand_uq_errors,
+                        start_errors=prelim_start_errors,
+                        candidate_coverage=cand_cov,
+                        candidate_violation_rate=uq_cand_vr,
+                        start_violation_rate=uq_start_vr,
+                        max_violation_rate=max_diag_vr,
                         _two_fold_prelim=True,
                     )
             self._record_paired_se(prelim)
@@ -6056,6 +6423,29 @@ class EpisodeTools:
             pre_report, cand_pre, _ = self._judge_stage(
                 program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open, **stage_grace_kw
             )
+            start_pre_errors = int(self.start.get("pre_errors") or 0)
+            cand_pre_errors = _count_report_errors(pre_report)
+            total_start_errors = start_uq_errors + start_pre_errors
+            if cand_uq_errors <= start_uq_errors and cand_pre_errors <= start_pre_errors:
+                total_cand_errors = cand_uq_errors + cand_pre_errors
+            else:
+                # Introducing any new error on either fold disqualifies error-elimination tie-break.
+                total_cand_errors = max(total_start_errors, cand_uq_errors + cand_pre_errors)
+            wf_err_reduced = bool(total_start_errors > 0 and total_cand_errors < total_start_errors)
+            wf_cand_vr = uq_cand_vr
+            wf_start_vr = uq_start_vr
+            if wf_err_reduced and _healthy(pre_report):
+                if wf_cand_vr is None:
+                    wf_cand_vr = _eval_violation_rate(evaluation)
+                if wf_start_vr is None:
+                    wf_start_vr = _start_uq_violation_rate()
+                wf_cand_vr = _combine_vr(wf_cand_vr, _eval_violation_rate(cand_pre))
+                if "pre_diagnostic_violation_rate" in self.start:
+                    start_pre_vr = self.start["pre_diagnostic_violation_rate"]
+                else:
+                    start_pre_vr = _eval_violation_rate(start_pre)
+                    self.start["pre_diagnostic_violation_rate"] = start_pre_vr
+                wf_start_vr = _combine_vr(wf_start_vr, start_pre_vr)
             if (
                 cand_probes is None
                 and digest
@@ -6075,6 +6465,7 @@ class EpisodeTools:
                 need_probe_check = bool(
                     self.require_probes
                     or pre_degen_info.get("degenerate")
+                    or wf_err_reduced
                     or (
                         math.isfinite(s_uq_val)
                         and math.isfinite(s_pre_val)
@@ -6150,6 +6541,12 @@ class EpisodeTools:
                 has_task_probes=has_task_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
                 target_probe_bar=self.target_probe_bar,
+                candidate_errors=total_cand_errors,
+                start_errors=total_start_errors,
+                candidate_coverage=cand_cov,
+                candidate_violation_rate=wf_cand_vr,
+                start_violation_rate=wf_start_vr,
+                max_violation_rate=max_diag_vr,
             )
             self._record_paired_se(res)
             return True, res
@@ -7103,11 +7500,14 @@ class EpisodeTools:
 
 
 __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL_SELECTION",
+           "ERROR_ELIMINATION_MAX_VIOLATION_RATE", "ERROR_ELIMINATION_SCORE_TOL",
            "HEADROOM_MARGIN_SCALE", "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_ACTIVE_CONTROL_NONREG_TOL",
-           "LOCAL_EVAL_PROBE_SAMPLE_SIZE", "LOCAL_PROBE_SAMPLE_SIZE",
+           "LOCAL_EVAL_PROBE_SAMPLE_SIZE", "LOCAL_PROBE_MAX_SECONDS", "LOCAL_PROBE_MAX_TOTAL_SECONDS",
+           "LOCAL_PROBE_SAMPLE_SIZE",
            "LOCAL_SELECTION_POLICIES", "LOCAL_SUBMIT_PROBE_SAMPLE_SIZE", "MIN_PRACTICAL_GAIN",
-           "MIN_REPLACE_MARGIN", "NAIVE_START_COMPOSITE_PRE_WEIGHT", "NAIVE_START_COMPOSITE_PROBE_BONUS",
+           "MIN_REPLACE_MARGIN", "MODE_B_RATCHET_UPGRADE_GRACE_SECONDS",
+           "NAIVE_START_COMPOSITE_PRE_WEIGHT", "NAIVE_START_COMPOSITE_PROBE_BONUS",
            "NAIVE_START_COMPOSITE_UQ_WEIGHT", "NAIVE_START_PRE_CATASTROPHIC_FLOOR",
            "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_SCORE_THRESHOLD", "NAIVE_START_STRONG_WF_SCORE",
            "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",

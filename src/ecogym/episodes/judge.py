@@ -282,7 +282,9 @@ QUADRATIC_PROBE_SHORT_ROWS = 64
 QUADRATIC_PROBE_LONG_ROWS = 512
 QUADRATIC_PROBE_STEPS = 3
 QUADRATIC_PROBE_RATIO_THRESHOLD = 4.0
+QUADRATIC_PROBE_PYTHON_FIT_CAP_SECONDS = 30.0
 QUADRATIC_PROBE_WALL_CAP_SECONDS = 45.0
+QUADRATIC_PROBE_MODE_B_WALL_CAP_SECONDS = 90.0
 _QUADRATIC_PROBE_CACHE_MAX = 256
 _QUADRATIC_PROBE_CACHE_LOCK = threading.Lock()
 _QUADRATIC_PROBE_CACHE: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
@@ -2387,13 +2389,21 @@ def _probe_quadratic_scaling_in_slot(
     full sensitivity to true O(T)/step (O(T^2) total) ``forecast()`` scans or refits.
     """
 
+    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
+    wall_cap_target = (
+        max(QUADRATIC_PROBE_WALL_CAP_SECONDS, QUADRATIC_PROBE_MODE_B_WALL_CAP_SECONDS)
+        if models_active
+        else QUADRATIC_PROBE_WALL_CAP_SECONDS
+    )
+    eff_probe_wall_cap = min(wall_cap_target, float(limits.total_seconds))
+    # Enforce the 30s fit cap strictly on Python compute time (excluding broker model_tool_seconds),
+    # while bounding total wall-clock (including GPU/model tool RPCs) by eff_probe_wall_cap / wall_deadline.
     probe_limits = Limits(
-        fit_seconds=min(30.0, limits.fit_seconds),
+        fit_seconds=min(QUADRATIC_PROBE_PYTHON_FIT_CAP_SECONDS, limits.fit_seconds),
         forecast_seconds=min(15.0, limits.forecast_seconds),
         total_seconds=min(QUADRATIC_PROBE_WALL_CAP_SECONDS, limits.total_seconds),
         max_error_share=limits.max_error_share,
     )
-    eff_probe_wall_cap = min(QUADRATIC_PROBE_WALL_CAP_SECONDS, float(probe_limits.total_seconds))
     probe_wall_deadline = time.monotonic() + eff_probe_wall_cap
     norm_wd = _normalize_wall_deadline(wall_deadline)
     if norm_wd is not None:
@@ -2402,7 +2412,14 @@ def _probe_quadratic_scaling_in_slot(
     long_rows = int(long_stream.fit_time.size)
     short_rows = min(QUADRATIC_PROBE_SHORT_ROWS, long_rows)
 
-    def _skipped(short_status: str, long_status: str, *, wall_exceeded: bool = False) -> dict[str, Any]:
+    def _skipped(
+        short_status: str,
+        long_status: str,
+        *,
+        wall_exceeded: bool = False,
+        model_tool_s: float = 0.0,
+        fit_py_s: float | None = None,
+    ) -> dict[str, Any]:
         return {
             "triggered": True,
             "status": "skipped",
@@ -2412,6 +2429,9 @@ def _probe_quadratic_scaling_in_slot(
             "short_status": short_status,
             "long_status": long_status,
             "is_quadratic": False,
+            "wall_cap_seconds": round(eff_probe_wall_cap, 3),
+            **({"model_tool_seconds": round(float(model_tool_s), 3)} if (models_active or model_tool_s > 0.0) else {}),
+            **({"fit_python_seconds": round(float(fit_py_s), 3)} if fit_py_s is not None else {}),
             **({"wall_deadline_exceeded": True} if wall_exceeded else {}),
         }
 
@@ -2654,8 +2674,11 @@ def _probe_quadratic_scaling_in_slot(
         short_ms: list[float] = []
         long_ms: list[float] = []
         fit_seconds: float | None = None
+        fit_python_seconds: float | None = None
         probe_mode = "forecast"
         try:
+            fit_tool_before = session.model_tool_seconds
+            fit_slot_before = session.slot_wait_seconds
             session.program.send(session.build_start_msg(keep_fit_snapshot=True))
             reply = session.await_reply(probe_limits.fit_seconds, None)
             session.stop_if_cancelled()
@@ -2672,6 +2695,9 @@ def _probe_quadratic_scaling_in_slot(
                 long_status = fit_status
             else:
                 fit_seconds = float(reply.get("seconds", 0.0))
+                fit_tool_s = max(0.0, session.model_tool_seconds - fit_tool_before)
+                fit_slot_s = max(0.0, session.slot_wait_seconds - fit_slot_before)
+                fit_python_seconds = max(0.0, fit_seconds - fit_tool_s - fit_slot_s)
                 has_step = bool(reply.get("has_step"))
                 if has_step:
                     probe_mode = "forecast_step"
@@ -2710,7 +2736,13 @@ def _probe_quadratic_scaling_in_slot(
         shutil.rmtree(work, ignore_errors=True)
 
     if short_status != "ok" or long_status != "ok" or not short_ms or not long_ms:
-        return _skipped(short_status, long_status, wall_exceeded=bool(session.wall_deadline_exceeded))
+        return _skipped(
+            short_status,
+            long_status,
+            wall_exceeded=bool(session.wall_deadline_exceeded),
+            model_tool_s=session.model_tool_seconds,
+            fit_py_s=fit_python_seconds,
+        )
     ms_short = float(np.median(short_ms))
     ms_long = float(np.median(long_ms))
     ratio = ms_long / max(ms_short, 0.05)
@@ -2727,6 +2759,13 @@ def _probe_quadratic_scaling_in_slot(
         "ratio": round(ratio, 3),
         "is_quadratic": is_quad,
         "single_fit": True,
+        "wall_cap_seconds": round(eff_probe_wall_cap, 3),
+        **(
+            {"model_tool_seconds": round(float(session.model_tool_seconds), 3)}
+            if (models_active or session.model_tool_seconds > 0.0)
+            else {}
+        ),
+        **({"fit_python_seconds": round(float(fit_python_seconds), 3)} if fit_python_seconds is not None else {}),
     }
 
 
@@ -2747,7 +2786,12 @@ def _run_or_reuse_quadratic_probe_in_slot(
     models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
     qp_key = _quadratic_probe_cache_key(program_dir, stream, spec, step=step, models_active=models_active)
     norm_wd = _normalize_wall_deadline(wall_deadline)
-    overall_wait_cap = time.monotonic() + QUADRATIC_PROBE_WALL_CAP_SECONDS
+    wait_wall_cap = (
+        max(QUADRATIC_PROBE_WALL_CAP_SECONDS, QUADRATIC_PROBE_MODE_B_WALL_CAP_SECONDS)
+        if models_active
+        else QUADRATIC_PROBE_WALL_CAP_SECONDS
+    )
+    overall_wait_cap = time.monotonic() + min(wait_wall_cap, float(limits.total_seconds))
     if norm_wd is not None:
         overall_wait_cap = min(overall_wait_cap, norm_wd)
 
@@ -4405,7 +4449,8 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
 
 __all__ = ["ALWAYS_UNUSABLE_STATUSES", "DEFAULT_TOOL_CALL_SECONDS", "FUTURE_SENSITIVITY_ORIGINS",
            "HOST_SENSITIVE", "JUDGE_PROTOCOL", "JUDGE_PROTOCOL_MODELS", "MODEL_TOOL_CONTAMINATED_STATUS",
-           "PRE_LOCAL_STAGE", "QUADRATIC_PROBE_LONG_ROWS", "QUADRATIC_PROBE_RATIO_THRESHOLD",
+           "PRE_LOCAL_STAGE", "QUADRATIC_PROBE_LONG_ROWS", "QUADRATIC_PROBE_MODE_B_WALL_CAP_SECONDS",
+           "QUADRATIC_PROBE_PYTHON_FIT_CAP_SECONDS", "QUADRATIC_PROBE_RATIO_THRESHOLD",
            "QUADRATIC_PROBE_SHORT_ROWS", "QUADRATIC_PROBE_STEPS", "QUADRATIC_PROBE_TRIGGER_MS",
            "QUADRATIC_PROBE_WALL_CAP_SECONDS", "SUBMISSION",
            "Limits", "ProbeScenario", "Run", "Stream", "average", "build_joint_future_probe_scenario",
