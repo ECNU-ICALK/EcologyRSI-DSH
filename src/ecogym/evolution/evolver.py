@@ -10786,10 +10786,6 @@ def _extract_capabilities_models_map(
         nested = capabilities.get("models")
         return nested if isinstance(nested, Mapping) else capabilities
     if model_context is not None:
-        raw_ctx_caps = getattr(model_context, "capabilities", None)
-        if isinstance(raw_ctx_caps, Mapping):
-            nested = raw_ctx_caps.get("models")
-            return nested if isinstance(nested, Mapping) else raw_ctx_caps
         cfg = getattr(model_context, "config", None)
         if cfg is not None and hasattr(cfg, "model_device"):
             with contextlib.suppress(Exception):
@@ -29930,8 +29926,10 @@ class EvolverTools:
             )
             safe_for_inference = bool(ood_gate["safe_for_inference"])
             dry_obj_inv = train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None
+            dry_obj_inv_failed = False
             if isinstance(dry_obj_inv, Mapping):
                 if dry_obj_inv.get("ok") is False or dry_obj_inv.get("rename_invariance_passed") is False:
+                    dry_obj_inv_failed = True
                     safe_for_inference = False
                 if "rename_invariance_passed" in dry_obj_inv:
                     eval_metrics["rename_invariance_passed"] = bool(dry_obj_inv["rename_invariance_passed"])
@@ -30115,7 +30113,11 @@ class EvolverTools:
                                 "recommended_blend_w": adapt_ood["recommended_blend_w"],
                                 "improved_over_frozen": adapt_improved,
                             }
-                            if bool(adapt_ood["safe_for_inference"]) and not safe_for_inference:
+                            if (
+                                bool(adapt_ood["safe_for_inference"])
+                                and not safe_for_inference
+                                and not dry_obj_inv_failed
+                            ):
                                 safe_for_inference = True
                                 requires_online_adaptation = True
                                 if adapt_ood["recommended_blend_w"] is not None:

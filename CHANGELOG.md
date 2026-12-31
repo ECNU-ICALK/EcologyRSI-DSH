@@ -2,7 +2,7 @@
 
 ## ecogym 0.6.0（2026-12-31 V44 Round-2 10:12Z 增量法医审计、TSFM 能力真源、短面板安全与进化器根因闭环）
 
-包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V43（`0e8a2ad`，`EXPECTED_SRC_SHA = d3c2595cc91e`）之后，对双 Google Drive 账号在 `2026-12-31 06:51Z → 10:12Z`（`+3.34h`）期间全部 **4 路持续更新的 V42 实跑**（`v42_mc2_mode_a`, `v42_mc2_mode_b`, `v42_gh1_mode_a`, `v42_gh1_mode_b`；两账号尚无 V43 运行或新 `holdout_verified` 通过）执行只读 SQLite 增量法医审计，去重 5 类已在 V43 `0e8a2ad` 闭合项（`AF2-1..AF2-5`），并通过 4 条文件隔离工作流（`WS-A..WS-D`）彻底闭合残余与新增的全部 **3 项 P0 + 8 项 P1 + 2 项 P2** 根因（`NR-1..NR-7`、`PF2-1..PF2-5`），同步更新 `README.md`、`docs/technical-appendix.md` 与法医审计报告：
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V43（`0e8a2ad`，`EXPECTED_SRC_SHA = d3c2595cc91e`）之后，对双 Google Drive 账号在 `2026-12-31 06:51Z → 10:12Z`（`+3.34h`）期间全部 **4 路持续更新的 V42 实跑**（`v42_mc2_mode_a`, `v42_mc2_mode_b`, `v42_gh1_mode_a`, `v42_gh1_mode_b`；两账号尚无 V43 运行或新 `holdout_verified` 通过）执行只读 SQLite 增量法医审计，去重 5 类已在 V43 `0e8a2ad` 闭合项（`AF2-1..AF2-5`），并通过 4 条文件隔离工作流（`WS-A..WS-D`）彻底闭合残余与新增的全部 **3 项 P0 + 8 项 P1 + 2 项 P2** 根因（`NR-1..NR-7`、`PF2-1..PF2-5`），同步更新 `README.md`、`docs/technical-appendix.md` 与法医审计报告（全仓单测 **`3,142` 项**全绿，`EXPECTED_SRC_SHA = cece072cdd1d`［`cece072cdd1d279e69ff90ce5a3c50348ecbf24e5687a534ca6ef87977196869`］）：
 
 - **WS-A · Mode B 宿主机缓存可达性契约、严重 OOD 短面板安全门控与 SDK 助手**（`episodes/models/{acquire,broker,policy_contract,sandbox_py}.py`、`tests/ecogym/test_v44_wsa_modeb_bridge_ood_safety.py`）：
   - **PF2-1 [P0]**：在 `broker._record_hf_catalog_fallback_provenance` 与 `acquire.AcquiredResourceRegistry` 持久化并惰性推断向后兼容的 `sandbox_accessible` 与 `storage_scope`（`acquired_models_dir` vs `host_hf_cache_only`），安全遍历 HF 符号链接（按 inode 去重并拒绝逃逸），离线填充 `capability_probe` 并单次自愈旧 V42 0 字节回退桩；
@@ -20,7 +20,7 @@
   - **PF2-4 [P1]**：在 `antipatch.py` 新增 `_is_label_expr_pair_or_for_iter_tuple`，收窄 `ast.For` 与 `(str_literal, non_str_expr)` 内部标签元组检查，消除 `"event"` 独立误报；
   - **NR-5 & NR-7b [P1/P2]**：在 `evidence.py` `triage.md` 补全 `hooks/audit_submission.py` 三参契约，并新增 `collect_positive_voi_reprobe_episodes` 高亮 `delta_over_template > 0` 的在任 VOI 复探修错线索（仅透传可见/本地元数据，零隐藏期泄漏）。
 - **WS-D · 文档实时里程碑刷新与 Colab V44 发行同步**（`README.md`、`docs/technical-appendix.md`、`CHANGELOG.md`、`reports/v42-v40-7runs-forensic-audit-2026-12-31.md`、`colab/*.ipynb`、`scripts/build_colab_release.py`）：
-  - 严守科学完整性：主 `README.md` 已完结留出冠军总表保持零改动（`06:51Z` 后无新 `holdout_verified` 通过）；仅更新 4 路 V42 `10:12Z` 实时运行/在线留出里程碑（`v42_mc2_mode_a` G6b `0.3056` + 5 活跃模块 `570L`、`v42_gh1_mode_b` G2 `0.23084` `8/8` 正转入 `R=4` 在线留出、`v42_gh1_mode_a` G2 `0.22561` `9/9` 格正 + 首批真实 GH1 模块、`v42_mc2_mode_b` 快通解锁与 TabM 消融证实），在 `docs/technical-appendix.md`（`D0-V42`/`D5`/`E3`/`E4`）与法医审计报告第 7 节完整落账并同步 V44 发行包。
+  - 严守科学完整性：主 `README.md` 已完结留出冠军总表保持零改动（`06:51Z` 后无新 `holdout_verified` 通过）；仅更新 4 路 V42 `10:12Z` 实时运行/在线留出里程碑（`v42_mc2_mode_a` G6b `0.3056` + 5 活跃模块 `570L`、`v42_gh1_mode_b` G2 `0.23084` `8/8` 正转入 `R=4` 在线留出、`v42_gh1_mode_a` G2 `0.22561` `9/9` 格正 + 首批真实 GH1 模块、`v42_mc2_mode_b` 快通解锁与 TabM 消融证实），在 `docs/technical-appendix.md`（`D0-V42`/`D5`/`E3`/`E4`）与法医审计报告第 7 节完整落账，并完成跨工作流接缝齐平（`evolver.py` 透传 `blend_stepdown_reason`/`blend_weight_curve` 与 `dry_obj_inv_failed` 在线适配守卫、`compare_suite`/`loop.py` 原生透传 `new_module_lines`、`antipatch.py` 修复 `if` 块内 `for` 标签元组回溯）与确定性 V44 Colab 发行包同步（`EXPECTED_SRC_SHA = cece072cdd1d`，`3,142` 项全量单测 + 6 项发布门控全绿）。
 
 ## ecogym 0.6.0（2026-12-31 V43 双账号 7 路 V40/V42 实跑法医审计、Mode B TSFM 基础设施全对齐与五大工作流根因闭环）
 

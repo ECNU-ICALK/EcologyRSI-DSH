@@ -837,6 +837,43 @@ class TestAntipatchForLoopLabelTupleNarrowing(unittest.TestCase):
         hardcode = [s for s in smells if s.kind == "schema_token_hardcoding"]
         self.assertEqual(hardcode, [], f"Unexpected false positives: {hardcode}")
 
+    def test_zero_false_positive_when_for_loop_label_tuple_sits_inside_if_block(self) -> None:
+        schema_tokens = ["dilution_event", "inoculum_richness", "chamber_temp"]
+        nested_clean_src = textwrap.dedent(
+            """\
+            def fit_regimes(ok, nested, event, fin, vals):
+                out = {}
+                if ok:
+                    for reg, m in (("event", event & fin), ("calm", (~event) & fin)):
+                        out[reg] = vals[m]
+                    if nested:
+                        for reg in ("event", "calm"):
+                            out.setdefault(reg, 0.0)
+                return out
+            """
+        )
+        smells = analyze_patch_smells(nested_clean_src, path="template/predictor.py", schema_tokens=schema_tokens)
+        hardcode = [s for s in smells if s.kind == "schema_token_hardcoding"]
+        self.assertEqual(hardcode, [], f"Unexpected false positives inside if-body: {hardcode}")
+
+        # Inside If.test MUST still trigger schema_token_hardcoding!
+        if_test_bad = textwrap.dedent(
+            """\
+            def bad_if_test(col):
+                if "dilut" in ("dilut", "calm"):
+                    return 1.0
+                if ("dilut", "calm"):
+                    return 2.0
+                return 0.0
+            """
+        )
+        bad_smells = [
+            s
+            for s in analyze_patch_smells(if_test_bad, path="template/predictor.py", schema_tokens=schema_tokens)
+            if s.kind == "schema_token_hardcoding"
+        ]
+        self.assertGreaterEqual(len(bad_smells), 2, bad_smells)
+
     def test_real_schema_hardcoding_still_caught_in_loops_and_tuples(self) -> None:
         schema_tokens = ["dilution_event", "inoculum_richness", "chamber_temp"]
 

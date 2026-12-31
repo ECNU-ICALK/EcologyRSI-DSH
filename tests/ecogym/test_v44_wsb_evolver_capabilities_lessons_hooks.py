@@ -724,6 +724,79 @@ class TestV44WSBPF22ShortPanelHiddenSteeringOnlineAdaptAndNR7a(unittest.TestCase
             self.assertIn("dead_end", cat_warn)
             self.assertIn("-0.4800", cat_warn)
 
+            # 3) Contract dry-run / rename invariance failure MUST NOT be flipped safe=True by online adaptation!
+            script_inv_p = tools.work / "train_inv_fail_custom.py"
+            script_inv_p.write_text("# custom invariance-failing script placeholder\n", encoding="utf-8")
+            dig_inv_fail = "5555555555555555555555555555555555555555555555555555555555555555"
+            manifest_inv_fail = {
+                **manifest_cust,
+                "digest": dig_inv_fail,
+                "name": "inv_fail_custom",
+                "trainer": "custom:train_inv_fail_custom.py",
+            }
+            inv_eval_calls: list[str] = []
+
+            def _fake_eval_inv_fail(_tpl_dir: Path, **kw: object) -> dict:
+                lbl = str(kw.get("label") or "")
+                inv_eval_calls.append(lbl)
+                if "online_adapt" in lbl:
+                    return {
+                        "status": "ok",
+                        "scope": "fast",
+                        "mean": 0.27,
+                        "pre_mean": 0.28,
+                        "blend_w": 0.30,
+                        "blend_uq_gain": 0.030,
+                        "blend_probe_safe": True,
+                        "probes": {"passed": True, "pass_rate": 1.0},
+                    }
+                return {
+                    "status": "ok",
+                    "scope": "fast",
+                    "mean": 0.14,
+                    "pre_mean": 0.28,
+                    "blend_w": 0.20,
+                    "blend_uq_gain": 0.005,
+                    "blend_probe_safe": True,
+                    "probes": {"passed": True, "pass_rate": 1.0},
+                }
+
+            with (
+                patch.object(
+                    tools,
+                    "_run_custom_trainer_script",
+                    return_value={
+                        "artifact_digest": dig_inv_fail,
+                        "manifest": dict(manifest_inv_fail),
+                        "device_used": "cpu",
+                        "inference_track": "sandbox_py",
+                        "has_model_def": True,
+                        "contract_dry_run": {
+                            "ok": False,
+                            "rename_invariance_passed": False,
+                            "max_rename_diff": 0.42,
+                        },
+                    },
+                ),
+                patch.object(tools, "_evaluate_probe_template", side_effect=_fake_eval_inv_fail),
+                patch.object(arts, "verify", return_value={"manifest": dict(manifest_inv_fail)}),
+                patch.object(
+                    arts,
+                    "update_metrics",
+                    side_effect=lambda _d, m: {**manifest_inv_fail, "metrics": dict(m)},
+                ),
+            ):
+                res_inv_fail = tools.train_standalone_model(
+                    name="inv_fail_custom",
+                    kind="tabular",
+                    trainer_or_script="train_inv_fail_custom.py",
+                    eval_scope="fast",
+                )
+            self.assertTrue(res_inv_fail["ok"])
+            self.assertTrue(any("online_adapt" in c for c in inv_eval_calls), inv_eval_calls)
+            self.assertFalse(res_inv_fail["safe_for_inference"])
+            self.assertFalse(res_inv_fail.get("requires_online_adaptation", False))
+
 
 class TestV44WSBNR2LessonsPreservationAndErasureGuard(unittest.TestCase):
     """[P1 · NR-2] Preserve incumbent lessons.md on non-incumbent forks & block wholesale erasure."""

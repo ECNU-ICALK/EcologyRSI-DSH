@@ -859,13 +859,31 @@ def _enclosing_func_name(node: ast.AST, parent_map: Mapping[int, ast.AST]) -> st
 
 
 def _is_inside_comparison_or_condition(node: ast.AST, parent_map: Mapping[int, ast.AST]) -> bool:
+    prev: ast.AST = node
     cur = parent_map.get(id(node))
     depth = 0
-    while cur is not None and depth < 4:
-        if isinstance(cur, (ast.Compare, ast.If, ast.IfExp, ast.Subscript)):
+    while cur is not None and depth < 6:
+        if isinstance(cur, (ast.Compare, ast.Subscript)):
             return True
-        if isinstance(cur, (ast.Assign, ast.AnnAssign, ast.Return, ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(cur, (ast.If, ast.IfExp, ast.While)):
+            return prev is cur.test
+        if isinstance(
+            cur,
+            (
+                ast.For,
+                ast.AsyncFor,
+                ast.With,
+                ast.AsyncWith,
+                ast.Try,
+                ast.Assign,
+                ast.AnnAssign,
+                ast.Return,
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+            ),
+        ):
             return False
+        prev = cur
         cur = parent_map.get(id(cur))
         depth += 1
     return False
