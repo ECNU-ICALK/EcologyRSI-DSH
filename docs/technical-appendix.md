@@ -164,13 +164,13 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 | 分组 | 模型 ID | 上游仓库（`repo_id`） | 说明与硬件前提 |
 | --- | --- | --- | --- |
-| **时序基础模型 TSFM（10）** | `chronos3_cov` / `chronos3_univar` | `amazon/chronos-3-small` | 因果 Top-K 过去/未来协变量（默认 `max_covariates=10`）或单变量 |
+| **时序基础模型 TSFM（10）** | `chronos3_cov` / `chronos3_univar` | `amazon/chronos-3-small` | 因果 Top-K 过去/未来协变量（默认 `max_covariates=32`）或单变量 |
 | | `chronos2_cov` / `chronos2_univar` | `amazon/chronos-2` | 支持原生 `NaN` 与因果协变量 |
 | | `chronos_bolt` / `_base` / `_mini` / `_tiny` | `amazon/chronos-bolt-{small,base,mini,tiny}` | 轻量 T5 分位数单变量高速推理 |
 | | `timesfm25` | `google/timesfm-2.5-200m-pytorch` | Google TimesFM 2.5 PyTorch 权重 |
 | | `tirex2` | `NX-AI/TiRex-2` | 多变量基础模型，要求 NVIDIA CUDA `sm >= 8.0`（如 L4 / A100） |
 | **表格基础模型 TabFM（3）** | `tabicl_v2` | `jingang/TabICL` | 表格上下文学习基础模型 |
-| | `tabpfn_v2` | 内置包默认权重 | 表格先验拟合网络 v2 |
+| | `tabpfn_v2` | `Prior-Labs/TabPFN-v2-reg` | 表格先验拟合网络 v2（支持离线本地 `.ckpt` 优先解析与自管理权重回退） |
 | | `tabpfn_25` | `Prior-Labs/tabpfn_2_5` | HuggingFace 受限权重（`gated=True`） |
 
 ### B4 编译因果序列网络与 `action_policy` 数学公式
@@ -298,7 +298,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 | # | 运行别名 / `run_id` | 队列 · 套件 · 模式 · 硬件 | 状态与耗时（UTC） | 训练集关键进展 | 独立留出状态（`exposures`） | 核心里程碑与暴露根因 |
 | :-: | --- | --- | --- | --- | --- | --- |
-| 1 | **`v40_mc2_mode_a`**<br>`evo:6acc1bd3205b` | V40 `868a1f9` · `mc@2` · Mode A 8 vCPU (`c=12`, `ri=0`) | **FINISHED 10/10** (`9.75h` 活跃 + `6.01h` 空转) | **7 采纳**：`0.2243 →` **`0.3124`** (FT det, `96.88%/95.46%/0%`) | **VERIFIED PASS ✅ (`#904`, `R=[4,4]`, `16` exp)**：`0.2806 →` **`0.3172`** (`+0.0366`, CI `[+0.0093,+0.0571]`, **`100%/100%/0%`**, `15/15` 正, **`B1 0.3689`**) | 首个实跑 `pareto_modularize` (`319L` `segment_layout`, `-34.5%` LOC) + `loaders/6` `B1_OOD_B` 新高；潜伏 `_design_row` 广播错在 G9 VOI 与 3/4 留出 `B2` 触发（V43 RC-G）。 |
+| 1 | **`v40_mc2_mode_a`**<br>`evo:6acc1bd3205b` | V40 `868a1f9` · `mc@2` · Mode A 8 vCPU (`c=12`, `ri=0`) | **FINISHED 10/10** (`9.75h` 活跃 + `6.01h` 空转) | **7 采纳**：`0.2243 →` **`0.3124`** (FT det, `96.88%/95.46%/0%`) | **VERIFIED PASS ✅ (`#904`, `R=[4,4]`, `16` exp)**：`0.2806 →` **`0.3172`** (`+0.0366`, CI `[+0.0093,+0.0571]`, **`100%/100%/0%`**, `15/15` 正, **`B1 0.3689`**) | 首个实跑 `pareto_modularize` (`319L` `segment_layout`, `-33.9%` 原始 LOC / `-35.3%` 非空行) + `loaders/6` `B1_OOD_B` 新高；潜伏 `_design_row` 广播错在 G9 VOI 与 3/4 留出 `B2` 触发（V43 RC-G）。 |
 | 2 | **`v40_mc2_mode_b`**<br>`evo:149d0663af20` (`ri=1`) | V40 `868a1f9` · `mc@2` · Mode B L4 (`c=8`) | **FINISHED 4/4** (`6.07h` + `2.53h` 空转 L4；`15:06Z` 后 `0` 新事件) | `0/4` 采纳（`0.3139` 持平，`806→983L`，`0` 模块） | **INCOMPLETE (`#1107`)**：`4× predictions_unavailable`；`R=4` 种子均值 **`0.3314`**（`B1 0.3578`, `B2 0.3049`） | 空烧 `2.53h` L4（V43 PF-5）；`#881` 记录 TSFM 预热非确定性（`0.6187` vs `0.5683`）；`#1107`/`#749`/致盲已在 V42 修复（AF-2..4）。 |
 | 3 | **`v40_gh1_mode_b`**<br>`evo:380195cc630d` (`ri=1`) | V40 `868a1f9` · `gh@1` · Mode B T4 (`c=8`) | **STOPPED** G1 中途 (`10.30h`, `#926` `17:46Z`) | G0 崩塌 `0.3285 → 0.1913`（`86,595` `mt_err`, 8/8 探针 fail）；G1 局部快筛健康 `0.3101→0.3139` | 无新留出（父 `f36b0d8f` 已 PASS `0.2926`） | G1 局部健康反证崩塌源于全长 FP32 预热超时；T4 FP16 + 分块预热已在 V42 闭合（AF-1）。 |
 | 4 | **`v42_mc2_mode_a`**<br>`evo:80aa4779a21f` | V42 `25ff9a3` · `mc@2` · Mode A 8 vCPU (`c=12`, `ri=0`) | **RUNNING (G6)** (`4.48h`, `0` TO) | **2 采纳**：G5b (`7e40fe23`) FT **`0.2780 → 0.2993`** (`+0.02132`, `4/4` 正, `98.44%/97.73%/0%`) | `RUNNING` (`exposures=0`) | **首个 3 活跃模块组合（`283L`：`panel_discovery`/`resid_boost`/`act_path`）** + V42 无致盲 `REFUTE` 验真 (`#626`)；实锤 `scaffold_module` root 权限缺陷（RC-B）与 `schema_token_hardcoding` 误报（RC-F）。 |
@@ -308,7 +308,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 #### 2. `v40_868a1f9_mc2_mode_a_cpu_c12`（`evo:6acc1bd3205b`）`R=[4,4]` 独立留出详表与 `pareto_modularize` 里程碑
 
-- **模块化实跑里程碑**：G9b（`e73ef3bf`, `#675`）为本项目**首个经 SQLite 验真的 `pareto_modularize` 正式采纳**：抽取 `319L` 真实活跃模块 `modules/segment_layout/impl.py`（配套 `123L` 列名/置换不变性契约测试），将主模板 `predictor.py` 由 `640L` 压缩至 `423L`（`-34.5%`）；G10b（`1c6b0d12`, `#692`, `510L + 319L` 模块）叠加时距堆叠直预测头 + 跨目标池化 + 样条残差，在 4 训任务上达 **`0.3124`**（`4/4` 正，`96.88%/95.46%/0%`）。
+- **模块化实跑里程碑**：G9b（`e73ef3bf`, `#675`）为本项目**首个经 SQLite 验真的 `pareto_modularize` 正式采纳**：抽取 `319L` 真实活跃模块 `modules/segment_layout/impl.py`（配套 `123L` 列名/置换不变性契约测试），将主模板 `predictor.py` 由 `640L` 压缩至 `423L`（`-33.9%` 原始行 / `-35.3%` 非空行）；G10b（`1c6b0d12`, `#692`, `510L + 319L` 模块）叠加时距堆叠直预测头 + 跨目标池化 + 样条残差，在 4 训任务上达 **`0.3124`**（`4/4` 正，`96.88%/95.46%/0%`）。
 - **`R=[4,4]` 独立未见留出明细（`seq=904`, `1c6b0d12` vs `fc74fc10`, `status="verified"`, `complete=True`, `adopted=True`）**：
 
 | 留出任务 / 指标 | `seed` (`fc74fc10`) | `final` (`1c6b0d12`) | `Δ` | 95% CI | 复本明细（`final` `R=4`） | 探针 / AC / 不变性 / 违约 |
@@ -835,7 +835,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
   - Mode A 纯 CPU（24h Google Drive 持久化与幂等自动接续滚动 + V37–V43 Mode A `modules/` 所有权同步/防样板激活与去噪反补丁闭环 + 分车道 SE 收缩接力、K=2 固定任务 `R=4` 留出、偏态枢轴-`t`/WY FWER、有原则 `seed` 逃逸与 O(1) `collect()`）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
   - Mode B 自主 GPU（自动继承 Mode A 全部改进 + L4/A100/T4 显式预设 `model_pretrained_enabled=True`、24h 自动滚动与硬件感知并发守卫、`faa40e3` + V43 全对齐 TSFM 批分组/分段 `valid_lengths`/T4 FP16 与分块预热、`policy_contract` + Track-2 列名不变性安全真源、离线 TabPFN / `torch` ABI 预检与 Cell 2 CUDA ABI 约束钉住）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
 - **5 份历史归档笔记本**：`V14_Final_L4`、`V14_HarnessOnly_CPU`、`V15_ControlV2_HarnessOnly_CPU`、`V15_ControlV2_L4`、`V15_Deliverable_HarnessOnly_CPU`（均位于 [`colab/`](../colab/)）。
-- **DSH 服务接口**：[`src/ecogym/service.py`](../src/ecogym/service.py) 提供 **`38` 项** JSON/SSE 路由（含 V40 `POST /api/evolutions/reconcile-rollovers`），覆盖 `/api/events`（SSE 实时推送）、`/api/evolutions*`、`/api/episodes*`、`/api/harnesses*`、`/api/models/*`、`/api/expert*` 与 `/api/exports*`；前端侧栏插件 [`@ecogym/dsh-plugin`](../src/ecogym/web/plugin/) 已在 DeepSeek Harness `0.2.2-rc.5` 上验证。
+- **DSH 服务接口**：[`src/ecogym/service.py`](../src/ecogym/service.py) 提供 **`39` 项** JSON/SSE 路由（含 V40 `POST /api/evolutions/reconcile-rollovers` 与 V43 `POST /api/models/tools/release-idle`），覆盖 `/api/events`（SSE 实时推送）、`/api/evolutions*`、`/api/episodes*`、`/api/harnesses*`、`/api/models/*`、`/api/expert*` 与 `/api/exports*`；前端侧栏插件 [`@ecogym/dsh-plugin`](../src/ecogym/web/plugin/) 已在 DeepSeek Harness `0.2.2-rc.5` 上验证。
 
 ### E4 当前工程边界与后续演进
 
