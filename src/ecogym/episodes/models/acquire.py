@@ -542,6 +542,19 @@ def _pattern_signature(entry: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple
     return allow, ignore
 
 
+def _path_is_within_root(path_val: Path | str | None, root: Path) -> bool:
+    """Return True when ``path_val`` resolves strictly within ``root``."""
+
+    if not path_val:
+        return False
+    try:
+        resolved_root = root.expanduser().resolve()
+        resolved_lp = Path(path_val).expanduser().resolve()
+        return bool(resolved_lp.is_relative_to(resolved_root))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _entry_resolved_revision(entry: Mapping[str, Any]) -> str:
     resolved = str(entry.get("resolved_revision") or "").strip()
     if resolved:
@@ -1124,6 +1137,21 @@ class AcquiredResourceRegistry:
                     merged["capability_probe"] = copy.deepcopy(dict(ent["capability_probe"]))
             if all_aliases:
                 merged["revision_aliases"] = all_aliases
+            if isinstance(merged.get("sandbox_accessible"), bool):
+                eff_sandbox_accessible = bool(merged["sandbox_accessible"])
+                if not eff_sandbox_accessible and _w_ver:
+                    eff_sandbox_accessible = True
+                    merged["sandbox_accessible"] = True
+                    merged["storage_scope"] = "acquired_models_dir"
+            else:
+                eff_sandbox_accessible = bool(
+                    _w_ver or _path_is_within_root(merged.get("local_path"), acq_root)
+                )
+                merged["sandbox_accessible"] = eff_sandbox_accessible
+            if not str(merged.get("storage_scope") or "").strip():
+                merged["storage_scope"] = (
+                    "acquired_models_dir" if eff_sandbox_accessible else "host_hf_cache_only"
+                )
             # Keep unpinned repo_id key when an unpinned acquisition exists, while NEVER silently
             # overwriting another distinct (repo_id, resolved_revision, pat_sig) group that already claimed it.
             candidate_key = merged["repo_id"] if has_unpinned_alias else winner_key
@@ -1422,6 +1450,8 @@ class AcquiredResourceRegistry:
         downloaded_at: str | None = None,
         execution_contract: Mapping[str, Any] | None = None,
         capability_probe: Mapping[str, Any] | None = None,
+        sandbox_accessible: bool | None = None,
+        storage_scope: str | None = None,
     ) -> dict[str, Any]:
         clean_repo = validate_repo_id(repo_id)
         clean_rev = validate_revision(revision)
@@ -1432,6 +1462,15 @@ class AcquiredResourceRegistry:
         size_i = max(0, int(size_bytes))
         resolved_lp = Path(local_path).expanduser().resolve()
         resolved_root = self.root.expanduser().resolve()
+        inferred_accessible = _path_is_within_root(resolved_lp, resolved_root)
+        eff_sandbox_accessible = (
+            inferred_accessible if sandbox_accessible is None else bool(sandbox_accessible)
+        )
+        eff_storage_scope = (
+            str(storage_scope).strip()
+            if storage_scope and str(storage_scope).strip()
+            else ("acquired_models_dir" if eff_sandbox_accessible else "host_hf_cache_only")
+        )
         try:
             rel_path = resolved_lp.relative_to(resolved_root).as_posix()
         except ValueError:
@@ -1444,6 +1483,8 @@ class AcquiredResourceRegistry:
             "resolved_revision": eff_resolved,
             "local_path": str(resolved_lp),
             "rel_path": rel_path,
+            "sandbox_accessible": eff_sandbox_accessible,
+            "storage_scope": eff_storage_scope,
             "size_bytes": size_i,
             "size_mb": round(size_i / (1024 * 1024), 2),
             "files_count": max(0, int(files_count)),
@@ -2688,13 +2729,38 @@ def _companion_framework_for_repo(repo_id: str) -> tuple[str, str] | None:
 
 
 def _inspect_local_weight_snapshot(local_dir: Path) -> dict[str, Any]:
-    """Fast local inspection of downloaded weight files and optional ``config.json``."""
+    """Fast local inspection of downloaded weight files and optional ``config.json``.
+
+    Safely resolves in-root symlinks and HuggingFace Hub snapshot symlinks (``snapshots/<rev>/* ->
+    ../../blobs/<sha>``) while strictly ignoring symlinks escaping allowed roots and deduplicating
+    shared blob inodes.
+    """
 
     weight_files: list[str] = []
     has_config_json = False
     config_model_type: str | None = None
     if local_dir.is_dir() and not local_dir.is_symlink():
         root_res = local_dir.resolve()
+        allowed_roots: list[Path] = [root_res]
+        if root_res.parent.name == "snapshots" and root_res.parent.parent.name.startswith("models--"):
+            with contextlib.suppress(OSError):
+                allowed_roots.append(root_res.parent.parent.resolve())
+        hf_hub_raw = os.environ.get("HF_HUB_CACHE", "").strip()
+        hf_home_raw = os.environ.get("HF_HOME", "").strip()
+        hf_hub_p = (
+            Path(hf_hub_raw).expanduser()
+            if hf_hub_raw
+            else (
+                (Path(hf_home_raw).expanduser() if hf_home_raw else (Path.home() / ".cache" / "huggingface"))
+                / "hub"
+            )
+        )
+        if hf_hub_p.is_dir():
+            with contextlib.suppress(OSError, ValueError):
+                hf_hub_res = hf_hub_p.resolve()
+                if root_res.is_relative_to(hf_hub_res):
+                    allowed_roots.append(hf_hub_res)
+        seen_weight_inodes: set[tuple[int, int]] = set()
         for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
             base = Path(dirpath)
             dirnames[:] = [d for d in dirnames if not d.startswith(".") and not (base / d).is_symlink()]
@@ -2703,16 +2769,29 @@ def _inspect_local_weight_snapshot(local_dir: Path) -> dict[str, Any]:
                     continue
                 fpath = base / fname
                 try:
-                    st = fpath.lstat()
-                except OSError:
+                    lst = fpath.lstat()
+                    if stat.S_ISREG(lst.st_mode):
+                        st = lst
+                        read_path = fpath
+                    elif stat.S_ISLNK(lst.st_mode):
+                        target = fpath.resolve(strict=True)
+                        if not any(target.is_relative_to(r) for r in allowed_roots):
+                            continue
+                        st = target.stat()
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                        read_path = target
+                    else:
+                        continue
+                except (OSError, RuntimeError, ValueError):
                     continue
-                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                if st.st_size <= 0:
                     continue
                 rel_name = fpath.relative_to(root_res).as_posix()
                 if fname == "config.json" and not has_config_json:
                     has_config_json = True
                     with contextlib.suppress(OSError, ValueError):
-                        cfg_obj = json.loads(fpath.read_text(encoding="utf-8"))
+                        cfg_obj = json.loads(read_path.read_text(encoding="utf-8"))
                         if isinstance(cfg_obj, dict):
                             mt = cfg_obj.get("model_type")
                             if isinstance(mt, str) and mt.strip():
@@ -2720,7 +2799,10 @@ def _inspect_local_weight_snapshot(local_dir: Path) -> dict[str, Any]:
                             elif isinstance(cfg_obj.get("architectures"), list) and cfg_obj["architectures"]:
                                 config_model_type = str(cfg_obj["architectures"][0]).strip() or None
                 if Path(fname.lower()).suffix in _MODEL_WEIGHT_EXTS:
-                    weight_files.append(rel_name)
+                    inode_key = (int(st.st_dev), int(st.st_ino))
+                    if inode_key not in seen_weight_inodes:
+                        seen_weight_inodes.add(inode_key)
+                        weight_files.append(rel_name)
     return {
         "has_weight_files": bool(weight_files),
         "weight_files_count": len(weight_files),
@@ -3101,6 +3183,8 @@ def download_model_weights(
                 "resolved_revision": recorded["resolved_revision"],
                 "local_path": recorded["local_path"],
                 "rel_path": recorded["rel_path"],
+                "sandbox_accessible": recorded["sandbox_accessible"],
+                "storage_scope": recorded["storage_scope"],
                 "size_bytes": size_bytes,
                 "size_mb": recorded["size_mb"],
                 "files_count": files_count,
@@ -3337,6 +3421,8 @@ def download_model_weights(
                 "resolved_revision": recorded["resolved_revision"],
                 "local_path": recorded["local_path"],
                 "rel_path": recorded["rel_path"],
+                "sandbox_accessible": recorded["sandbox_accessible"],
+                "storage_scope": recorded["storage_scope"],
                 "size_bytes": size_bytes,
                 "size_mb": recorded["size_mb"],
                 "files_count": files_count,

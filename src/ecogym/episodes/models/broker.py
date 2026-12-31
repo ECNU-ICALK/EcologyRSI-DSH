@@ -4777,6 +4777,11 @@ class ModelBroker:
                     else None
                 )
             )
+            blend_stepdown_reason = (
+                metrics.get("blend_stepdown_reason")
+                if "blend_stepdown_reason" in metrics
+                else item.get("blend_stepdown_reason")
+            )
             safety = _policy_contract.evaluate_artifact_inference_safety(
                 action_policy_enforced=action_policy_enforced,
                 control_blind=control_blind,
@@ -4791,6 +4796,11 @@ class ModelBroker:
                 blend_weight_curve=blend_weight_curve,
                 has_action_policy=has_action_policy,
                 require_positive_gain_when_missing=False,
+                blend_stepdown_reason=(
+                    str(blend_stepdown_reason).strip()
+                    if isinstance(blend_stepdown_reason, str) and blend_stepdown_reason.strip()
+                    else None
+                ),
             )
             safe_for_inference = bool(safety["safe_for_inference"])
             eff_blend_uq_gain = (
@@ -4805,6 +4815,13 @@ class ModelBroker:
                 and isinstance(metrics.get("eval_with_online_adaptation"), Mapping)
             ):
                 adapt_ev = metrics["eval_with_online_adaptation"]
+                adapt_curve = (
+                    adapt_ev.get("blend_weight_curve")
+                    if isinstance(adapt_ev.get("blend_weight_curve"), Sequence)
+                    and not isinstance(adapt_ev.get("blend_weight_curve"), (str, bytes))
+                    else None
+                )
+                adapt_stepdown = adapt_ev.get("blend_stepdown_reason")
                 adapt_safety = _policy_contract.evaluate_artifact_inference_safety(
                     action_policy_enforced=action_policy_enforced,
                     control_blind=control_blind,
@@ -4820,8 +4837,14 @@ class ModelBroker:
                     calibration_pre_mean=_opt_finite_float(adapt_ev.get("pre_mean")),
                     calibration_uq_mean=_opt_finite_float(adapt_ev.get("mean")),
                     blend_w=_opt_finite_float(adapt_ev.get("blend_w")),
+                    blend_weight_curve=adapt_curve,
                     has_action_policy=has_action_policy,
                     require_positive_gain_when_missing=False,
+                    blend_stepdown_reason=(
+                        str(adapt_stepdown).strip()
+                        if isinstance(adapt_stepdown, str) and adapt_stepdown.strip()
+                        else None
+                    ),
                 )
                 if adapt_safety["safe_for_inference"]:
                     safe_for_inference = True
@@ -5542,11 +5565,22 @@ class ModelBroker:
             reg = AcquiredResourceRegistry(safe_root)
             existing = reg.get_model(repo_id)
             if existing is not None:
-                with self._hf_fallback_lock:
-                    self._recorded_hf_fallbacks.add(repo_key)
-                return existing
+                existing_reason = str(existing.get("reason") or "")
+                needs_heal = existing_reason.startswith("host_catalog_hf_fallback:") and (
+                    not isinstance(existing.get("capability_probe"), Mapping)
+                    or (int(existing.get("files_count") or 0) == 0 and int(existing.get("size_bytes") or 0) == 0)
+                )
+                if not needs_heal:
+                    with self._hf_fallback_lock:
+                        self._recorded_hf_fallbacks.add(repo_key)
+                    return existing
             raw_lp = str(prov.get("local_path") or "").strip()
             lp_path = Path(raw_lp).expanduser() if raw_lp else (safe_root / repo_id.replace("/", "__"))
+            lp_in_safe_root = False
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                lp_in_safe_root = bool(lp_path.resolve().is_relative_to(safe_root.resolve()))
+            sandbox_accessible = bool(lp_in_safe_root and (bool(raw_lp) or lp_path.is_dir()))
+            storage_scope = "acquired_models_dir" if sandbox_accessible else "host_hf_cache_only"
             size_bytes = 0
             files_count = 0
             if lp_path.is_dir() and not lp_path.is_symlink():
@@ -5600,9 +5634,58 @@ class ModelBroker:
                             seen_inodes.add(inode_key)
                             size_bytes += int(st.st_size)
                             files_count += 1
-            from .acquire import classify_weight_execution_contract
+            from .acquire import classify_weight_execution_contract, probe_acquired_weights_contract
 
             contract = classify_weight_execution_contract(repo_id)
+            worker_py: Path | None = (
+                self._explicit_python if self._explicit_python is not None else resolve_model_python()
+            )
+            cap_probe: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                cap_probe = probe_acquired_weights_contract(
+                    repo_id,
+                    lp_path,
+                    model_python=worker_py,
+                    timeout=10.0,
+                )
+            if not isinstance(cap_probe, Mapping):
+                fallback_probe: dict[str, Any] | None = None
+                with contextlib.suppress(Exception):
+                    from .catalog import probe_capabilities
+
+                    caps = probe_capabilities(self.device)
+                    caps_models = caps.get("models") if isinstance(caps, Mapping) else None
+                    cap_entry = caps_models.get(model_id) if isinstance(caps_models, Mapping) else None
+                    hw = caps.get("hardware") if isinstance(caps, Mapping) else None
+                    if isinstance(cap_entry, Mapping):
+                        cap_status = str(cap_entry.get("status") or "").strip().lower()
+                        missing_pkgs = cap_entry.get("missing_packages")
+                        comp_ok = cap_status in ("ready", "uncached") or (
+                            cap_status not in ("missing_dep", "unsupported", "cuda_only")
+                            and isinstance(missing_pkgs, Sequence)
+                            and len(missing_pkgs) == 0
+                        )
+                        sm_maj = hw.get("cuda_sm_major") if isinstance(hw, Mapping) else None
+                        sm_min = hw.get("cuda_sm_minor") if isinstance(hw, Mapping) else None
+                        fallback_probe = {
+                            "importable": comp_ok,
+                            "version": None,
+                            "error": None if comp_ok else str(cap_entry.get("reason") or ""),
+                            "loader_matched": comp_ok,
+                            "loader_symbol": None,
+                            "device": str((hw or {}).get("effective_device") or "cpu"),
+                            "cuda_available": bool((hw or {}).get("cuda_available", False)),
+                            "cuda_sm": (
+                                [int(sm_maj), int(sm_min)]
+                                if isinstance(sm_maj, int) and isinstance(sm_min, int)
+                                else None
+                            ),
+                        }
+                cap_probe = _policy_contract.evaluate_weight_capability(
+                    contract,
+                    fallback_probe,
+                    has_weight_files=bool(files_count > 0),
+                )
             recorded = reg.record_model(
                 repo_id,
                 local_path=lp_path,
@@ -5611,6 +5694,9 @@ class ModelBroker:
                 files_count=files_count,
                 reason=f"host_catalog_hf_fallback:{model_id}",
                 execution_contract=contract,
+                capability_probe=cap_probe,
+                sandbox_accessible=sandbox_accessible,
+                storage_scope=storage_scope,
             )
             with self._hf_fallback_lock:
                 self._recorded_hf_fallbacks.add(repo_key)
