@@ -847,7 +847,7 @@ class TestV42GatewayStallCapAndColabSync(unittest.TestCase):
         sys.modules[spec.name] = bcr
         spec.loader.exec_module(bcr)
 
-        self.assertEqual(bcr.DEFAULT_RELEASE, "v43")
+        self.assertEqual(bcr.DEFAULT_RELEASE, "v44")
         self.assertEqual(bcr.validate_core_purity(REPO_ROOT), [])
 
         for nb_path, is_mode_b in ((MODE_A_NB, False), (MODE_B_NB, True)):
@@ -890,14 +890,14 @@ class TestV42GatewayStallCapAndColabSync(unittest.TestCase):
 
                 # Verify _update_template_notebook stamps EXPECTED_SRC_SHA, EXPECTED_GIT_COMMIT & EXPECTED_RELEASE_TAG!
                 synced = bcr._update_template_notebook(
-                    nb, release_tag="v43", git_sha="deadbee", src_sha="a" * 64,
+                    nb, release_tag="v44", git_sha="deadbee", src_sha="a" * 64,
                 )
                 c3_synced = "".join(synced["cells"][3]["source"])
                 c4_synced = "".join(synced["cells"][4]["source"])
                 self.assertIn('EXPECTED_SRC_SHA = "' + "a" * 64 + '"', c3_synced)
                 self.assertIn('EXPECTED_GIT_COMMIT = "deadbee"', c3_synced)
-                self.assertIn('EXPECTED_RELEASE_TAG = "V43"', c3_synced)
-                self.assertIn('EXPECTED_RELEASE_TAG = "V43"', c4_synced)
+                self.assertIn('EXPECTED_RELEASE_TAG = "V44"', c3_synced)
+                self.assertIn('EXPECTED_RELEASE_TAG = "V44"', c4_synced)
                 self.assertIn("ledger_verifications_summary.json", c3)
 
         # Verify ledger verification summary tarball extraction logic end-to-end on real SQLite ledger

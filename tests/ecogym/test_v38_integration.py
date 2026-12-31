@@ -1261,7 +1261,7 @@ class TestV38CrossWSSeamsEndToEnd(unittest.TestCase):
         rel = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = rel
         spec.loader.exec_module(rel)
-        self.assertEqual(rel.DEFAULT_RELEASE, "v43")
+        self.assertEqual(rel.DEFAULT_RELEASE, "v44")
         nb_b = json.loads((REPO_ROOT / rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
         c4_src = "".join(nb_b["cells"][4]["source"])
         self.assertIn("ECOGYM_COLAB_ALLOW_OVER_11H", c4_src)

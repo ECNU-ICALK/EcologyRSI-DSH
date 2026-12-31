@@ -155,6 +155,7 @@ from ..evaluation.gates import (
     LOCAL_TASK_SPARSE_REF_ORIGINS,
     LOCAL_TASK_SPARSE_SE_SCALE,
     PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES,
+    PARETO_MODULARIZE_DEFAULT_MIN_REDUCED_WITH_NEW_MODULE,
     PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO,
     CandidateValidityVerdict,
     GatePolicy,
@@ -2626,13 +2627,14 @@ def _evaluate_standalone_artifact_ood_gate(
     calibration_uq_mean: float | None = None,
     blend_w: float | None = None,
     blend_weight_curve: Sequence[Mapping[str, Any]] | None = None,
+    blend_stepdown_reason: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate Mode B standalone artifact OOD & inference-safety gate via the ``policy_contract`` SSoT.
 
     Computes the OOD cap ``recommended_blend_w <= 0.25`` FIRST, evaluates ``effective_blend_uq_gain`` at
     the capped weight (using ``blend_weight_curve`` over ``w <= cap``), and then requires
     ``(action_policy_enforced or control_blind)`` AND ``effective_blend_uq_gain > 0`` AND ``probe_passed``
-    for ``safe_for_inference=True``.
+    (and zero unrescued severe-OOD collapse) for ``safe_for_inference=True``.
     """
 
     from ..episodes.models.policy_contract import evaluate_artifact_inference_safety
@@ -2653,6 +2655,11 @@ def _evaluate_standalone_artifact_ood_gate(
         require_positive_gain_when_missing=True,
         pre_to_uq_drop_threshold=OOD_PRE_TO_UQ_DROP_THRESHOLD,
         ood_max_blend_w=OOD_OVERFIT_MAX_BLEND_W,
+        blend_stepdown_reason=(
+            str(blend_stepdown_reason).strip()
+            if isinstance(blend_stepdown_reason, str) and blend_stepdown_reason.strip()
+            else None
+        ),
     )
     pre_f = finite_float(calibration_pre_mean)
     uq_f = finite_float(calibration_uq_mean)
@@ -2676,6 +2683,8 @@ def _evaluate_standalone_artifact_ood_gate(
         "effective_blend_uq_gain": safety["effective_blend_uq_gain"],
         "pre_to_uq_drop": pre_to_uq_drop,
         "ood_overfit_warning": ood_overfit_warning,
+        "severe_ood_overfit": bool(safety.get("severe_ood_overfit", False)),
+        "severe_ood_blocked": bool(safety.get("severe_ood_blocked", False)),
         "unsafe_reasons": list(safety["unsafe_reasons"]),
     }
 WEAK_START_THRESHOLD = 0.05  # visible local score at/above which mid-tier anchoring risk can trigger
@@ -2725,7 +2734,7 @@ NEAR_DUPLICATE_SIBLING_ERR_CORR = 0.95  # error-correlation floor confirming sam
 NEAR_DUPLICATE_SIBLING_SCORE_GAP = 0.005  # score-gap ceiling below which 90%+ same-family siblings are clones
 NEAR_DUPLICATE_EXTREME_OVERLAP = 0.95  # extreme diff overlap forcing clone block even when diff_fams=True
 NEAR_DUPLICATE_EXTREME_ERR_CORR = 0.99  # near-identical error correlation forcing clone block even when diff_fams=True
-PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED = 50  # min predictor reduction when new_module_lines >= 100
+PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED = PARETO_MODULARIZE_DEFAULT_MIN_REDUCED_WITH_NEW_MODULE
 CATASTROPHIC_CUSTOM_TRAINER_UQ_MEAN = -0.25  # custom trainer uq_mean floor warning against premature dead_end notes
 SHORT_PANEL_MAX_P90_SEGMENT_LEN = 16.0  # short-panel segment-length ceiling for sequence-saturation steering
 SHORT_PANEL_MIN_FALSIFIED_SEQUENCE_FAMILIES = 2  # falsified sequence families triggering tabular steering
@@ -10407,7 +10416,7 @@ def _verified_pareto_modularize(
     min_incumbent_lines: int = PREDICTOR_MODULARIZE_HINT_LINES,
     min_reduction_ratio: float = PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO,
     min_extracted_lines: int = PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES,
-    min_module_extract_lines_reduced: int = PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED,
+    min_module_extract_lines_reduced: int | None = None,
 ) -> tuple[bool, int, int, int, int, list[str]]:
     """Verify whether ``cand_root`` qualifies as genuine behavior-preserving ``pareto_modularize`` vs ``ref_root``.
 
@@ -10461,6 +10470,8 @@ def _verified_pareto_modularize(
         if usage.get(mspec.id, 0) <= 0:
             continue
         entry_p = mspec.root / f"{mspec.entrypoint_module}.py"
+        if entry_p.is_symlink() or not entry_p.is_file():
+            continue
         impl_p = mspec.root / "impl.py"
         check_files = [entry_p] if entry_p == impl_p else [entry_p, impl_p]
         is_stub = False
@@ -10477,17 +10488,31 @@ def _verified_pareto_modularize(
             if py_p.is_symlink() or not py_p.is_file() or py_p.name == "contract_test.py":
                 continue
             with contextlib.suppress(OSError):
-                new_module_lines += len(py_p.read_text(encoding="utf-8", errors="replace").splitlines())
+                py_src = py_p.read_text(encoding="utf-8", errors="replace")
+                if is_scaffold_boilerplate_impl(py_src):
+                    continue
+                new_module_lines += len(py_src.splitlines())
 
     if not active_real_ids:
         return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
     lines_reduced = ref_lines - cand_lines
     reduction_ratio = float(lines_reduced) / float(ref_lines)
-    eff_mod_red_min = max(1, int(min_module_extract_lines_reduced))
+    eff_min_ext = max(1, int(min_extracted_lines))
+    eff_mod_red_min = (
+        max(1, int(min_module_extract_lines_reduced))
+        if min_module_extract_lines_reduced is not None
+        else max(
+            1,
+            min(
+                eff_min_ext,
+                max(PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED, eff_min_ext // 2),
+            ),
+        )
+    )
     qualified = (
         reduction_ratio + 1e-9 >= float(min_reduction_ratio)
-        or lines_reduced >= int(min_extracted_lines)
-        or (new_module_lines >= int(min_extracted_lines) and lines_reduced >= eff_mod_red_min)
+        or lines_reduced >= eff_min_ext
+        or (new_module_lines >= eff_min_ext and lines_reduced >= eff_mod_red_min)
     )
     return qualified, ref_lines, cand_lines, lines_reduced, new_module_lines, active_real_ids
 
@@ -10955,11 +10980,14 @@ def _classify_acquired_resource_bridges(
         else:
             storage_scope = str(mod.get("storage_scope") or "").strip().lower()
             source_tag = str(mod.get("source") or "").strip().lower()
+            reason_tag = str(mod.get("reason") or "").strip().lower()
             lp_str = str(mod.get("local_path") or "").strip()
             in_acq = _path_is_within_root(lp_str, acq_dir_str) if (lp_str and acq_dir_str) else None
-            if storage_scope == "host_hf_cache_only" or (
-                source_tag == "host_catalog_hf_fallback" and in_acq is not True
-            ):
+            is_host_fallback = (
+                source_tag == "host_catalog_hf_fallback"
+                or reason_tag.startswith("host_catalog_hf_fallback")
+            )
+            if storage_scope == "host_hf_cache_only" or (is_host_fallback and in_acq is not True):
                 sandbox_accessible = False
             elif in_acq is not None:
                 sandbox_accessible = bool(in_acq)
@@ -29888,6 +29916,17 @@ class EvolverTools:
                         else None
                     )
                 ),
+                blend_stepdown_reason=(
+                    eval_result.get("blend_stepdown_reason")
+                    if isinstance(eval_result.get("blend_stepdown_reason"), str)
+                    and eval_result.get("blend_stepdown_reason")
+                    else (
+                        eval_metrics.get("blend_stepdown_reason")
+                        if isinstance(eval_metrics.get("blend_stepdown_reason"), str)
+                        and eval_metrics.get("blend_stepdown_reason")
+                        else None
+                    )
+                ),
             )
             safe_for_inference = bool(ood_gate["safe_for_inference"])
             dry_obj_inv = train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None
@@ -30035,6 +30074,12 @@ class EvolverTools:
                                     and not isinstance(adapt_res.get("blend_weight_curve"), (str, bytes))
                                     else None
                                 ),
+                                blend_stepdown_reason=(
+                                    adapt_res.get("blend_stepdown_reason")
+                                    if isinstance(adapt_res.get("blend_stepdown_reason"), str)
+                                    and adapt_res.get("blend_stepdown_reason")
+                                    else None
+                                ),
                             )
                             frozen_buq = _coalesce_finite(
                                 eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")
@@ -30053,6 +30098,18 @@ class EvolverTools:
                                 "blend_pre_gain": adapt_res.get("blend_pre_gain"),
                                 "blend_probe_pass_rate": adapt_res.get("blend_probe_pass_rate"),
                                 "blend_probe_safe": adapt_res.get("blend_probe_safe"),
+                                **(
+                                    {"blend_weight_curve": list(adapt_res["blend_weight_curve"])}
+                                    if isinstance(adapt_res.get("blend_weight_curve"), Sequence)
+                                    and not isinstance(adapt_res.get("blend_weight_curve"), (str, bytes))
+                                    else {}
+                                ),
+                                **(
+                                    {"blend_stepdown_reason": adapt_res["blend_stepdown_reason"]}
+                                    if isinstance(adapt_res.get("blend_stepdown_reason"), str)
+                                    and adapt_res.get("blend_stepdown_reason")
+                                    else {}
+                                ),
                                 "pre_to_uq_drop": adapt_ood["pre_to_uq_drop"],
                                 "safe_for_inference": bool(adapt_ood["safe_for_inference"]),
                                 "recommended_blend_w": adapt_ood["recommended_blend_w"],

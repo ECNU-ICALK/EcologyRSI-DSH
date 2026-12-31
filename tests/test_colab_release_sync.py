@@ -172,21 +172,21 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / extra_rel, dst)
 
-            info1 = self.rel.build_release(troot, release_tag="v43", git_sha="deadbee")
-            self.assertEqual(info1["release"], "v43")
+            info1 = self.rel.build_release(troot, release_tag="v44", git_sha="deadbee")
+            self.assertEqual(info1["release"], "v44")
             self.assertEqual(len(info1["notebooks"]), len(self.rel.V31_VARIANTS))
-            self.assertTrue(all(p.startswith("dist/v43_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
+            self.assertTrue(all(p.startswith("dist/v44_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
             self.assertEqual(self.rel.check_release(troot, require_dist=True), [])
 
-            # Re-running build_release with default release_tag ("v43") is 100% idempotent
+            # Re-running build_release with default release_tag ("v44") is 100% idempotent
             snap_a = (troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8")
             snap_b = (troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8")
             info2 = self.rel.build_release(troot, git_sha="deadbee")
-            self.assertEqual(info2["release"], "v43")
+            self.assertEqual(info2["release"], "v44")
             self.assertEqual(info1["src_sha256"], info2["src_sha256"])
             self.assertEqual((troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8"), snap_a)
             self.assertEqual((troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"), snap_b)
-            self.assertEqual(self.rel.check_release(troot, release_tag="v43", require_dist=True), [])
+            self.assertEqual(self.rel.check_release(troot, release_tag="v44", require_dist=True), [])
 
     def test_v43_pf5_colab_contracts_hw_concurrency_idle_release_and_ws3_ws4_seam(self) -> None:
         import ast
@@ -256,9 +256,195 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_v44_cross_workstream_seams_bridge_pareto_and_ood_parity(self) -> None:
+        from ecogym.episodes.models.acquire import AcquiredResourceRegistry
+        from ecogym.episodes.models.policy_contract import evaluate_artifact_inference_safety
+        from ecogym.evaluation.gates import (
+            PARETO_MODULARIZE_DEFAULT_MIN_REDUCED_WITH_NEW_MODULE,
+            GatePolicy,
+            evaluate_pareto_modularize,
+        )
+        from ecogym.evaluation.suite import TaskPair, compare_suite
+        from ecogym.evolution.evolver import (
+            PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED,
+            _classify_acquired_resource_bridges,
+            _evaluate_standalone_artifact_ood_gate,
+            _verified_pareto_modularize,
+        )
+        from ecogym.task.suite import SuiteGates
+
+        # 1) WS-A <-> WS-B Seam: AcquiredResourceRegistry host-cache fallback -> _classify_acquired_resource_bridges
+        with tempfile.TemporaryDirectory() as tmp:
+            acq_root = Path(tmp) / "acquired_models"
+            acq_root.mkdir()
+            host_cache = Path(tmp) / "host_hf_cache" / "models--amazon--chronos-2"
+            host_cache.mkdir(parents=True)
+            (host_cache / "model.safetensors").write_bytes(b"weights")
+            reg = AcquiredResourceRegistry(acq_root)
+            rec = reg.record_model(
+                "amazon/chronos-2",
+                local_path=host_cache,
+                size_bytes=7,
+                files_count=1,
+                reason="host_catalog_hf_fallback:chronos2_cov",
+                sandbox_accessible=False,
+                storage_scope="host_hf_cache_only",
+            )
+            self.assertFalse(rec["sandbox_accessible"])
+            self.assertEqual(rec["storage_scope"], "host_hf_cache_only")
+            snap = {"acquired_models_dir": str(acq_root), "packages": [], "models": reg.list_models()}
+            caps_models = {
+                "chronos2_cov": {"status": "ready", "missing_packages": []},
+                "chronos2_univar": {"status": "ready", "missing_packages": []},
+            }
+            bridge = _classify_acquired_resource_bridges(snap, capabilities=caps_models)
+            self.assertIn("chronos2_cov", bridge["ready_pretrained_ids"])
+            self.assertIn("chronos2_univar", bridge["ready_pretrained_ids"])
+            self.assertIn("amazon/chronos-2", bridge["host_cache_only_weights"])
+            self.assertEqual(bridge["models"][0]["bridge_status"], "ecogym_models_unlocked")
+            self.assertFalse(bridge["models"][0]["sandbox_accessible"])
+            self.assertIn("download_model_weights", bridge["models"][0]["sandbox_accessibility_note"])
+
+            # Legacy synthetic snapshot with only reason="host_catalog_hf_fallback:chronos2_cov" also detected
+            legacy_snap = {
+                "packages": [],
+                "models": [
+                    {
+                        "repo_id": "amazon/chronos-2",
+                        "local_path": str(host_cache),
+                        "reason": "host_catalog_hf_fallback:chronos2_cov",
+                    }
+                ],
+            }
+            bridge_legacy = _classify_acquired_resource_bridges(legacy_snap, capabilities=caps_models)
+            self.assertIn("amazon/chronos-2", bridge_legacy["host_cache_only_weights"])
+            self.assertFalse(bridge_legacy["models"][0]["sandbox_accessible"])
+
+        # 2) WS-B <-> WS-C Seam: unified pareto_modularize predicate across evolver, gates, and compare_suite
+        self.assertEqual(
+            PARETO_MODULARIZE_DEFAULT_MIN_MODULE_EXTRACT_LINES_REDUCED,
+            PARETO_MODULARIZE_DEFAULT_MIN_REDUCED_WITH_NEW_MODULE,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc_dir = root / "inc"
+            cand_dir = root / "cand"
+            (inc_dir / "template").mkdir(parents=True)
+            (cand_dir / "template").mkdir(parents=True)
+            # 614L incumbent -> 522L candidate (-92L = -14.98%, <15% and <100L) + 258L active real module
+            (inc_dir / "template" / "predictor.py").write_text(
+                "\n".join(f"x_{i} = {i}" for i in range(614)) + "\n",
+                encoding="utf-8",
+            )
+            (cand_dir / "template" / "predictor.py").write_text(
+                "from harness_modules.feature_core import compute_core\n"
+                + "\n".join(f"x_{i} = {i}" for i in range(521))
+                + "\n",
+                encoding="utf-8",
+            )
+            mod_dir = cand_dir / "modules" / "feature_core"
+            mod_dir.mkdir(parents=True)
+            (mod_dir / "module.toml").write_text(
+                'schema = "ecogym.module/1"\n'
+                'id = "feature_core"\n'
+                "version = 1\n"
+                'kind = "transform"\n'
+                'scope = "predictor"\n'
+                'entrypoint = "impl:compute_core"\n'
+                'summary = "Extracted core feature pipeline."\n'
+                "timeout_ms = 2000\n"
+                'requires = ["numpy"]\n\n'
+                "[contract]\n"
+                'inputs = "scalar float"\n'
+                'outputs = "scalar float"\n'
+                "deterministic = true\n"
+                "causal = true\n"
+                "domain_agnostic = true\n\n"
+                "[attribution]\n"
+                'root_cause_class = "variance_overfit"\n'
+                'mechanism = "Modularized core feature transform."\n'
+                'generalization_scope = "Any numeric forecasting panel."\n'
+                'why_not_patch = "Reusable standalone transform primitive."\n'
+                "evidence_refs = []\n",
+                encoding="utf-8",
+            )
+            (mod_dir / "impl.py").write_text(
+                "def compute_core(v: float) -> float:\n"
+                + "\n".join(f"    v = v + {i}.0 * 0.0" for i in range(256))
+                + "\n    return v\n",
+                encoding="utf-8",
+            )
+            ok_ev, inc_l, cand_l, red_l, mod_l, mod_ids = _verified_pareto_modularize(cand_dir, inc_dir)
+            self.assertTrue(ok_ev)
+            self.assertEqual((inc_l, cand_l, red_l, mod_l, mod_ids), (614, 522, 92, 258, ["feature_core"]))
+            policy = GatePolicy()
+            self.assertTrue(
+                evaluate_pareto_modularize(
+                    policy,
+                    mean_delta=0.0,
+                    ci_lo=0.0,
+                    incumbent_predictor_lines=inc_l,
+                    candidate_predictor_lines=cand_l,
+                    verified_predictor_modules_added=len(mod_ids),
+                    new_module_lines=mod_l,
+                    active_predictor_modules_imported=True,
+                    hard_gates_passed=True,
+                    score_reason="below_practical_delta",
+                )
+            )
+            # compare_suite forwards new_module_lines natively into evaluate_pareto_modularize
+            import numpy as np
+
+            from ecogym.evaluation.harness import Evaluation
+            from tests.ecogym.helpers import synthetic_bench
+
+            bench = synthetic_bench()
+            stage = bench.stage("model_selection")
+            genome = bench.genome({
+                "solver": "recipe_ridge@1",
+                "params": {"terms": [{"op": "target_lag", "k": 0}], "scale": 0.0},
+            })
+            ev_same = Evaluation(genome, stage, stage.baseline, np.zeros(len(stage.cells)))
+            gates = SuiteGates(min_delta=0.005, confidence=0.95, task_cap=0.05)
+            pairs = [TaskPair(task=f"t{i}", candidate=(ev_same,), incumbent=(ev_same,), group="g1") for i in range(4)]
+            dec = compare_suite(
+                pairs,
+                gates,
+                seed="v44_seam",
+                deterministic=True,
+                incumbent_predictor_lines=inc_l,
+                candidate_predictor_lines=cand_l,
+                verified_predictor_modules_added=len(mod_ids),
+                new_module_lines=mod_l,
+            )
+            self.assertTrue(dec.adopted)
+            self.assertEqual(dec.reason, "pareto_modularize")
+            self.assertTrue(dec.pareto_modularize_adopted)
+
+        # 3) WS-A <-> WS-B Seam: severe-OOD & pre_uq_sign_inversion parity between policy_contract & evolver
+        kw = {
+            "action_policy_enforced": True,
+            "control_blind": False,
+            "blend_uq_gain": 0.020,
+            "probe_passed": True,
+            "blend_probe_safe": True,
+            "tasks_have_probes": True,
+            "calibration_pre_mean": 0.250,
+            "calibration_uq_mean": 0.130,
+            "blend_w": 0.20,
+            "blend_stepdown_reason": "pre_uq_sign_inversion",
+        }
+        direct = evaluate_artifact_inference_safety(**kw)
+        via_ev = _evaluate_standalone_artifact_ood_gate(**kw)
+        self.assertFalse(direct["safe_for_inference"])
+        self.assertFalse(via_ev["safe_for_inference"])
+        self.assertTrue(via_ev["severe_ood_blocked"])
+        self.assertIn("severe_ood_overfit_marginal_gain", via_ev["unsafe_reasons"])
+        self.assertEqual(via_ev["unsafe_reasons"], direct["unsafe_reasons"])
+
     def test_live_repo_colab_templates_and_dist_release_pass_check(self) -> None:
-        # Always validates live colab/ templates (AST, NEON overlay, V43 contracts, SHA parity vs deterministic src/)
-        # & core purity; when dist/ artifacts exist (after --release v43), validates tarball & all 6 V43 notebooks too.
+        # Always validates live colab/ templates (AST, NEON overlay, V44 contracts, SHA parity vs deterministic src/)
+        # & core purity; when dist/ artifacts exist (after --release v44), validates tarball & all 6 V44 notebooks too.
         has_dist = (REPO_ROOT / self.rel.SRC_TARBALL_REL).is_file()
         errors = self.rel.check_release(REPO_ROOT, release_tag=self.rel.DEFAULT_RELEASE, require_dist=has_dist)
         self.assertEqual(errors, [], f"Live repo release sync errors: {errors}")

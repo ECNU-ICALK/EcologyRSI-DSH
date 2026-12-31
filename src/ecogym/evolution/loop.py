@@ -11452,6 +11452,7 @@ class Evolution:
                         incumbent_predictor_lines=inc_pred_l_c,
                         candidate_predictor_lines=cand_pred_l_c,
                         verified_predictor_modules_added=added_mods_c,
+                        new_module_lines=new_mod_lines_c if new_mod_lines_c > 0 else None,
                         **({"deterministic": True} if pair_det else {}),
                     ).to_dict()
                     if active_mods_any_c > 0:

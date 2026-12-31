@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v43"
+DEFAULT_RELEASE = "v44"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -123,19 +123,20 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 7 路 V40/V42 跨账号实跑全量法医审计与 `faa40e3` 完成 V43 根因闭环——"
-    "Mode B TSFM 全面解除 6 项基建约束（协变量上限 32、9 分位点均值提取、宽尖峰护栏+`fit_min`、"
-    "因果未来插补、漂移/锯齿列过滤与 T4 原生 FP16 `including_emulation=False`）并落地 Chronos 异构键分组批推"
-    "（消除 HTTP 500 键错配）、分段面板 `valid_lengths` 裁切与 `tsfm_prep_version=10/11/12` 缓存隔离"
-    "（消除 497 步假平台塌陷与探针反转），以及离线预训练权重优先本地加载与 HF 符号链接真实体积登记；"
-    "内循环新增零进展 Shell 死循环熔断器（60/120 步外生止损）、Mode B `quadratic_probe` 纯 Python 拟合计时与"
-    "`upgrade_ratchet_eval` 180s 宽限+遥测，以及 `Δ≈0` 报错清零决胜通道；"
-    "模块与进化侧修复宿主 MCP 写入 root 属主锁死、AST 拦截未改脚手架空壳/死模块并豁免真实 `pareto_modularize` 重复拦截，"
-    "对 Track-2 自定义训练/导出制品强制实施静态纯净度与黑盒列名置换不变性校验，并清除 `schema_token_hardcoding` 误报、"
-    "死分支机制误标与新增在任报错汇总；"
-    "外循环与 Colab 全线落地冷启动/续跑统一的 CPU+RAM+GPU 硬件并发自适应（2 vCPU T4 自动收紧至 `c<=4`，可由 "
-    "`ECOGYM_FORCE_CONCURRENCY=1` 覆盖）、统计严格 `deterministic_template_beats_seed_agent` 种子脱困与违规种子单任务豁免，"
-    "以及动态版本横幅、完成后自动释放闲置 GPU 工作进程与 15 分钟保活窗口（`ECOGYM_POST_FINISH_HOLD_HOURS=0.25`）。"
+    "基于第二轮 `10:12Z`（+3.34h）4 路实跑增量法医审计完成 V44 根因闭环——"
+    "Mode B 修复 `evolver.py` 幻象 `model_context.capabilities` 导致的预装 Chronos TSFM 误锁死"
+    "（`bridge_status=ecogym_models_missing_package`），并在 `acquired_registry.json` 持久化 "
+    "`sandbox_accessible`/`storage_scope` 与离线 `capability_probe`（区分宿主机 HF 缓存与 "
+    "`ECOGYM_ACQUIRED_MODELS_DIR`，自愈旧版 0 字节回退存根），新增 `ecogym_train_sdk.find_acquired_model_dir` "
+    "路径解析与自定义训练器灾难性极低分预警；"
+    "短面板序列模型新增尺度不变严重 OOD 过拟合安全门控（`severe_ood_overfit_marginal_gain` 及 `pre_uq_sign_inversion` "
+    "前后端 `policy_contract`/`broker`/`evolver` 全链对齐）、内置序列训练器 OOD 自动在线适应评估以及隐藏集负增益家族转向引导；"
+    "进化与门控侧保护非在任 `beam_parent` 派生不覆盖积累的 `memory/lessons.md` 并拦截无故清空经验库、"
+    "豁免核心因果不变性标签（`control_monotonicity` 等）被错误 `REFUTE` 为 `overfit_trap`、"
+    "按 `model_tools.json` 多模型槽位缩放重复 IPC 提醒阈值、在 `_HOOK_RUNNER` 彻底隔离用户 `audit()` 的 `stdout` 输出、"
+    "修复扁平变体误将 `modules/*/contract_test.py` 判为临时脚本、"
+    "统一 `evolver`/`gates`/`suite`/`loop` 的 `pareto_modularize` 跨层谓词（支持 `new_module_lines >= 100` 且精简 `>= 50` 行）并规范化 `scikit-learn` 别名、"
+    "收敛 `antipatch` `ast.For` 标签元组误报与 `>=95%/err_corr>=0.99` 极端克隆旁路，并在 `triage.md` 高亮正增益在任 VOI 探针修复。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 

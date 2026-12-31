@@ -1330,6 +1330,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                   incumbent_predictor_lines: int | None = None,
                   candidate_predictor_lines: int | None = None,
                   verified_predictor_modules_added: int = 0,
+                  new_module_lines: int | None = None,
                   allow_pareto: bool = True) -> SuiteDecision:
     """``deterministic``: each version is one fixed program judged once per task (a template comparison without
     agents), so a task gain is exact. A candidate no task of which loses more than ``PARETO_TIE`` then passes on
@@ -2264,6 +2265,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             incumbent_predictor_lines=incumbent_predictor_lines,
             candidate_predictor_lines=candidate_predictor_lines,
             verified_predictor_modules_added=verified_predictor_modules_added,
+            new_module_lines=new_module_lines,
             hard_gates_passed=hard_gates_ok,
             score_reason=reason,
         ):

@@ -368,8 +368,11 @@ class TestV36ModeBEvolverGuardrails(unittest.TestCase):
             self.assertAlmostEqual(out["recommended_blend_w"], 0.25)
             self.assertIn("adapt_artifact_on_history", out["ood_overfit_warning"])
             self.assertIn("adapt_artifact_on_history", out["online_calibration_snippet"])
-            self.assertEqual(len(eval_calls), 1)
+            # V44 PF2-2: builtin sequence models with OOD warning also execute online-adaptation eval
+            self.assertEqual(len(eval_calls), 2)
+            self.assertTrue(str(eval_calls[1].get("label") or "").endswith(":online_adapt"))
             self.assertIsNotNone(eval_calls[0].get("wall_deadline"))
+            self.assertIsNotNone(eval_calls[1].get("wall_deadline"))
 
     def test_standalone_artifact_ood_gate_and_online_calibration_guidance(self) -> None:
         # 1) Gate truth table: requires (action_policy_enforced or control_blind) AND blend_uq_gain > 0 AND probe_passed
@@ -1411,7 +1414,7 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
-        self.assertEqual(mod.DEFAULT_RELEASE, "v43")
+        self.assertEqual(mod.DEFAULT_RELEASE, "v44")
         nb_b = json.loads((REPO_ROOT / mod.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
         c4_src = "".join(nb_b["cells"][4]["source"])
         _base_cfg, domain_cfgs = mod._extract_cell4_static_configs(c4_src)
