@@ -260,6 +260,34 @@ _PARENT_DIFF_VERDICTS = frozenset({
     VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
     VERDICT_INEFFECTIVE_NOOP,
 })
+PARETO_STRUCTURAL_REASONS: frozenset[str] = frozenset({
+    "pareto_modularize",
+    "pareto_speedup",
+    "pareto_probe_repair",
+})
+
+
+def _is_pareto_structural_candidate(rec: Mapping[str, Any] | None) -> bool:
+    """True when ``rec`` represents a passing/eligible score-preserving Pareto candidate
+    (``pareto_modularize``, ``pareto_speedup``, or ``pareto_probe_repair``).
+
+    Such candidates intentionally preserve accuracy (``Δ ≈ 0``, ``err_corr ≈ 1``) while delivering
+    modularization, speedup, or counterfactual probe repair; losing a multi-candidate tie-break to
+    a higher-scoring sibling MUST NEVER mislabel them ``INEFFECTIVE_NOOP`` or emit ``REFUTE``/``dead_end``.
+    """
+
+    if not isinstance(rec, Mapping):
+        return False
+    if rec.get("pareto_structural_pass"):
+        return True
+    reason_l = str(rec.get("reason") or "").strip().lower()
+    if reason_l in PARETO_STRUCTURAL_REASONS:
+        return True
+    return bool(
+        rec.get("pareto_modularize_adopted")
+        or rec.get("pareto_speedup_adopted")
+        or rec.get("pareto_probe_repair_adopted")
+    )
 
 
 def _clip(text: str, limit: int) -> str:
@@ -394,7 +422,11 @@ def _is_non_refutable_single_candidate(
 
     if not isinstance(rec, Mapping):
         return False
-    if _has_positive_template_scissors(rec) or _has_non_incumbent_base_protection(rec):
+    if (
+        _has_positive_template_scissors(rec)
+        or _has_non_incumbent_base_protection(rec)
+        or _is_pareto_structural_candidate(rec)
+    ):
         return True
     eff_verdict = verdict or str(rec.get("verdict") or "")
     mechs = _template_mech_tags(
@@ -452,6 +484,7 @@ def _ref_stats(
         if (
             _has_positive_template_scissors(rec)
             or _has_non_incumbent_base_protection(rec)
+            or _is_pareto_structural_candidate(rec)
             or (mech_id and _is_causal_invariant_accuracy_exempt(mech_id, rec))
         ):
             continue
@@ -469,6 +502,7 @@ def _ref_stats(
             if (
                 _has_positive_template_scissors(rec)
                 or _has_non_incumbent_base_protection(rec)
+                or _is_pareto_structural_candidate(rec)
                 or (mech_id and _is_causal_invariant_accuracy_exempt(mech_id, rec))
             ):
                 noise += 1
@@ -486,7 +520,9 @@ def _ref_stats(
             ):
                 severe_reg = True
         elif verdict == VERDICT_INEFFECTIVE_NOOP:
-            if mech_id and _is_causal_invariant_accuracy_exempt(mech_id, rec):
+            if _is_pareto_structural_candidate(rec) or (
+                mech_id and _is_causal_invariant_accuracy_exempt(mech_id, rec)
+            ):
                 noise += 1
             else:
                 noops += 1
@@ -503,6 +539,11 @@ def _ref_stats(
             else None
         )
         and not _has_non_incumbent_base_protection(
+            records_by_key.get((int(r.get("gen") or 0), str(r.get("cand") or "")))
+            if records_by_key
+            else None
+        )
+        and not _is_pareto_structural_candidate(
             records_by_key.get((int(r.get("gen") or 0), str(r.get("cand") or "")))
             if records_by_key
             else None
@@ -1066,7 +1107,7 @@ def _synthesize_deterministic_entries(
                     supporting_gens.add(gen)
                     recent_outcomes.append("pos")
             elif verdict in _NEGATIVE_VERDICTS:
-                if is_scissors or is_base_protected or is_causal_exempt:
+                if is_scissors or is_base_protected or is_causal_exempt or _is_pareto_structural_candidate(rec):
                     neutral += 1
                     if is_causal_exempt:
                         causal_exempt_count += 1
@@ -1093,7 +1134,9 @@ def _synthesize_deterministic_entries(
                         severe_unconfounded = True
             elif verdict == VERDICT_INEFFECTIVE_NOOP:
                 neutral += 1
-                if is_causal_exempt:
+                if _is_pareto_structural_candidate(rec):
+                    recent_outcomes.append("noise")
+                elif is_causal_exempt:
                     causal_exempt_count += 1
                     recent_outcomes.append("noise")
                 else:
@@ -1483,6 +1526,9 @@ def verify_playbook_delta(
                 break
             if op_type in ("REFUTE", "DEPRECATE") and _has_non_incumbent_base_protection(matched):
                 bad_reason = f"non_incumbent_base_improved_evidence:{matched.get('label')}"
+                break
+            if op_type in ("REFUTE", "DEPRECATE") and _is_pareto_structural_candidate(matched):
+                bad_reason = f"pareto_structural_pass_evidence:{matched.get('label')}"
                 break
             if (
                 op_mech_ids
@@ -2188,8 +2234,12 @@ def curate_round_deltas(
                     **common,
                 })
             elif verdict in _BAD_TRAILING_VERDICTS:
-                if is_eng_tag or _is_causal_invariant_accuracy_exempt(
-                    mech_id, rec, target_mechs=target_mechs
+                if (
+                    is_eng_tag
+                    or _is_pareto_structural_candidate(rec)
+                    or _is_causal_invariant_accuracy_exempt(
+                        mech_id, rec, target_mechs=target_mechs
+                    )
                 ):
                     continue
                 # Never emit permanent REFUTE ops from template-positive scissors divergence,
@@ -2297,7 +2347,10 @@ def audit_mechanism_coverage(
                 row["tradeoffs"] += 1
             elif verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
                 row["illusions"] += 1
-            elif verdict in (VERDICT_CONFIRMED_REGRESSION, VERDICT_INEFFECTIVE_NOOP):
+            elif (
+                verdict in (VERDICT_CONFIRMED_REGRESSION, VERDICT_INEFFECTIVE_NOOP)
+                and not _is_pareto_structural_candidate(rec)
+            ):
                 row["failures"] += 1
 
     for batch in screens or ():
@@ -2684,6 +2737,7 @@ __all__ = [
     "EXPLORATION_DIMENSIONS",
     "MAX_PLAYBOOK_ENTRIES",
     "MECHANISM_UNADOPTED_COOLDOWN_ROUNDS",
+    "PARETO_STRUCTURAL_REASONS",
     "PLAYBOOK_CATEGORIES",
     "PLAYBOOK_OPS",
     "PLAYBOOK_STATUSES",

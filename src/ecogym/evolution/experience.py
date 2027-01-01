@@ -69,6 +69,7 @@ from .playbook import (
     EVIDENCE_DELTA_TOL,
     EXPLORATION_DIMENSIONS,
     MAX_PLAYBOOK_ENTRIES,
+    PARETO_STRUCTURAL_REASONS,
     PLAYBOOK_CATEGORIES,
     PLAYBOOK_OPS,
     PLAYBOOK_STATUSES,
@@ -3473,6 +3474,7 @@ def _classify_verdict(
     template_only: bool = False,
     incumbent_stochastic_crash: bool = False,
     base_unadopted_failed: bool = False,
+    pareto_structural_pass: bool = False,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -3491,6 +3493,18 @@ def _classify_verdict(
         if horizons and min(horizons.values()) <= -0.003:
             flags.append("采纳但伴随单时距轻微回撤" if adopted else "过门但伴随单时距轻微回撤")
         return VERDICT_CONFIRMED_WIN, flags
+
+    is_pareto_structural = bool(
+        not hard_gate_rejected
+        and (pareto_structural_pass or reason_l in PARETO_STRUCTURAL_REASONS)
+    )
+    if is_pareto_structural:
+        pareto_tag = reason_l if reason_l in PARETO_STRUCTURAL_REASONS else "pareto_structural"
+        flags.append(
+            f"通过 {pareto_tag} 门控（保分 Δ={hidden_delta:+.4f}，仅因同轮多候选平局让位于优胜兄弟未采纳；"
+            "属有效结构/效率/探针改进，非无效空改，不触发 REFUTE）"
+        )
+        return VERDICT_INCONCLUSIVE_NOISE, flags
 
     if timeout_contaminated:
         flags.append(
@@ -4797,6 +4811,12 @@ def build_attribution_records(
                 err_corr = finite_float(matched_screen.get("err_corr"))
 
             passed_gate = bool(decision.get("adopted"))
+            pareto_structural_pass = bool(
+                str(reason or "").strip().lower() in PARETO_STRUCTURAL_REASONS
+                or decision.get("pareto_modularize_adopted")
+                or decision.get("pareto_speedup_adopted")
+                or decision.get("pareto_probe_repair_adopted")
+            )
             adopted = (cand.get("status") == "adopted") or (
                 bool(round_.get("finished")) and bool(name) and round_.get("adopted") == name
             )
@@ -4981,6 +5001,7 @@ def build_attribution_records(
                     template_only=cand_template_only,
                     incumbent_stochastic_crash=inc_stochastic_crash,
                     base_unadopted_failed=base_unadopted_failed,
+                    pareto_structural_pass=pareto_structural_pass,
                 )
             exp_check = _check_expectations(
                 spec,
@@ -5106,6 +5127,7 @@ def build_attribution_records(
                 **({"beam_parent": str(cand["beam_parent"])} if cand.get("beam_parent") else {}),
                 "status": str(cand.get("status") or ""),
                 "passed_gate": passed_gate,
+                **({"pareto_structural_pass": True} if pareto_structural_pass else {}),
                 "adopted": adopted,
                 "summary": summary,
                 "evidence_refs": list(spec.evidence_refs),
@@ -6571,7 +6593,9 @@ def build_experience_artifacts(
         if (
             rec.get("early_pruned")
             or rec.get("timeout_contaminated")
+            or rec.get("pareto_structural_pass")
             or str(rec.get("reason") or "") == "pruned_after_replicate_0"
+            or str(rec.get("reason") or "").strip().lower() in PARETO_STRUCTURAL_REASONS
         ):
             continue
         rec_verdict = str(rec.get("verdict") or "")
