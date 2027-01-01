@@ -158,6 +158,132 @@ def _canonical_role(role: Any) -> str:
     return "other"
 
 
+def _resolve_masked_future_columns_spec(
+    spec: Mapping[str, Any] | None,
+    mask_future_columns: Any = None,
+    mask_future_roles: Any = None,
+    *,
+    extra_masks: Sequence[Any] = (),
+    candidate_future_cols: Sequence[str] | None = None,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Resolve global or per-target ``mask_future_columns`` + ``mask_future_roles``.
+
+    Returns ``(global_masked, per_target_masked)`` where ``global_masked`` contains columns
+    masked for every target (safely droppable across all targets) and ``per_target_masked``
+    maps individual target names to their additional target-specific masked future columns.
+    """
+
+    global_set: set[str] = set()
+    target_sets: dict[str, set[str]] = {{}}
+    for raw in (mask_future_columns, *extra_masks):
+        if raw is None:
+            continue
+        if isinstance(raw, Mapping):
+            for k, v in raw.items():
+                tk = str(k or "").strip()
+                if not tk:
+                    continue
+                cols_k = set(_canonical_mask_future_columns(v))
+                if tk == "*":
+                    global_set.update(cols_k)
+                else:
+                    target_sets.setdefault(tk, set()).update(cols_k)
+        else:
+            global_set.update(_canonical_mask_future_columns(raw))
+
+    if mask_future_roles is not None:
+        if isinstance(mask_future_roles, str):
+            raw_roles = [mask_future_roles]
+        elif isinstance(mask_future_roles, (Sequence, set, frozenset)):
+            raw_roles = list(mask_future_roles)
+        else:
+            raw_roles = []
+        target_roles = {{_canonical_role(r) for r in raw_roles if str(r or "").strip()}}
+        raw_role_names = {{str(r).strip().lower() for r in raw_roles if str(r or "").strip()}}
+        if target_roles or raw_role_names:
+            role_by_col: dict[str, str] = {{}}
+            known_fcols: list[str] = []
+            pairings: dict[str, str] = {{}}
+            if isinstance(spec, Mapping):
+                for entry in spec.get("columns") or ():
+                    if isinstance(entry, Mapping) and entry.get("name"):
+                        role_by_col[str(entry["name"])] = str(entry.get("role") or "")
+                for entry in spec.get("known_future_specs") or ():
+                    if isinstance(entry, Mapping) and entry.get("name"):
+                        fname = str(entry["name"])
+                        known_fcols.append(fname)
+                        if entry.get("role"):
+                            role_by_col[fname] = str(entry["role"])
+                for col in spec.get("known_future_columns") or ():
+                    cname = str(col).strip()
+                    if cname and cname not in known_fcols:
+                        known_fcols.append(cname)
+                raw_pairings = spec.get("future_pairings")
+                if isinstance(raw_pairings, Mapping):
+                    pairings = {{str(k): str(v) for k, v in raw_pairings.items()}}
+            if candidate_future_cols:
+                for col in candidate_future_cols:
+                    cname = str(col).strip()
+                    if cname and cname not in known_fcols:
+                        known_fcols.append(cname)
+
+            check_cols = known_fcols if known_fcols else list(role_by_col.keys())
+            for cname in check_cols:
+                raw_r = role_by_col.get(cname, "")
+                if not raw_r and cname in pairings:
+                    raw_r = role_by_col.get(pairings[cname], "")
+                if not raw_r:
+                    continue
+                if _canonical_role(raw_r) in target_roles or str(raw_r).strip().lower() in raw_role_names:
+                    global_set.add(cname)
+
+    if not target_sets:
+        return sorted(global_set), {{}}
+
+    spec_targets = (
+        [str(t).strip() for t in (spec.get("targets") or ()) if str(t).strip()]
+        if isinstance(spec, Mapping)
+        else []
+    )
+    if spec_targets:
+        full_by_t = {{t: set(global_set) | target_sets.get(t, set()) for t in spec_targets}}
+        common = set.intersection(*full_by_t.values())
+        residual = {{
+            t: sorted(full_by_t[t] - common)
+            for t in sorted(spec_targets)
+            if full_by_t[t] - common
+        }}
+        return sorted(common), residual
+
+    residual = {{
+        t: sorted(cols - global_set)
+        for t, cols in sorted(target_sets.items())
+        if cols - global_set
+    }}
+    return sorted(global_set), residual
+
+
+def _pack_masked_future_columns_wire(
+    global_masked: Sequence[str],
+    per_target_masked: Mapping[str, Sequence[str]],
+) -> list[str] | dict[str, list[str]] | None:
+    g_list = sorted({{str(c).strip() for c in global_masked if str(c).strip()}})
+    if not per_target_masked:
+        return g_list if g_list else None
+    g_set = set(g_list)
+    packed: dict[str, list[str]] = {{}}
+    if g_list:
+        packed["*"] = g_list
+    for t in sorted(per_target_masked):
+        t_clean = str(t or "").strip()
+        if not t_clean:
+            continue
+        cols_t = sorted(g_set | {{str(c).strip() for c in per_target_masked[t] if str(c).strip()}})
+        if cols_t:
+            packed[t_clean] = cols_t
+    return packed if packed else None
+
+
 def _resolve_masked_future_columns(
     spec: Mapping[str, Any] | None,
     mask_future_columns: Any = None,
@@ -165,56 +291,13 @@ def _resolve_masked_future_columns(
     *,
     candidate_future_cols: Sequence[str] | None = None,
 ) -> list[str]:
-    masked = set(_canonical_mask_future_columns(mask_future_columns))
-    if mask_future_roles is None:
-        return sorted(masked)
-    if isinstance(mask_future_roles, str):
-        raw_roles = [mask_future_roles]
-    elif isinstance(mask_future_roles, (Sequence, set, frozenset)):
-        raw_roles = list(mask_future_roles)
-    else:
-        raw_roles = []
-    target_roles = {{_canonical_role(r) for r in raw_roles if str(r or "").strip()}}
-    raw_role_names = {{str(r).strip().lower() for r in raw_roles if str(r or "").strip()}}
-    if not target_roles and not raw_role_names:
-        return sorted(masked)
-
-    role_by_col: dict[str, str] = {{}}
-    known_fcols: list[str] = []
-    pairings: dict[str, str] = {{}}
-    if isinstance(spec, Mapping):
-        for entry in spec.get("columns") or ():
-            if isinstance(entry, Mapping) and entry.get("name"):
-                role_by_col[str(entry["name"])] = str(entry.get("role") or "")
-        for entry in spec.get("known_future_specs") or ():
-            if isinstance(entry, Mapping) and entry.get("name"):
-                fname = str(entry["name"])
-                known_fcols.append(fname)
-                if entry.get("role"):
-                    role_by_col[fname] = str(entry["role"])
-        for col in spec.get("known_future_columns") or ():
-            cname = str(col).strip()
-            if cname and cname not in known_fcols:
-                known_fcols.append(cname)
-        raw_pairings = spec.get("future_pairings")
-        if isinstance(raw_pairings, Mapping):
-            pairings = {{str(k): str(v) for k, v in raw_pairings.items()}}
-    if candidate_future_cols:
-        for col in candidate_future_cols:
-            cname = str(col).strip()
-            if cname and cname not in known_fcols:
-                known_fcols.append(cname)
-
-    check_cols = known_fcols if known_fcols else list(role_by_col.keys())
-    for cname in check_cols:
-        raw_r = role_by_col.get(cname, "")
-        if not raw_r and cname in pairings:
-            raw_r = role_by_col.get(pairings[cname], "")
-        if not raw_r:
-            continue
-        if _canonical_role(raw_r) in target_roles or str(raw_r).strip().lower() in raw_role_names:
-            masked.add(cname)
-    return sorted(masked)
+    global_masked, _ = _resolve_masked_future_columns_spec(
+        spec,
+        mask_future_columns,
+        mask_future_roles,
+        candidate_future_cols=candidate_future_cols,
+    )
+    return global_masked
 
 
 def _canonical_control_mask(raw: Any) -> dict[str, list[str]]:
@@ -358,6 +441,7 @@ def _tsfm_stage_cache_context_sig(
     f2p_list: list[int] | None,
     extra_params: Mapping[str, Any],
     empty_future: bool = False,
+    mask_cols_by_target: Mapping[str, Sequence[str]] | None = None,
 ) -> str:
     canonical_targets: list[str] = []
     canonical_horizons: list[int] = [1]
@@ -400,22 +484,30 @@ def _tsfm_stage_cache_context_sig(
         extra_digest = hashlib.sha256(
             repr((sorted(clean_extra.items()), sorted(spec_fields.items()))).encode("utf-8")
         ).hexdigest()[:24]
+    canon_pt_mask = {{
+        str(k): sorted({{str(c) for c in v if str(c).strip()}})
+        for k, v in sorted((mask_cols_by_target or {{}}).items())
+        if v
+    }}
+    sig_obj: dict[str, Any] = {{
+        "model_id": str(model_id),
+        "targets": canonical_targets,
+        "horizons": canonical_horizons,
+        "mask_cols": sorted({{str(c) for c in mask_cols}}),
+        "use_known_future": (None if use_known_future is None else bool(use_known_future)),
+        "context_length": int(context_length),
+        "hist_cols": [str(c) for c in hist_cols],
+        "fut_cols": [str(c) for c in fut_cols],
+        "has_future": bool(has_future),
+        "empty_future": bool(empty_future),
+        "has_segment": bool(has_segment),
+        "f2p": f2p_list,
+        "extra_options_digest": extra_digest,
+    }}
+    if canon_pt_mask:
+        sig_obj["mask_cols_by_target"] = canon_pt_mask
     raw_sig = json.dumps(
-        {{
-            "model_id": str(model_id),
-            "targets": canonical_targets,
-            "horizons": canonical_horizons,
-            "mask_cols": sorted({{str(c) for c in mask_cols}}),
-            "use_known_future": (None if use_known_future is None else bool(use_known_future)),
-            "context_length": int(context_length),
-            "hist_cols": [str(c) for c in hist_cols],
-            "fut_cols": [str(c) for c in fut_cols],
-            "has_future": bool(has_future),
-            "empty_future": bool(empty_future),
-            "has_segment": bool(has_segment),
-            "f2p": f2p_list,
-            "extra_options_digest": extra_digest,
-        }},
+        sig_obj,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -1251,7 +1343,7 @@ def forecast_tsfm(
     future: Any = None,
     use_raw_history: bool = True,
     use_known_future: bool | None = None,
-    mask_future_columns: Sequence[str] | None = None,
+    mask_future_columns: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
     mask_future_roles: Sequence[str] | None = None,
     covariates: Any = None,
     future_covariates: Any = None,
@@ -1265,9 +1357,11 @@ def forecast_tsfm(
     Accepts optional ``future`` as a first-class alias for ``future_covariates`` so templates can
     call ``forecast_tsfm(model_id, history, spec, future=future)`` seamlessly in both judge mode
     (preserving fast stage/probe dense warmup when ``future`` is unmodified) and array/HTTP mode.
-    Pass ``mask_future_columns`` or ``mask_future_roles`` (e.g. ``mask_future_roles=["action"]``)
-    to drop specific known-future columns cleanly inside the broker's batched dense stage warmup
-    cache while keeping ``source="raw_history"`` (zero per-origin batch-1 GPU serialization).
+    Pass ``mask_future_columns`` (either a global ``Sequence[str]`` or a per-target mapping
+    ``{{target_name: [col, ...], "*": [default_col, ...]}}``) or ``mask_future_roles`` (e.g.
+    ``mask_future_roles=["action"]``) to drop specific known-future columns cleanly inside the
+    broker's batched dense stage warmup cache while keeping ``source="raw_history"`` (zero
+    per-origin batch-1 GPU serialization).
     When ``use_known_future`` is ``None`` (the default), the broker automatically enables
     known-future covariates on tasks whose spec declares ``known_future_columns``. Pass
     ``use_known_future=False`` explicitly to force a past-only ablation.
@@ -1282,18 +1376,18 @@ def forecast_tsfm(
     param_masked = wire_params.pop("masked_future_columns", None)
     param_mask_alt = wire_params.pop("mask_future_columns", None)
     param_roles_alt = wire_params.pop("mask_future_roles", None)
-    combined_mask_cols = _canonical_mask_future_columns(mask_future_columns)
-    combined_mask_cols.extend(_canonical_mask_future_columns(param_masked))
-    combined_mask_cols.extend(_canonical_mask_future_columns(param_mask_alt))
+    extra_mask_sources = (param_masked, param_mask_alt)
     eff_roles = mask_future_roles if mask_future_roles is not None else param_roles_alt
-    sorted_masked = _resolve_masked_future_columns(
+    sorted_masked, per_target_masked = _resolve_masked_future_columns_spec(
         spec if isinstance(spec, Mapping) else None,
-        combined_mask_cols or None,
+        mask_future_columns,
         eff_roles,
+        extra_masks=extra_mask_sources,
         candidate_future_cols=req_fcols,
     )
-    if sorted_masked:
-        wire_params["masked_future_columns"] = sorted_masked
+    packed_mask = _pack_masked_future_columns_wire(sorted_masked, per_target_masked)
+    if packed_mask is not None:
+        wire_params["masked_future_columns"] = packed_mask
 
     if _is_judge_mode() and use_raw_history and covariates is None and future_covariates is None:
         raw_payload: dict[str, Any] = {{
@@ -1331,14 +1425,18 @@ def forecast_tsfm(
         if future is not None and (use_known_future is None or bool(use_known_future)):
             fcov_mat, fcov_cols = _to_future_array_with_cols(future, requested_columns=req_fcols)
             if eff_roles is not None and fcov_cols:
-                sorted_masked = _resolve_masked_future_columns(
+                sorted_masked, per_target_masked = _resolve_masked_future_columns_spec(
                     spec if isinstance(spec, Mapping) else None,
-                    sorted_masked or None,
+                    mask_future_columns,
                     eff_roles,
+                    extra_masks=extra_mask_sources,
                     candidate_future_cols=fcov_cols,
                 )
-                if sorted_masked:
-                    wire_params["masked_future_columns"] = sorted_masked
+                packed_mask = _pack_masked_future_columns_wire(sorted_masked, per_target_masked)
+                if packed_mask is not None:
+                    wire_params["masked_future_columns"] = packed_mask
+                else:
+                    wire_params.pop("masked_future_columns", None)
             if fcov_mat.size > 0:
                 caller_passed_future = True
                 raw_arrays = {{"future_covariates": fcov_mat}}
@@ -1393,6 +1491,7 @@ def forecast_tsfm(
                 f2p_raw_list,
                 wire_params,
                 empty_future=bool(raw_payload.get("empty_future", False)),
+                mask_cols_by_target=per_target_masked,
             )
             eff_ctx_local = max(1, int(context_length))
             use_len_local = min(int(raw_hmat.shape[0]), eff_ctx_local)
@@ -1493,14 +1592,18 @@ def forecast_tsfm(
     if eff_future is not None and (use_known_future is None or bool(use_known_future)):
         fcov_mat, fcov_cols = _to_future_array_with_cols(eff_future, requested_columns=req_fcols)
         if eff_roles is not None and fcov_cols:
-            sorted_masked = _resolve_masked_future_columns(
+            sorted_masked, per_target_masked = _resolve_masked_future_columns_spec(
                 spec if isinstance(spec, Mapping) else None,
-                sorted_masked or None,
+                mask_future_columns,
                 eff_roles,
+                extra_masks=extra_mask_sources,
                 candidate_future_cols=fcov_cols,
             )
-            if sorted_masked:
-                wire_params["masked_future_columns"] = sorted_masked
+            packed_mask = _pack_masked_future_columns_wire(sorted_masked, per_target_masked)
+            if packed_mask is not None:
+                wire_params["masked_future_columns"] = packed_mask
+            else:
+                wire_params.pop("masked_future_columns", None)
         f2p_arr = (
             np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
             if future_to_past_col_map is not None
@@ -1559,7 +1662,7 @@ def forecast_tsfm_batch(
     *,
     future: Any = None,
     use_known_future: bool | None = None,
-    mask_future_columns: Sequence[str] | None = None,
+    mask_future_columns: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
     mask_future_roles: Sequence[str] | None = None,
     covariates: Any = None,
     future_covariates: Any = None,
@@ -1583,8 +1686,9 @@ def forecast_tsfm_batch(
     - ``dict[col_name, 2D (T, H) or (N, H) array]`` (the exact ``future`` passed into ``fit()``),
     - 3D ``(T, H, F)`` or ``(N, H, F)`` array, or
     - sequence of ``N`` per-origin future DataFrames / dicts / 2D arrays.
-    Pass ``mask_future_columns`` or ``mask_future_roles`` (e.g. ``mask_future_roles=["action"]``)
-    for control-blind batched OOF calibration.
+    Pass ``mask_future_columns`` (global ``Sequence[str]`` or per-target mapping
+    ``{{target_name: [col, ...], "*": [default_col, ...]}}``) or ``mask_future_roles`` (e.g.
+    ``mask_future_roles=["action"]``) for global or per-target masked batched OOF calibration.
     """
 
     origins_arr = np.asarray(origins, dtype=np.int64).reshape(-1)
@@ -1599,18 +1703,18 @@ def forecast_tsfm_batch(
     param_masked = wire_params.pop("masked_future_columns", None)
     param_mask_alt = wire_params.pop("mask_future_columns", None)
     param_roles_alt = wire_params.pop("mask_future_roles", None)
-    combined_mask_cols = _canonical_mask_future_columns(mask_future_columns)
-    combined_mask_cols.extend(_canonical_mask_future_columns(param_masked))
-    combined_mask_cols.extend(_canonical_mask_future_columns(param_mask_alt))
+    extra_mask_sources = (param_masked, param_mask_alt)
     eff_roles = mask_future_roles if mask_future_roles is not None else param_roles_alt
-    sorted_masked = _resolve_masked_future_columns(
+    sorted_masked, per_target_masked = _resolve_masked_future_columns_spec(
         spec if isinstance(spec, Mapping) else None,
-        combined_mask_cols or None,
+        mask_future_columns,
         eff_roles,
+        extra_masks=extra_mask_sources,
         candidate_future_cols=req_fcols,
     )
-    if sorted_masked:
-        wire_params["masked_future_columns"] = sorted_masked
+    packed_mask = _pack_masked_future_columns_wire(sorted_masked, per_target_masked)
+    if packed_mask is not None:
+        wire_params["masked_future_columns"] = packed_mask
 
     hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
     if hist_mat.ndim == 1:
@@ -1738,14 +1842,18 @@ def forecast_tsfm_batch(
                     f"or history rows ({{n_rows}})"
                 )
             if eff_roles is not None and fcov_cols:
-                sorted_masked = _resolve_masked_future_columns(
+                sorted_masked, per_target_masked = _resolve_masked_future_columns_spec(
                     spec if isinstance(spec, Mapping) else None,
-                    sorted_masked or None,
+                    mask_future_columns,
                     eff_roles,
+                    extra_masks=extra_mask_sources,
                     candidate_future_cols=fcov_cols,
                 )
-                if sorted_masked:
-                    wire_params["masked_future_columns"] = sorted_masked
+                packed_mask = _pack_masked_future_columns_wire(sorted_masked, per_target_masked)
+                if packed_mask is not None:
+                    wire_params["masked_future_columns"] = packed_mask
+                else:
+                    wire_params.pop("masked_future_columns", None)
             f2p_arr = (
                 np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
                 if future_to_past_col_map is not None

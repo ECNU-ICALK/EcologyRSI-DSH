@@ -2334,6 +2334,41 @@ _SUPPORTED_TSFM_MODELS: frozenset[str] = frozenset({
 _SAFE_TSFM_CONTROL_BLIND_BUCKETS: frozenset[str] = frozenset({"environment", "calendar", "forecast"})
 
 
+def _parse_tsfm_mask_future_columns(
+    raw: Any,
+    global_out: set[str],
+    by_target_out: dict[str, set[str]],
+) -> None:
+    """Parse global or per-target ``mask_future_columns`` into global & per-target sets."""
+
+    if raw is None:
+        return
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            tk = str(k or "").strip()
+            if not tk:
+                continue
+            if v is None:
+                cols_k: set[str] = set()
+            elif isinstance(v, str):
+                c = v.strip()
+                cols_k = {c} if c else set()
+            elif isinstance(v, (Sequence, set, frozenset)):
+                cols_k = {str(c).strip() for c in v if str(c).strip()}
+            else:
+                cols_k = set()
+            if tk == "*":
+                global_out.update(cols_k)
+            else:
+                by_target_out.setdefault(tk, set()).update(cols_k)
+    elif isinstance(raw, str):
+        c = raw.strip()
+        if c:
+            global_out.add(c)
+    elif isinstance(raw, (Sequence, set, frozenset)):
+        global_out.update(str(c).strip() for c in raw if str(c).strip())
+
+
 def _resolve_tsfm_action_policy(
     spec: Mapping[str, Any],
     params: Mapping[str, Any],
@@ -2363,11 +2398,34 @@ def _resolve_tsfm_action_policy(
         params.get("action_policy"),
         params.get("control_mask"),
     )
-    raw_mask_fcols = params.get("mask_future_columns")
-    if isinstance(raw_mask_fcols, str):
-        mask_fcols = {raw_mask_fcols.strip()} if raw_mask_fcols.strip() else set()
-    else:
-        mask_fcols = {str(c).strip() for c in (raw_mask_fcols or ()) if str(c).strip()}
+    mask_fcols_global: set[str] = set()
+    mask_fcols_by_target: dict[str, set[str]] = {}
+    _parse_tsfm_mask_future_columns(params.get("mask_future_columns"), mask_fcols_global, mask_fcols_by_target)
+    _parse_tsfm_mask_future_columns(params.get("masked_future_columns"), mask_fcols_global, mask_fcols_by_target)
+    raw_mask_roles = params.get("mask_future_roles")
+    if raw_mask_roles is not None:
+        if isinstance(raw_mask_roles, str):
+            role_items = [raw_mask_roles]
+        elif isinstance(raw_mask_roles, (Sequence, set, frozenset)):
+            role_items = [str(r) for r in raw_mask_roles if str(r or "").strip()]
+        else:
+            role_items = []
+        target_roles = {_canonical_role(r) for r in role_items if str(r or "").strip()}
+        raw_role_names = {str(r).strip().lower() for r in role_items if str(r or "").strip()}
+        pairings = (
+            {str(k): str(v) for k, v in (spec.get("future_pairings") or {}).items()}
+            if isinstance(spec, Mapping) and isinstance(spec.get("future_pairings"), Mapping)
+            else {}
+        )
+        check_fcols = list(fut_col_names) if fut_col_names else list(fut_roles.keys()) or list(col_roles.keys())
+        for cname in check_fcols:
+            raw_r = fut_roles.get(cname, "") or col_roles.get(cname, "")
+            if not raw_r and cname in pairings:
+                raw_r = col_roles.get(pairings[cname], "")
+            if not raw_r:
+                continue
+            if _canonical_role(raw_r) in target_roles or str(raw_r).strip().lower() in raw_role_names:
+                mask_fcols_global.add(cname)
 
     raw_hcols = params.get("history_columns")
     if not raw_hcols and isinstance(spec, Mapping):
@@ -2401,7 +2459,8 @@ def _resolve_tsfm_action_policy(
         "fut_roles": fut_roles,
         "action_policy": eff_pol,
         "control_mask": eff_mask,
-        "mask_future_columns": mask_fcols,
+        "mask_future_columns": mask_fcols_global,
+        "mask_future_columns_by_target": mask_fcols_by_target,
     }
 
 
@@ -2422,7 +2481,9 @@ def _tsfm_channel_masks_for_target(
     fut_roles: Mapping[str, str] = policy_ctx["fut_roles"]
     eff_pol = policy_ctx["action_policy"]
     eff_mask = policy_ctx["control_mask"]
-    mask_fcols: set[str] = policy_ctx["mask_future_columns"]
+    mask_fcols_global: set[str] = policy_ctx["mask_future_columns"]
+    mask_fcols_by_target: Mapping[str, set[str]] = policy_ctx.get("mask_future_columns_by_target") or {}
+    mask_fcols = mask_fcols_global | set(mask_fcols_by_target.get(t_name, ()))
     has_target_ctrl_mask = bool(eff_mask and (t_name in eff_mask or "*" in eff_mask))
 
     masked_past: set[int] = set()
