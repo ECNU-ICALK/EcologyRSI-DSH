@@ -2858,6 +2858,179 @@ def _resolve_active_modules_dir(
     return None
 
 
+def _scan_py_harness_module_refs(
+    py_path: Path,
+    known_ids: set[str],
+) -> tuple[set[str], bool]:
+    """Return ``(referenced_module_ids, is_dynamic)`` for a single Python file.
+
+    Conservatively sets ``is_dynamic=True`` on syntax/read errors, ``importlib``/``__import__``,
+    ``from harness_modules import *``, ``list_modules``, ``getattr``/escaping of the
+    ``harness_modules`` package object, or non-literal ``invoke``/``get_module`` calls.
+    """
+
+    try:
+        tree = ast.parse(py_path.read_text(encoding="utf-8", errors="replace"), filename=py_path.name)
+    except (OSError, SyntaxError):
+        return set(), True
+
+    pkg = RUNTIME_MODULES_PACKAGE
+    pkg_aliases: set[str] = set()
+    direct_dispatch: set[str] = set()
+    refs: set[str] = set()
+    str_bindings: dict[str, set[str]] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    str_bindings.setdefault(tgt.id, set()).add(node.value.value.strip())
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            str_bindings.setdefault(node.target.id, set()).add(node.value.value.strip())
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib" or alias.name.startswith("importlib."):
+                    return set(), True
+                if alias.name == pkg:
+                    pkg_aliases.add(alias.asname or pkg)
+                elif alias.name.startswith(f"{pkg}."):
+                    parts = alias.name.split(".")
+                    if len(parts) >= 2 and parts[1] in known_ids:
+                        refs.add(parts[1])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "importlib" or node.module.startswith("importlib."):
+                return set(), True
+            if node.module == pkg:
+                for alias in node.names:
+                    if alias.name == "*" or alias.name == "list_modules":
+                        return set(), True
+                    if alias.name in ("invoke", "get_module"):
+                        direct_dispatch.add(alias.asname or alias.name)
+                    elif alias.name in known_ids:
+                        refs.add(alias.name)
+            elif node.module.startswith(f"{pkg}."):
+                parts = node.module.split(".")
+                if len(parts) >= 2 and parts[1] in known_ids:
+                    refs.add(parts[1])
+
+    # Track Name nodes that are purely the `.value` of an `ast.Attribute` on a package alias.
+    attr_value_name_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id in pkg_aliases:
+                attr_value_name_ids.add(id(node.value))
+                if node.attr == "list_modules":
+                    return set(), True
+                if node.attr in known_ids:
+                    refs.add(node.attr)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                return set(), True
+            is_dispatch = (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in pkg_aliases
+                and node.func.attr in ("invoke", "get_module")
+            ) or (isinstance(node.func, ast.Name) and node.func.id in direct_dispatch)
+            if is_dispatch:
+                arg_nodes = [*node.args[:1], *(kw.value for kw in node.keywords if kw.arg == "module_id")]
+                if not arg_nodes:
+                    return set(), True
+                for arg_node in arg_nodes:
+                    if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str):
+                        val = arg_node.value.strip()
+                        if val in known_ids:
+                            refs.add(val)
+                    elif isinstance(arg_node, ast.Name) and arg_node.id in str_bindings:
+                        for val in str_bindings[arg_node.id]:
+                            if val in known_ids:
+                                refs.add(val)
+                    else:
+                        return set(), True
+
+    if pkg_aliases:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in pkg_aliases and id(node) not in attr_value_name_ids:
+                # Package object passed as a value (e.g. getattr(harness_modules, ...), helper(harness_modules))
+                return set(), True
+
+    return refs, False
+
+
+def _reachable_predictor_modules(
+    template: Path,
+    specs: Sequence[Any],
+) -> list[Any]:
+    """Filter ``specs`` to predictor-callable modules transitively referenced by ``template``.
+
+    When ``template`` has no Python files or uses any dynamic ``harness_modules`` lookup,
+    conservatively returns all ``specs`` so the digest never suffers a false cache hit.
+    """
+
+    by_id = {s.id: s for s in specs}
+    known_ids = set(by_id)
+    if not known_ids or not template.is_dir() or template.is_symlink():
+        return list(specs)
+
+    tpl_py_files: list[Path] = []
+    for py_path in sorted(template.rglob("*.py")):
+        if py_path.is_symlink() or not py_path.is_file():
+            continue
+        rel_parts = py_path.relative_to(template).parts
+        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+            continue
+        if rel_parts and rel_parts[0] == RUNTIME_MODULES_PACKAGE:
+            continue
+        tpl_py_files.append(py_path)
+
+    if not tpl_py_files:
+        return list(specs)
+
+    reached: set[str] = set()
+    queue: list[str] = []
+    for py_path in tpl_py_files:
+        refs, is_dyn = _scan_py_harness_module_refs(py_path, known_ids)
+        if is_dyn:
+            return list(specs)
+        for mid in sorted(refs):
+            if mid not in reached:
+                reached.add(mid)
+                queue.append(mid)
+
+    while queue:
+        mid = queue.pop(0)
+        spec = by_id[mid]
+        for dirpath, dirnames, filenames in os.walk(spec.root, topdown=True, followlinks=False):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".") and d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
+            )
+            rel_dir = Path(dirpath).relative_to(spec.root)
+            for fname in sorted(filenames):
+                if fname.startswith(".") or not fname.endswith(".py"):
+                    continue
+                if rel_dir == Path(".") and fname == "contract_test.py":
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                refs, is_dyn = _scan_py_harness_module_refs(fpath, known_ids)
+                if is_dyn:
+                    return list(specs)
+                for dep_id in sorted(refs):
+                    if dep_id not in reached:
+                        reached.add(dep_id)
+                        queue.append(dep_id)
+
+    return [by_id[mid] for mid in sorted(reached)]
+
+
 def _effective_template_digest(
     template: Path,
     *,
@@ -2873,6 +3046,9 @@ def _effective_template_digest(
         specs = [s for s in load_modules_from_dir(mod_root) if s.is_predictor_callable]
     except (ValueError, OSError):
         return base_dig
+    if not specs:
+        return base_dig
+    specs = _reachable_predictor_modules(template, specs)
     if not specs:
         return base_dig
     sha = hashlib.sha256(b"ecogym.template-with-modules/1\n")
@@ -3996,11 +4172,18 @@ def _is_stock_builtin_ecotk_file(rel: Path, py_path: Path) -> bool:
     return is_stock_builtin_ecotk_file(rel, py_path, stock_template_dir=_STOCK_SEED_TEMPLATE_DIR)
 
 
-def _template_user_python_modules(tpl_dir: Path) -> list[tuple[str, Path, int]]:
+def _template_user_python_modules(
+    tpl_dir: Path,
+    *,
+    exclude_variant_modules: bool = False,
+) -> list[tuple[str, Path, int]]:
     """Return ``(rel_posix, path, line_count)`` for all non-stock Python modules under ``tpl_dir``.
 
     Exempts ``ecotk/<name>`` in ``_BUILTIN_ECOTK_FILES`` ONLY when byte-identical to
     ``_STOCK_SEED_TEMPLATE_DIR / "ecotk" / name`` so edited builtin files are counted honestly.
+    When ``exclude_variant_modules=True`` (used only for flat ``variants/<v>/`` dirs whose
+    ``modules/`` subtree is validated separately by ``validate_modules``), skips valid
+    Mode A module directories ``modules/<id>/`` containing ``module.toml``.
     """
 
     if not tpl_dir.is_dir() or tpl_dir.is_symlink():
@@ -4010,16 +4193,32 @@ def _template_user_python_modules(tpl_dir: Path) -> list[tuple[str, Path, int]]:
         if not py_path.is_file() or py_path.is_symlink():
             continue
         rel = py_path.relative_to(tpl_dir)
+        if (
+            exclude_variant_modules
+            and len(rel.parts) >= 3
+            and rel.parts[0] == "modules"
+            and (tpl_dir / "modules" / rel.parts[1] / "module.toml").is_file()
+        ):
+            continue
         if _is_stock_builtin_ecotk_file(rel, py_path):
             continue
         modules.append((rel.as_posix(), py_path, len(_read_text(py_path, 400_000).splitlines())))
     return modules
 
 
-def _template_total_user_python_lines(tpl_dir: Path) -> int:
+def _template_total_user_python_lines(
+    tpl_dir: Path,
+    *,
+    exclude_variant_modules: bool = False,
+) -> int:
     """Count total lines across non-stock Python files under ``tpl_dir`` (``predictor.py`` + non-stock helpers)."""
 
-    return sum(lc for _, _, lc in _template_user_python_modules(tpl_dir))
+    return sum(
+        lc
+        for _, _, lc in _template_user_python_modules(
+            tpl_dir, exclude_variant_modules=exclude_variant_modules
+        )
+    )
 
 
 def _template_monolith_check(
@@ -4027,6 +4226,7 @@ def _template_monolith_check(
     *,
     ref_predictor_text: str | None = None,
     ref_template_dir: Path | None = None,
+    exclude_variant_modules: bool = False,
 ) -> tuple[str | None, str | None]:
     """V31 ``template/**/*.py`` complexity check: anti-DoS total cap only, per-file caps demoted to warnings.
 
@@ -4050,7 +4250,9 @@ def _template_monolith_check(
     pred_text = _read_text(pred_path, 400_000)
     pred_unchanged = ref_predictor_text is not None and pred_text == ref_predictor_text
     pred_line_count = len(pred_text.splitlines())
-    all_user_modules = _template_user_python_modules(tpl_dir)
+    all_user_modules = _template_user_python_modules(
+        tpl_dir, exclude_variant_modules=exclude_variant_modules
+    )
     helper_modules = [(rel_p, p, lc) for rel_p, p, lc in all_user_modules if rel_p != "predictor.py"]
     total_user_lines = sum(lc for _, _, lc in all_user_modules)
     ref_total_lines = (
@@ -8848,8 +9050,12 @@ def _format_probe_gate_failure_rates(
     elif inc_r is not None:
         rate_bits.append(f"实际在任通过率 {inc_r:.1%}")
     ac_r = finite_float(getattr(probe_verdict, "active_control_pass_rate", None))
+    req_ac_r = finite_float(getattr(probe_verdict, "required_active_control_pass_rate", None))
     if ac_r is not None:
-        rate_bits.append(f"主动控制探针通过率 {ac_r:.1%}")
+        if req_ac_r is not None and ac_r + 1e-9 < req_ac_r:
+            rate_bits.append(f"主动控制探针通过率 {ac_r:.1%}<{req_ac_r:.1%}")
+        else:
+            rate_bits.append(f"主动控制探针通过率 {ac_r:.1%}")
     grp_rates = getattr(probe_verdict, "group_probe_pass_rates", None) or {}
     req_grp_rates = getattr(probe_verdict, "required_group_probe_pass_rates", None) or {}
     if isinstance(grp_rates, Mapping) and isinstance(req_grp_rates, Mapping):
@@ -8863,6 +9069,19 @@ def _format_probe_gate_failure_rates(
         ]
         if bad_grps:
             rate_bits.append(f"分组下限未达标({', '.join(bad_grps[:3])})")
+    grp_ac_rates = getattr(probe_verdict, "group_active_control_pass_rates", None) or {}
+    req_grp_ac_rates = getattr(probe_verdict, "required_group_active_control_pass_rates", None) or {}
+    if isinstance(grp_ac_rates, Mapping) and isinstance(req_grp_ac_rates, Mapping):
+        bad_ac_grps = [
+            f"{g}={float(gr):.1%}<{float(req_grp_ac_rates[g]):.1%}"
+            for g, gr in sorted(grp_ac_rates.items())
+            if g in req_grp_ac_rates
+            and finite_float(gr) is not None
+            and finite_float(req_grp_ac_rates[g]) is not None
+            and float(gr) + 1e-9 < float(req_grp_ac_rates[g])
+        ]
+        if bad_ac_grps:
+            rate_bits.append(f"分组主动控制下限未达标({', '.join(bad_ac_grps[:3])})")
     return rate_bits
 
 
@@ -18896,6 +19115,40 @@ class EvolverTools:
                 shown["ok"] = False
                 shown["status"] = "duplicate"
                 rejected_post = True
+            elif ok_peers:
+                with self._lock:
+                    my_dig_nc = self._checked_template_digests.get(name) or self._template_digests.get(name)
+                    peer_digs_nc = [
+                        (other, self._checked_template_digests.get(other) or self._template_digests.get(other))
+                        for other in ok_peers
+                        if other != name
+                    ]
+                if my_dig_nc:
+                    all_b_nc = self._all_benches()
+                    my_ev_nc = self._get_cached_evals(LOCAL_STAGE, my_dig_nc, all_b_nc)
+                    if my_ev_nc:
+                        for other_nc, other_dig_nc in peer_digs_nc:
+                            if not other_dig_nc or self._has_substantive_non_template_diff_between(name, other_nc):
+                                continue
+                            other_ev_nc = self._get_cached_evals(LOCAL_STAGE, other_dig_nc, all_b_nc)
+                            if not other_ev_nc:
+                                continue
+                            ec_nc = multi_task_error_correlation(my_ev_nc, other_ev_nc)
+                            rms_nc = prediction_rms_distance(my_ev_nc, other_ev_nc)
+                            if (
+                                ec_nc is not None
+                                and ec_nc >= 0.995
+                                and (rms_nc is None or rms_nc <= 0.025)
+                            ):
+                                rms_txt_nc = f"、pred_rms_dist={rms_nc:.4f}" if rms_nc is not None else ""
+                                shown["warnings"] = [
+                                    *shown.get("warnings", []),
+                                    f"⚠ 跨候选近似克隆预警：候选 {name} 与已检兄弟 {other_nc} 预测高度接近"
+                                    f"（err_corr={ec_nc:.4f}{rms_txt_nc}；"
+                                    f"硬拦截线 err_corr≥{CLONAL_SIBLING_ERR_CORR:.3f} 且 "
+                                    f"pred_rms_dist≤{CLONAL_SIBLING_MAX_RMS_DIST:.2f}）；"
+                                    "建议增强模型族或特征正交性。",
+                                ]
         if shown.get("ok") and _is_pure_memory_lessons_only_edit(
             result.get("changes", []),
             effective_agent_changed=bool(result.get("effective_agent_changed")),
@@ -19725,6 +19978,7 @@ class EvolverTools:
             for item in results
             if item.get("status") == "ok" and tpl_digests.get(str(item.get("name") or ""))
         ]
+        results_by_name = {str(item.get("name") or ""): item for item in results if item.get("status") == "ok"}
         high_corr_pairs: list[dict[str, Any]] = []
         if len(ok_digests) >= 2:
             evals_by_name = {
@@ -19736,15 +19990,51 @@ class EvolverTools:
                 ea = evals_by_name.get(na)
                 if not ea:
                     continue
+                ma = finite_float(results_by_name.get(na, {}).get("mean"))
                 for j in range(i + 1, len(ok_digests)):
                     nb, db = ok_digests[j]
                     eb = evals_by_name.get(nb)
                     if not eb:
                         continue
                     pair_ec = 1.0 if da == db else multi_task_error_correlation(ea, eb)
-                    if pair_ec is not None and pair_ec >= FUNCTIONAL_ORTHOGONAL_ERR_CORR:
-                        high_corr_pairs.append({"pair": [na, nb], "err_corr": round(float(pair_ec), 4)})
-            high_corr_pairs.sort(key=lambda item: -item["err_corr"])
+                    pair_rms = 0.0 if da == db else prediction_rms_distance(ea, eb)
+                    mb = finite_float(results_by_name.get(nb, {}).get("mean"))
+                    score_gap = abs(ma - mb) if (ma is not None and mb is not None) else None
+                    clonal_risk = bool(
+                        da == db
+                        or (
+                            pair_ec is not None
+                            and pair_ec >= CLONAL_SIBLING_ERR_CORR
+                            and (pair_rms is None or pair_rms <= CLONAL_SIBLING_MAX_RMS_DIST)
+                            and (score_gap is None or score_gap < CLONAL_SIBLING_SCORE_GAP)
+                        )
+                    )
+                    if pair_ec is not None and (pair_ec >= FUNCTIONAL_ORTHOGONAL_ERR_CORR or clonal_risk):
+                        pair_rec: dict[str, Any] = {
+                            "pair": [na, nb],
+                            "err_corr": round(float(pair_ec), 4),
+                            **({"pred_rms_dist": round(float(pair_rms), 4)} if pair_rms is not None else {}),
+                            **({"score_gap": round(float(score_gap), 4)} if score_gap is not None else {}),
+                            **({"clonal_reject_risk": True} if clonal_risk else {}),
+                        }
+                        high_corr_pairs.append(pair_rec)
+                        if clonal_risk:
+                            rms_str = (
+                                f"、pred_rms_dist={pair_rms:.4f} ≤ {CLONAL_SIBLING_MAX_RMS_DIST:.2f}"
+                                if pair_rms is not None
+                                else ""
+                            )
+                            for this_n, peer_n in ((na, nb), (nb, na)):
+                                it_c = results_by_name.get(this_n)
+                                if it_c is not None and "clonal_peer_warning" not in it_c:
+                                    it_c["clonal_peer_warning"] = (
+                                        f"⚠ 预测克隆硬拦截预警：变体 `{this_n}` 与 `{peer_n}` "
+                                        "在本地检验期上几乎预测等价"
+                                        f"（err_corr={pair_ec:.4f} ≥ {CLONAL_SIBLING_ERR_CORR:.3f}{rms_str}）；"
+                                        "若同时提交为同代兄弟候选将被 check_candidate/collect 硬拦截为 duplicate，"
+                                        "请保留较优者并将另一候选改为实质异构模型族或特征方向。"
+                                    )
+            high_corr_pairs.sort(key=lambda item: (0 if item.get("clonal_reject_risk") else 1, -item["err_corr"]))
             high_corr_pairs = high_corr_pairs[:6]
         # V29 [P2-1]: Detect silent no-op screen thrashing when distinct template_digest variants produce
         # identical predictions or identical per-task scores (both within-batch and across calls in session).
@@ -19973,18 +20263,23 @@ class EvolverTools:
                     static_hits.append("model_tools校验")
                 for mw in mt_warns_s:
                     _add_warn(mw)
+                raw_var_dir = self.work / "variants" / vname
+                has_variant_modules = (
+                    (raw_var_dir / "modules").is_dir()
+                    and not (raw_var_dir / "modules").is_symlink()
+                )
                 mono_block, mono_warn = _template_monolith_check(
                     vdir,
                     ref_predictor_text=inc_pred_text,
                     ref_template_dir=inc_tpl_dir,
+                    exclude_variant_modules=(vdir == raw_var_dir and has_variant_modules),
                 )
                 if mono_block:
                     _add_blocker(mono_block)
                     static_hits.append("总代码规模超限")
                 if mono_warn:
                     _add_warn(mono_warn)
-                raw_var_dir = self.work / "variants" / vname
-                if (raw_var_dir / "modules").is_dir() and not (raw_var_dir / "modules").is_symlink():
+                if has_variant_modules:
                     var_mod_probs = validate_modules(
                         raw_var_dir,
                         forbidden_terms=getattr(self, "forbidden", ()),
@@ -20210,6 +20505,7 @@ class EvolverTools:
                 "ipc_calls_per_origin_warning",
                 "ecotk_sync_hint",
                 "sibling_duplicate_warning",
+                "clonal_peer_warning",
                 "noop_edit_warning",
                 "silent_fallback_warning",
                 "stderr_warning",
@@ -20252,12 +20548,29 @@ class EvolverTools:
             if static_blocker_variants
             else ""
         )
+        clonal_pairs_n = [p for p in high_corr_pairs if p.get("clonal_reject_risk")]
         pair_note = (
-            "变体间高相关提醒："
-            + "、".join(f"{p['pair'][0]}↔{p['pair'][1]} (err_corr={p['err_corr']:.4f})" for p in high_corr_pairs[:3])
-            + " 误差高度同向；多候选分工时请避免把共享骨架且高相关的变体同时塞进候选槽位。"
-            if high_corr_pairs
-            else ""
+            (
+                "⚠ 变体间预测克隆硬拦截预警："
+                + "、".join(
+                    f"{p['pair'][0]}↔{p['pair'][1]} (err_corr={p['err_corr']:.4f}"
+                    + (f", rms={p['pred_rms_dist']:.4f}" if p.get("pred_rms_dist") is not None else "")
+                    + ")"
+                    for p in clonal_pairs_n[:3]
+                )
+                + " 若同时提交将触发预测克隆硬拦截；请仅保留其一并为另一槽位选择异构方案。"
+            )
+            if clonal_pairs_n
+            else (
+                "变体间高相关提醒："
+                + "、".join(
+                    f"{p['pair'][0]}↔{p['pair'][1]} (err_corr={p['err_corr']:.4f})"
+                    for p in high_corr_pairs[:3]
+                )
+                + " 误差高度同向；多候选分工时请避免把共享骨架且高相关的变体同时塞进候选槽位。"
+                if high_corr_pairs
+                else ""
+            )
         )
         variant_diffs: dict[str, dict[str, Any]] = {}
         for item in results:
@@ -21385,7 +21698,16 @@ class EvolverTools:
                     entry["model_tool_errors"] = list(report["model_tool_errors"][:3])
             if not ok:
                 cov_f = finite_float(report.get("coverage")) or 0.0
-                err_first = str(report["errors"][0])[:240] if report.get("errors") else ""
+                raw_errs = [str(e).strip() for e in (report.get("errors") or ()) if str(e).strip()]
+                err_first = raw_errs[0][:240] if raw_errs else ""
+                if not err_first:
+                    if raw_t_stderr:
+                        st_lines = [ln.strip() for ln in raw_t_stderr.splitlines() if ln.strip()]
+                        err_first = (" | ".join(st_lines[-2:]))[:240] if st_lines else ""
+                    elif report.get("last_model_tool_error"):
+                        err_first = str(report["last_model_tool_error"]).strip()[:240]
+                    elif report.get("model_tool_errors"):
+                        err_first = str(report["model_tool_errors"][0]).strip()[:240]
                 entry["status"] = str(report.get("status") or "failed")
                 entry["coverage"] = round(cov_f, 4)
                 if err_first:
@@ -21409,8 +21731,9 @@ class EvolverTools:
                     "coverage": entry["coverage"],
                     **({"error": err_first} if err_first else {}),
                 })
+                err_disp = [err_first] if err_first else [f"{entry['status']} (no error details captured)"]
                 failed.append(f"{task}：状态 {report['status']}，覆盖率 {cov_f:.0%}，"
-                              f"错误 {report['errors'][:1]}")
+                              f"错误 {err_disp}")
             tasks[task] = entry
         mt_err_count_all, mt_errs_all, mt_last_err_all = _collect_model_tool_errors(reports)
         stderr_combined_all, stderr_by_task_all = _collect_report_stderr_tails(
@@ -31026,6 +31349,19 @@ class EvolverTools:
             name = result["name"]
             staging = stagings.get(name)
             if name not in accepted_set or not result["ok"] or staging is None:
+                rej_sum = str(result.get("summary") or "").strip()
+                if rej_sum:
+                    rej_ref_sums = self._ref_summaries(name)
+                    if rej_sum in rej_ref_sums:
+                        auto_rej_sum = _synthesize_summary(
+                            result.get("proposal", ""),
+                            result.get("changes", ()),
+                            forbidden=self.forbidden,
+                            ref_summaries=rej_ref_sums,
+                        )
+                        result["summary"] = (
+                            auto_rej_sum if (auto_rej_sum and auto_rej_sum not in rej_ref_sums) else ""
+                        )
                 if not result.get("ok") and staging is not None and collected_reports.get(name):
                     draft_rec = self._persist_near_miss_draft(
                         name=name, staging=staging, result=result, reports=collected_reports[name]

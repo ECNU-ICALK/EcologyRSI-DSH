@@ -46,7 +46,7 @@ import os
 import sys
 import time
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -921,6 +921,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     else:
         if not args.suite:
             raise SystemExit("evolve run needs --suite (or --resume RUN)")
+        from .evolution.loop import detect_runtime_hardware, recommend_hardware_concurrency
         from .task.suite import suite_spec
 
         repeats = args.repeats if args.repeats is not None else suite_spec(args.suite).repeats
@@ -930,6 +931,16 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
             if args.holdout_verify_reserve_seconds is None
             else args.holdout_verify_reserve_seconds
         )
+        req_concurrency = 3 if args.concurrency is None else args.concurrency
+        mt_kwargs = _model_tool_kwargs(args)
+        hw_rec_cli = recommend_hardware_concurrency(
+            req_concurrency,
+            detect_runtime_hardware(mt_kwargs.get("model_device")),
+            model_tools_enabled=bool(mt_kwargs.get("model_tools_enabled")),
+        )
+        eff_concurrency = int(hw_rec_cli.get("recommended_concurrency") or req_concurrency)
+        if hw_rec_cli.get("clamped") and not args.json:
+            print(f"concurrency: {hw_rec_cli.get('reason')}", flush=True)
         config = EvolveConfig(suite=args.suite, harness=args.harness, generations=args.generations,
                               candidates=args.candidates, repeats=repeats, minutes=args.minutes,
                               tokens=args.tokens, model=args.model,
@@ -937,7 +948,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               evolver_minutes=args.evolver_minutes,
                               evolver_tokens=args.evolver_tokens, evolver_model=evolver_model,
                               evolver_models=getattr(args, "evolver_models", ""),
-                              concurrency=3 if args.concurrency is None else args.concurrency, retries=args.retries,
+                              concurrency=eff_concurrency, retries=args.retries,
                               outage_minutes=args.outage_minutes, auto_resume=args.auto_resume,
                               check_adoptions=args.check_adoptions, method_research=args.method_research,
                               method_registry=args.method_registry or os.environ.get("ECOGYM_METHOD_REGISTRY"),
@@ -957,7 +968,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               deadline_unix=args.deadline_unix,
                               holdout_verify_reserve_seconds=reserve_seconds,
                               auto_verify_on_finish=bool(args.auto_verify_on_finish),
-                              **_model_tool_kwargs(args))
+                              **mt_kwargs)
     evolution = Evolution(config, args.ledger, on_event=None if args.json else _progress)
     if run_id is not None:
         try:  # claim only after checking the environment that will resume it
@@ -1094,7 +1105,10 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
                 if decision else ""
             )
             partial = f" (incomplete: {_missing(body.get('missing'))})" if body.get("complete") is False else ""
+            split_line = _format_split_means_line(body)
             print(f"\nverified on {name}: {means}{gain}{partial}")
+            if split_line:
+                print(f"  {split_line}")
     v_failures = verification.get("failures") or {}
     if isinstance(v_failures, dict):
         for fkey, frec in v_failures.items():
@@ -1163,6 +1177,9 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
         mean = body["means"].get(label)
         print(f"  {label} {version['digest'][:12]}: mean {_fmt_score(mean)}; {cells}")
     decision = body.get("decision")
+    split_line = _format_split_means_line(body)
+    if split_line:
+        print(f"  {split_line}")
     if decision:
         low, high = (decision.get("interval") or [None, None])[:2]
         print(f"  final - seed: {_fmt_score(decision.get('delta'))} [{_fmt_score(low)}, {_fmt_score(high)}] -> "
@@ -1170,6 +1187,32 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
     if body.get("complete") is False:
         print(f"  incomplete: {_missing(body.get('missing'))}; the result covers the judged tasks only")
     return 0
+
+
+def _format_split_means_line(body: Mapping[str, Any]) -> str:
+    """Render train vs holdout sub-means and modes when present on a sealed verification body."""
+
+    split_means = body.get("split_means")
+    if not isinstance(split_means, Mapping):
+        return ""
+    split_modes = body.get("split_modes") if isinstance(body.get("split_modes"), Mapping) else {}
+    parts: list[str] = []
+    for split_name in ("train", "holdout"):
+        sm = split_means.get(split_name)
+        if not isinstance(sm, Mapping):
+            continue
+        vals = ", ".join(
+            f"{lbl} {_fmt_score(sm[lbl])}"
+            for lbl in ("seed", "final")
+            if sm.get(lbl) is not None
+        )
+        if not vals:
+            continue
+        modes_map = split_modes.get(split_name) if isinstance(split_modes.get(split_name), Mapping) else {}
+        mode_vals = [f"{lbl}={modes_map[lbl]}" for lbl in ("seed", "final") if modes_map.get(lbl)]
+        mode_tag = f" ({', '.join(mode_vals)})" if mode_vals else ""
+        parts.append(f"{split_name}{mode_tag}: {vals}")
+    return " | ".join(parts) if len(parts) >= 2 or body.get("scope") in ("hybrid_paired", "mixed") else ""
 
 
 def _missing(items: list[dict[str, Any]] | None) -> str:

@@ -2368,6 +2368,29 @@ def _synthetic_scaled_stream(stream: Stream, fit_rows: int, stage_rows: int) -> 
     )
 
 
+def _format_runner_error(reply: dict[str, Any], *, include_trace_tail: bool = False) -> str:
+    """Format a predictor_runner error reply without ever collapsing to an empty string."""
+
+    raw_msg = reply.get("message")
+    msg = str(raw_msg).strip() if raw_msg is not None else ""
+    raw_trace = reply.get("trace")
+    trace = str(raw_trace).strip() if raw_trace is not None else ""
+    if include_trace_tail and trace:
+        trace_lines = [ln.strip() for ln in trace.splitlines() if ln.strip()]
+        file_line = next((ln for ln in reversed(trace_lines) if ln.startswith("File ")), "")
+        last_line = trace_lines[-1] if trace_lines else ""
+        if not msg:
+            if file_line and last_line and file_line != last_line:
+                msg = f"{last_line} ({file_line})"
+            else:
+                msg = last_line or file_line
+        elif file_line and file_line not in msg:
+            msg = f"{msg} [{file_line}]"
+    if not msg:
+        msg = "runner reported error without message"
+    return msg[:2000]
+
+
 def _probe_quadratic_scaling_in_slot(
     program_dir: Path,
     stream: Stream,
@@ -2419,6 +2442,7 @@ def _probe_quadratic_scaling_in_slot(
         wall_exceeded: bool = False,
         model_tool_s: float = 0.0,
         fit_py_s: float | None = None,
+        fit_error: str | None = None,
     ) -> dict[str, Any]:
         return {
             "triggered": True,
@@ -2432,6 +2456,7 @@ def _probe_quadratic_scaling_in_slot(
             "wall_cap_seconds": round(eff_probe_wall_cap, 3),
             **({"model_tool_seconds": round(float(model_tool_s), 3)} if (models_active or model_tool_s > 0.0) else {}),
             **({"fit_python_seconds": round(float(fit_py_s), 3)} if fit_py_s is not None else {}),
+            **({"fit_error": fit_error} if fit_error else {}),
             **({"wall_deadline_exceeded": True} if wall_exceeded else {}),
         }
 
@@ -2675,6 +2700,7 @@ def _probe_quadratic_scaling_in_slot(
         long_ms: list[float] = []
         fit_seconds: float | None = None
         fit_python_seconds: float | None = None
+        fit_error: str | None = None
         probe_mode = "forecast"
         try:
             fit_tool_before = session.model_tool_seconds
@@ -2690,6 +2716,8 @@ def _probe_quadratic_scaling_in_slot(
                     if reply
                     else "crashed"
                 )
+                if reply and reply.get("op") == "error":
+                    fit_error = _format_runner_error(reply, include_trace_tail=True)[:400]
                 session.status = fit_status
                 short_status = fit_status
                 long_status = fit_status
@@ -2742,6 +2770,7 @@ def _probe_quadratic_scaling_in_slot(
             wall_exceeded=bool(session.wall_deadline_exceeded),
             model_tool_s=session.model_tool_seconds,
             fit_py_s=fit_python_seconds,
+            fit_error=fit_error,
         )
     ms_short = float(np.median(short_ms))
     ms_long = float(np.median(long_ms))
@@ -3457,7 +3486,7 @@ def _run_in(
                 "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
             )
             if reply and reply.get("op") == "error":
-                errors.append(str(reply.get("message")))
+                errors.append(_format_runner_error(reply, include_trace_tail=True))
             main_status = session.status
         else:
             fit_seconds = float(reply.get("seconds", 0.0))
@@ -4028,7 +4057,7 @@ def _run_scenarios_in(
                 "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
             )
             if reply and reply.get("op") == "error":
-                errors.append(str(reply.get("message")))
+                errors.append(_format_runner_error(reply, include_trace_tail=True))
         else:
             fit_seconds = float(reply.get("seconds", 0.0))
             has_step = bool(reply.get("has_step"))

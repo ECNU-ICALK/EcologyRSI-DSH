@@ -1518,11 +1518,17 @@ def _collect_holdout_diagnostic_probes(
     }
 
 
-def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | None]:
+def _means(
+    results: dict[str, dict[str, dict[str, Any]]],
+    *,
+    task_filter: set[str] | frozenset[str] | None = None,
+) -> dict[str, float | None]:
     means = {}
     for label, by_task in results.items():
         scores: list[float] = []
-        for item in by_task.values():
+        for tid, item in by_task.items():
+            if task_filter is not None and tid not in task_filter:
+                continue
             reps = item.get("replicates")
             if isinstance(reps, list) and reps:
                 rep_scores = [
@@ -1547,6 +1553,33 @@ def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | N
                 scores.append(float(item["score"]))
         means[label] = float(np.mean(scores)) if scores else None
     return means
+
+
+def _split_modes(
+    results: dict[str, dict[str, dict[str, Any]]],
+    train_ids: set[str] | frozenset[str],
+    holdout_ids: set[str] | frozenset[str],
+) -> dict[str, dict[str, str]]:
+    """Summarize execution mode (``episodes`` / ``template_direct`` / ``mixed``) per split and version."""
+
+    out: dict[str, dict[str, str]] = {}
+    for split_name, tids in (("train", train_ids), ("holdout", holdout_ids)):
+        if not tids:
+            continue
+        per_ver: dict[str, str] = {}
+        for label, by_task in results.items():
+            modes = {
+                str(item.get("mode") or (item.get("plan") or {}).get("mode") or "episodes")
+                for tid, item in by_task.items()
+                if tid in tids and isinstance(item, Mapping)
+            }
+            if len(modes) == 1:
+                per_ver[label] = next(iter(modes))
+            elif len(modes) > 1:
+                per_ver[label] = "mixed"
+        if per_ver:
+            out[split_name] = per_ver
+    return out
 
 
 def _source_train_tasks(ledger: Ledger, source_run_id: str) -> tuple[str | None, set[str]]:
@@ -2453,7 +2486,8 @@ def _frozen_validation(ledger: Ledger, run_id: str, *, protocol: str | None = No
     return frozen
 
 
-def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
+def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str, *,
+                prefer_episodes_on_mixed: bool = False
                 ) -> tuple[list[Look], list[dict[str, Any]]]:
     """What a run's verification on ``stage`` judges, fixed before anything is judged: every version (seed and
     final) on every task of the suite. Use its first plan if it already opened a training task, or the programs
@@ -2483,9 +2517,12 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
     inherited_zvp = _inherited_zvp_episodes(view)
     # When any version (e.g. fast-track-adopted final) resolves to template_direct on a train task,
     # pair the other unfrozen version (e.g. seed) as template_direct on that same train task so every
-    # train task keeps apples-to-apples scale parity alongside episode-backed holdout tasks.
+    # train task keeps apples-to-apples scale parity alongside episode-backed holdout tasks — EXCEPT
+    # when ``prefer_episodes_on_mixed=True`` (explicit ``--allow-mixed-scope``), where an existing
+    # episode-backed baseline (e.g. Round 0 seed episodes) is preserved instead of being degraded to
+    # its naive +0.0000 template.
     paired_direct_train: set[str] = set()
-    if stage == "validation":
+    if stage == "validation" and not prefer_episodes_on_mixed:
         for label, harness in version_list:
             trained = trained_by_ver[harness]
             fast_tracked = fast_by_ver[harness]
@@ -2689,12 +2726,16 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                 view = fold(ledger.events(run_id))
                 if stage == "final_test":
                     validation = view["verification"]["sealed"].get("validation")
-                    ahead, missing = sealed_plan(ledger, view, suite, "validation")
+                    ahead, missing = sealed_plan(
+                        ledger, view, suite, "validation", prefer_episodes_on_mixed=allow_mixed_scope
+                    )
                     if (validation is None or validation.get("complete") is False or missing
                             or gaps(ledger, validation, ahead, protocol=expected_protocol)):
                         raise PermissionError("complete the full validation plan before final_test "
                                               "(ecogym evolve verify RUN --sealed validation)")
-                looks, missing = sealed_plan(ledger, view, suite, stage)
+                looks, missing = sealed_plan(
+                    ledger, view, suite, stage, prefer_episodes_on_mixed=allow_mixed_scope
+                )
                 modes_by_task: dict[str, set[str]] = {}
                 for look in looks:
                     modes_by_task.setdefault(look.task, set()).add(look.mode)
@@ -2750,6 +2791,14 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
             )
             recorded_probes = _recorded_scored_probes(view, looks)
             seed_is_naive = _seed_is_naive_template(view)
+            train_task_ids = {task.id for task in suite.tasks("train")}
+            holdout_task_ids = {task.id for task in suite.tasks("holdout")}
+            split_means: dict[str, dict[str, float | None]] = {}
+            if train_task_ids:
+                split_means["train"] = _means(results, task_filter=train_task_ids)
+            if holdout_task_ids:
+                split_means["holdout"] = _means(results, task_filter=holdout_task_ids)
+            split_modes = _split_modes(results, train_task_ids, holdout_task_ids)
             with Ledger(ledger_path) as ledger:
                 body = {"stage": stage, "suite": suite.digest,
                         "tasks": [task.id for task in [*suite.tasks("train"), *suite.tasks("holdout")]],
@@ -2759,6 +2808,8 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                         "versions": {label: {"digest": harness, "tasks": results[label]}
                                      for label, harness in versions(view)},
                         "means": _means(results),
+                        **({"split_means": split_means} if split_means else {}),
+                        **({"split_modes": split_modes} if split_modes else {}),
                         "decision": None if missing else _compare(
                             evaluations,
                             suite.gates,

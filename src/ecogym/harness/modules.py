@@ -264,6 +264,17 @@ _ALLOWED_READ_MODES: frozenset[str] = frozenset({
     "rt",
 })
 
+_ALLOWED_FUTURE_FEATURES: frozenset[str] = frozenset({
+    "annotations",
+    "division",
+    "absolute_import",
+    "print_function",
+    "unicode_literals",
+    "generators",
+    "with_statement",
+    "generator_stop",
+})
+
 _ABS_HOST_PATH_RE = re.compile(
     r"^/(?:Users|home|root|etc|var|proc|sys|Volumes|private|tmp|opt)(?:/|$)"
 )
@@ -767,6 +778,12 @@ def _check_python_purity(
                                 f"{rel}:{node.lineno}: relative import 'from . import {alias.name}' outside "
                                 "module siblings is forbidden in Mode A module"
                             )
+            elif node.module == "__future__":
+                for alias in node.names:
+                    if alias.name != "*" and alias.name not in _ALLOWED_FUTURE_FEATURES:
+                        problems.append(
+                            f"{rel}:{node.lineno}: disallowed __future__ import {alias.name!r} in Mode A module"
+                        )
             elif node.module:
                 _check_import_root(node.module, node.lineno)
                 if node.module == "os":

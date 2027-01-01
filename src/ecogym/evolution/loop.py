@@ -5511,7 +5511,7 @@ class Evolution:
             if not hw_rec_run.get("forced") and hw_rec_run.get("recommended_max_judges") is not None:
                 judge_limit = min(judge_limit, int(hw_rec_run["recommended_max_judges"]))
         configure_judge_limit(judge_limit)
-        if self.config.concurrency >= 8:
+        if self.config.concurrency >= 2:
             for thread_var in _HIGH_CONCURRENCY_THREAD_VARS:
                 os.environ.setdefault(thread_var, "1")
         final_result: dict[str, Any] | None = None
