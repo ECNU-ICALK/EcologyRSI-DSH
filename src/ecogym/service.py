@@ -86,6 +86,65 @@ AUTO_RESUME_DELAY = 60.0  # seconds after the service starts before it first res
 AUTO_RESUME_EVERY = 300.0  # seconds between its looks at the ledger
 AUTO_RESUME_LIMIT = 12  # automatic resumes of one run; after that it waits for a person
 AUTO_RESUME_DEADLINE_MARGIN_SECONDS = 300.0  # skip auto-resume when deadline_unix is expired or too close
+DEFAULT_MIN_ROLLOVER_VM_HOURS = 4.0  # minimum remaining VM hours required to spawn a same-VM rollover child
+HOLDOUT_INCOMPLETE_UNBLOCK_ATTEMPTS = 3  # incomplete (non-quota) holdout attempts before unblocking rollover
+
+
+def _parse_optional_env_float(name: str) -> float | None:
+    raw = environ.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _resolve_vm_lifetime(
+    body: Mapping[str, Any] | None = None,
+    *,
+    vm_born_ts: float | None = None,
+    vm_hard_cap_hours: float | None = None,
+    min_rollover_vm_hours: float | None = None,
+) -> tuple[float | None, float | None, float]:
+    """Resolve ``(vm_safe_deadline, vm_born_ts, min_rollover_vm_hours)`` from kwargs > request body > env.
+
+    Disabled (returns ``vm_safe_deadline=None``) outside Colab when ``vm_born_ts`` or ``vm_hard_cap_hours``
+    is unset or ``<= 0``.
+    """
+
+    req = body if isinstance(body, Mapping) else {}
+    born = vm_born_ts
+    if born is None and req.get("vm_born_ts") not in (None, ""):
+        born = _float(req["vm_born_ts"])
+        if born <= 0.0:
+            raise ValueError("vm_born_ts must be a positive Unix timestamp")
+    if born is None:
+        env_born = _parse_optional_env_float("ECOGYM_VM_BORN_TS")
+        born = env_born if (env_born is not None and env_born > 0.0) else None
+
+    cap_h = vm_hard_cap_hours
+    if cap_h is None and req.get("vm_hard_cap_hours") not in (None, ""):
+        cap_h = _float(req["vm_hard_cap_hours"])
+        if cap_h < 0.0:
+            raise ValueError("vm_hard_cap_hours must be non-negative")
+    if cap_h is None:
+        env_cap = _parse_optional_env_float("ECOGYM_VM_HARD_CAP_HOURS")
+        cap_h = env_cap if (env_cap is not None and env_cap > 0.0) else None
+
+    min_h = min_rollover_vm_hours
+    if min_h is None and req.get("min_rollover_vm_hours") not in (None, ""):
+        min_h = _float(req["min_rollover_vm_hours"])
+        if min_h < 0.0:
+            raise ValueError("min_rollover_vm_hours must be non-negative")
+    if min_h is None:
+        env_min = _parse_optional_env_float("ECOGYM_MIN_ROLLOVER_VM_HOURS")
+        min_h = env_min if (env_min is not None and env_min >= 0.0) else DEFAULT_MIN_ROLLOVER_VM_HOURS
+
+    if born is not None and born > 0.0 and cap_h is not None and cap_h > 0.0:
+        return float(born) + float(cap_h) * 3600.0, float(born), float(min_h)
+    return None, born, float(min_h)
 
 
 def _flag(value: Any) -> bool:
@@ -921,6 +980,8 @@ class Service:
         self._cancels: dict[str, threading.Event] = {}  # holdout verifications
         self._exporting: dict[str, threading.Thread] = {}
         self._rollover_threads: set[threading.Thread] = set()  # in-flight post-finish rollover hooks
+        self._rolling_over: dict[str, threading.Thread] = {}  # run_id -> active rollover handoff thread
+        self._rollover_deferred: dict[str, dict[str, Any]] = {}  # run_id -> same-VM deferral metadata
         self._model_checks: dict[str, tuple[float, dict[str, Any]]] = {}
         self._model_tool_checks: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._closing = threading.Event()  # set by close: background loops end
@@ -966,7 +1027,7 @@ class Service:
             for key in [k for k, (stamp, _) in list(self._model_tool_checks.items())
                         if now - stamp >= MODEL_CHECK_SECONDS]:
                 self._model_tool_checks.pop(key, None)
-            for store in (self._errors, self._resume_notes):
+            for store in (self._errors, self._resume_notes, self._rollover_deferred):
                 while len(store) > MAX_TRACKED_ERRORS:
                     store.pop(next(iter(store)), None)
 
@@ -1167,6 +1228,69 @@ class Service:
 
     # ---- harness evolution, episodes, experts ---------------------------------------------------------------
 
+    def _view_is_quota_exhausted(
+        self, view: Mapping[str, Any], *, recorded_error: str | None = None
+    ) -> bool:
+        from .episodes.providers import is_quota_exhausted_error
+
+        waiting = view.get("waiting")
+        if isinstance(waiting, Mapping) and (
+            bool(waiting.get("quota_exhausted"))
+            or is_quota_exhausted_error(None, str(waiting.get("error") or waiting.get("probe") or ""))
+        ):
+            return True
+        if view.get("status") in ("failed", "stopped") and is_quota_exhausted_error(
+            None, str(view.get("error") or "")
+        ):
+            return True
+        ver = view.get("verification") if isinstance(view.get("verification"), Mapping) else {}
+        held = ver.get("holdout")
+        if isinstance(held, Mapping) and held.get("complete") is False and (
+            bool(held.get("quota_exhausted"))
+            or str(held.get("aborted_reason") or "") == "quota_exhausted"
+            or is_quota_exhausted_error(None, str(held.get("quota_error") or ""))
+        ):
+            return True
+        return bool(recorded_error and is_quota_exhausted_error(None, str(recorded_error)))
+
+    def _rollover_deferred_state(
+        self,
+        run_id: str,
+        view: Mapping[str, Any],
+        *,
+        all_views: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        if view.get("rollover_child_run_id"):
+            with self._state_lock:
+                self._rollover_deferred.pop(run_id, None)
+            return None
+        with self._state_lock:
+            recorded = dict(self._rollover_deferred[run_id]) if run_id in self._rollover_deferred else None
+        if recorded is not None:
+            return recorded
+        vm_safe_deadline, _vm_born, min_vm_hours = _resolve_vm_lifetime()
+        if vm_safe_deadline is None:
+            return None
+        vm_remaining_s = vm_safe_deadline - time.time()
+        if vm_remaining_s >= min_vm_hours * 3600.0:
+            return None
+        if self.rollover_eligible(view, all_views=all_views) is not None:
+            return {
+                "deferred": True,
+                "reason": "insufficient_vm_lifetime",
+                "vm_remaining_hours": round(max(0.0, vm_remaining_s) / 3600.0, 3),
+                "min_rollover_vm_hours": round(min_vm_hours, 3),
+                "vm_safe_deadline": round(vm_safe_deadline, 3),
+            }
+        return None
+
+    def _incomplete_holdout_attempts(self, ledger: Ledger, run_id: str) -> int:
+        count = 0
+        for ev in ledger.events(run_id, "holdout_verified"):
+            if ev.body.get("complete") is False and not ev.body.get("quota_exhausted"):
+                count += 1
+        return count
+
     def evolutions(self) -> list[dict[str, Any]]:
         from .evolution import summary
 
@@ -1188,12 +1312,29 @@ class Service:
             item = summary(view, spent.get(rid))
             if not item.get("rollover_child_run_id") and rid in children_by_parent:
                 item["rollover_child_run_id"] = children_by_parent[rid]
-            item["active"] = self._alive(item["run_id"])
+            view_with_child = (
+                {**view, "rollover_child_run_id": item["rollover_child_run_id"]}
+                if item.get("rollover_child_run_id") and not view.get("rollover_child_run_id")
+                else view
+            )
+            item["active"] = self._alive(item["run_id"], include_rollover=True)
+            item["rolling_over"] = self._is_rolling_over(item["run_id"])
             item["verifying"] = self._alive(item["run_id"], verifying=True)
             item["stale"] = not item["active"] and self._stale(view)
             recorded_error = errors_by_run.get(item["run_id"])
             if recorded_error and not item.get("error"):
                 item["error"] = str(recorded_error)[:300]
+            rollover_err = errors_by_run.get(f"rollover:{rid}")
+            item["rollover_error"] = str(rollover_err)[:300] if rollover_err else None
+            deferred_info = self._rollover_deferred_state(rid, view_with_child, all_views=views)
+            item["rollover_deferred"] = bool(deferred_info)
+            if deferred_info is not None:
+                item["rollover_deferred_reason"] = deferred_info.get("reason")
+                item["rollover_deferred_vm_remaining_hours"] = deferred_info.get("vm_remaining_hours")
+            item["resumable"] = self.resumable(view_with_child)
+            item["quota_exhausted"] = self._view_is_quota_exhausted(
+                view_with_child, recorded_error=recorded_error
+            )
             runs.append(item)
         known = {item["run_id"] for item in runs}
         for run_id, error in errors_snapshot:
@@ -1201,10 +1342,20 @@ class Service:
                 runs.append({"run_id": run_id, "status": "failed", "error": error, "active": False})
         return list(reversed(runs))
 
-    def _alive(self, run_id: str, *, verifying: bool = False) -> bool:
+    def _is_rolling_over(self, run_id: str) -> bool:
+        with self._jobs:
+            thread = self._rolling_over.get(run_id)
+            return thread is not None and thread.is_alive()
+
+    def _alive(self, run_id: str, *, verifying: bool = False, include_rollover: bool = False) -> bool:
         with self._jobs:
             thread = (self._verifying if verifying else self._threads).get(run_id)
-            return thread is not None and thread.is_alive()
+            if thread is not None and thread.is_alive():
+                return True
+            if include_rollover and not verifying:
+                r_thread = self._rolling_over.get(run_id)
+                return r_thread is not None and r_thread.is_alive()
+            return False
 
     def _stale(self, view: dict[str, Any]) -> bool:
         """Says running, but no thread of this service runs it and its owner process is gone (``loop.stale``);
@@ -1272,11 +1423,13 @@ class Service:
                         self._evo_ancestry[run_id] = cached_ancestry
             view["ancestry"] = copy.deepcopy(cached_ancestry)
             view["spent"] = spent if spent is not None else spent_by(ledger, view)
-        view["active"] = self._alive(run_id)
+        view["active"] = self._alive(run_id, include_rollover=True)
+        view["rolling_over"] = self._is_rolling_over(run_id)
         view["verifying"] = self._alive(run_id, verifying=True)
         view["stale"] = not view["active"] and self._stale(view)
         with self._state_lock:
             recorded_error = self._errors.get(run_id)
+            rollover_error = self._errors.get(f"rollover:{run_id}")
         durable_verify_err = (
             str(last_f.get("error") or "") or None
             if isinstance((view.get("verification") or {}).get("last_failure"), Mapping)
@@ -1284,6 +1437,16 @@ class Service:
             else None
         )
         view["error"] = view.get("error") or durable_verify_err or recorded_error
+        view["rollover_error"] = str(rollover_error)[:300] if rollover_error else None
+        with self._cache_lock:
+            all_views_snap = dict(self._evo_views)
+        deferred_info = self._rollover_deferred_state(run_id, view, all_views=all_views_snap)
+        view["rollover_deferred"] = bool(deferred_info)
+        if deferred_info is not None:
+            view["rollover_deferred_reason"] = deferred_info.get("reason")
+            view["rollover_deferred_vm_remaining_hours"] = deferred_info.get("vm_remaining_hours")
+        view["resumable"] = self.resumable(view)
+        view["quota_exhausted"] = self._view_is_quota_exhausted(view, recorded_error=recorded_error)
         view["task_references"] = references
         view["resume_plan"] = self.resume_plan(view)
         return view
@@ -1352,8 +1515,14 @@ class Service:
             self._starting.add(start_token)
         try:
             try:
+                vm_safe_deadline, _vm_born, _min_vm_hours = _resolve_vm_lifetime(body)
                 values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
                           if body.get(key) not in (None, "")}
+                if vm_safe_deadline is not None:
+                    if values.get("deadline_unix") is not None:
+                        values["deadline_unix"] = min(float(values["deadline_unix"]), vm_safe_deadline)
+                    else:
+                        values["deadline_unix"] = vm_safe_deadline
                 mt_enabled = bool(values.get("model_tools_enabled", False))
                 if mt_enabled:
                     values.setdefault("model_acquire_enabled", DEFAULT_MODEL_ACQUIRE_ENABLED)
@@ -1488,12 +1657,14 @@ class Service:
                     self._errors[run_id] = f"{type(error).__name__}: {error}"
             finally:
                 should_rollover = False
+                cur_thread = threading.current_thread()
                 with self._jobs:  # a finished run keeps no benches or predictions in memory
+                    if completed_cleanly and not self._closing.is_set():
+                        self._rollover_threads.add(cur_thread)
+                        self._rolling_over[run_id] = cur_thread
+                        should_rollover = True
                     if self._evolutions.get(run_id) is evolution:
                         del self._evolutions[run_id], self._stops[run_id], self._threads[run_id]
-                    if completed_cleanly and not self._closing.is_set():
-                        self._rollover_threads.add(threading.current_thread())
-                        should_rollover = True
             if should_rollover:
                 try:
                     self._maybe_trigger_rollover(run_id)
@@ -1502,7 +1673,9 @@ class Service:
                         self._errors[f"rollover:{run_id}"] = f"{type(error).__name__}: {error}"
                 finally:
                     with self._jobs:
-                        self._rollover_threads.discard(threading.current_thread())
+                        if self._rolling_over.get(run_id) is cur_thread:
+                            self._rolling_over.pop(run_id, None)
+                        self._rollover_threads.discard(cur_thread)
             self._release_idle_model_workers_if_quiescent()
 
         thread = threading.Thread(target=work, name=run_id, daemon=True)
@@ -1521,6 +1694,7 @@ class Service:
         holdout_verify_reserve_seconds: float | None = None
         auto_verify_on_finish: bool | None = None
         try:
+            vm_safe_deadline, _vm_born, _min_vm_hours = _resolve_vm_lifetime(body)
             if body.get("concurrency") not in (None, ""):
                 concurrency = _int(body["concurrency"])
             if body.get("model") not in (None, ""):
@@ -1537,13 +1711,15 @@ class Service:
                     raise ValueError("evolver_model must be a non-empty string")
             if body.get("deadline_unix") not in (None, ""):
                 deadline_unix = _float(body["deadline_unix"])
+            if vm_safe_deadline is not None and deadline_unix is not None:
+                deadline_unix = min(deadline_unix, vm_safe_deadline)
             if body.get("holdout_verify_reserve_seconds") not in (None, ""):
                 holdout_verify_reserve_seconds = _float(body["holdout_verify_reserve_seconds"])
             if body.get("auto_verify_on_finish") not in (None, ""):
                 auto_verify_on_finish = _flag(body["auto_verify_on_finish"])
         except (TypeError, ValueError) as error:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
-        self._resume(
+        effective_deadline = self._resume(
             run_id,
             force=_flag(body.get("force")),
             by="user",
@@ -1553,6 +1729,7 @@ class Service:
             deadline_unix=deadline_unix,
             holdout_verify_reserve_seconds=holdout_verify_reserve_seconds,
             auto_verify_on_finish=auto_verify_on_finish,
+            vm_safe_deadline=vm_safe_deadline,
         )
         applied = {
             key: value
@@ -1560,7 +1737,7 @@ class Service:
                 ("concurrency", concurrency),
                 ("model", model),
                 ("evolver_model", evolver_model),
-                ("deadline_unix", deadline_unix),
+                ("deadline_unix", effective_deadline),
                 ("holdout_verify_reserve_seconds", holdout_verify_reserve_seconds),
                 ("auto_verify_on_finish", auto_verify_on_finish),
             )
@@ -1582,13 +1759,17 @@ class Service:
         deadline_unix: float | None = None,
         holdout_verify_reserve_seconds: float | None = None,
         auto_verify_on_finish: bool | None = None,
-    ) -> None:
+        vm_safe_deadline: float | None = None,
+    ) -> float | None:
         """Launch a stopped run again, recorded first (``loop.claim_resume``) so that no other process continues it
         too. ``expect``: only if the run's newest event is still that one (the automatic resume decided on it)."""
 
         from .episodes import providers
         from .evolution import Evolution, EvolveConfig, fold
         from .evolution.loop import RunBusy, _preflight_model_tools, claim_resume
+
+        if vm_safe_deadline is None:
+            vm_safe_deadline, _env_born, _env_min_h = _resolve_vm_lifetime()
 
         overrides: dict[str, Any] = {}
         if concurrency is not None:
@@ -1598,7 +1779,11 @@ class Service:
         if evolver_model is not None:
             overrides["evolver_model"] = evolver_model
         if deadline_unix is not None:
-            overrides["deadline_unix"] = deadline_unix
+            overrides["deadline_unix"] = (
+                min(float(deadline_unix), vm_safe_deadline)
+                if vm_safe_deadline is not None
+                else float(deadline_unix)
+            )
         if holdout_verify_reserve_seconds is not None:
             overrides["holdout_verify_reserve_seconds"] = holdout_verify_reserve_seconds
         if auto_verify_on_finish is not None:
@@ -1621,6 +1806,10 @@ class Service:
                 raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
             try:  # a config this version cannot run fails before anything is recorded
                 cfg_dict = dict(fold(events)["config"])
+                if vm_safe_deadline is not None and "deadline_unix" not in overrides:
+                    existing_dl = cfg_dict.get("deadline_unix")
+                    if existing_dl is None or float(existing_dl) > vm_safe_deadline:
+                        overrides["deadline_unix"] = vm_safe_deadline
                 cfg_dict.update(overrides)
                 config = EvolveConfig.from_dict(cfg_dict)
                 for ref in dict.fromkeys(r for r in (model, evolver_model) if r is not None):
@@ -1663,6 +1852,7 @@ class Service:
                     reason="shutdown",
                 )
                 raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
+            return overrides.get("deadline_unix")
         finally:
             with self._jobs:
                 if resume_token in self._starting:
@@ -1703,12 +1893,14 @@ class Service:
         if sum(1 for item in view.get("resumes", []) if item.get("by") == "auto") >= AUTO_RESUME_LIMIT:
             return None
         reason = view.get("stop_reason")
-        if view["status"] == "stopped" and reason == "shutdown":
-            return "shutdown"
+        if view["status"] == "stopped" and reason in ("shutdown", "deadline_relay_checkpoint"):
+            return str(reason)
         if view["status"] == "failed" and reason == "service_down":
             return "service_down"
-        if view["status"] == "running" and (view.get("owner") or {}).get("host") == socket.gethostname() \
-                and stale(view):
+        owner_host = (view.get("owner") or {}).get("host")
+        same_host = owner_host == socket.gethostname()
+        vm_handoff = bool(_parse_optional_env_float("ECOGYM_VM_BORN_TS"))
+        if view["status"] == "running" and (same_host or vm_handoff) and stale(view):
             return "stale"
         return None
 
@@ -1803,6 +1995,8 @@ class Service:
         all_views: Mapping[str, Mapping[str, Any]] | None = None,
         allow_legacy_rollover: bool = False,
         max_rollovers: int | None = None,
+        allow_incomplete_holdout: bool = False,
+        incomplete_holdout_attempts: int = 0,
     ) -> dict[str, Any] | None:
         """Return the chained rollover launch plan if ``view`` qualifies for automatic continuation, else None.
 
@@ -1877,9 +2071,22 @@ class Service:
             ver = view.get("verification") if isinstance(view.get("verification"), Mapping) else {}
             held = ver.get("holdout")
             failures = ver.get("failures") if isinstance(ver.get("failures"), Mapping) else {}
+            held_incomplete_non_quota = (
+                isinstance(held, Mapping)
+                and held.get("complete") is False
+                and not bool(held.get("quota_exhausted"))
+                and str(held.get("aborted_reason") or "") != "quota_exhausted"
+            )
             holdout_settled = (
                 (isinstance(held, Mapping) and held.get("complete") is not False)
                 or bool(failures.get("holdout"))
+                or (
+                    held_incomplete_non_quota
+                    and (
+                        allow_incomplete_holdout
+                        or int(incomplete_holdout_attempts) >= HOLDOUT_INCOMPLETE_UNBLOCK_ATTEMPTS
+                    )
+                )
             )
             if not holdout_settled:
                 return None
@@ -1899,7 +2106,7 @@ class Service:
             other_suite = str(other_suite_obj.get("id") or other_cfg.get("suite") or "").strip()
             if other_suite != suite_id:
                 continue
-            if self._alive(other_id) or self._alive(other_id, verifying=True):
+            if self._alive(other_id, include_rollover=True) or self._alive(other_id, verifying=True):
                 return None
             with self._jobs:
                 if f"resuming:{other_id}" in self._starting:
@@ -1932,12 +2139,18 @@ class Service:
         rollover_session_hours: float | None = None,
         max_rollovers: int | None = None,
         allow_legacy_rollover: bool = False,
+        allow_incomplete_holdout: bool = False,
+        vm_born_ts: float | None = None,
+        vm_hard_cap_hours: float | None = None,
+        min_rollover_vm_hours: float | None = None,
     ) -> dict[str, Any] | None:
         """Idempotently launch a chained continuation session after a ``wall_clock_deadline`` finish.
 
         Acquires ``self._rollover_lock``, re-reads the ledger to confirm no child already exists for
-        ``run_id`` and no active evolution is running on the same suite/chain, starts the child session
-        via ``start_evolution``, and records a durable ``rollover_triggered`` link on ``run_id``.
+        ``run_id`` and no active evolution is running on the same suite/chain, checks remaining host VM
+        lifetime (deferring cleanly when an expiring Colab VM has ``< min_rollover_vm_hours`` left),
+        starts the child session via ``start_evolution`` with VM-clamped ``deadline_unix``, and records
+        a durable ``rollover_triggered`` link on ``run_id``.
         """
 
         with self._rollover_lock:
@@ -1945,6 +2158,7 @@ class Service:
                 return None
             with Ledger(self.ledger_path) as ledger:
                 self._sync_read_model(ledger)
+                incomplete_hv_attempts = self._incomplete_holdout_attempts(ledger, run_id)
             with self._cache_lock:
                 all_views = {rid: copy.deepcopy(v) for rid, v in self._evo_views.items()}
             view = all_views.get(run_id)
@@ -1955,6 +2169,8 @@ class Service:
                 all_views=all_views,
                 allow_legacy_rollover=allow_legacy_rollover,
                 max_rollovers=max_rollovers,
+                allow_incomplete_holdout=allow_incomplete_holdout,
+                incomplete_holdout_attempts=incomplete_hv_attempts,
             )
             if plan is None:
                 return None
@@ -1972,6 +2188,43 @@ class Service:
             )
             if int(plan["rollover_index"]) > eff_max_rollovers:
                 return None
+            vm_safe_deadline, _vm_born, eff_min_vm_hours = _resolve_vm_lifetime(
+                vm_born_ts=vm_born_ts,
+                vm_hard_cap_hours=vm_hard_cap_hours,
+                min_rollover_vm_hours=min_rollover_vm_hours,
+            )
+            if vm_safe_deadline is not None:
+                vm_remaining_s = vm_safe_deadline - time.time()
+                vm_remaining_hours = max(0.0, vm_remaining_s) / 3600.0
+                if vm_remaining_s < eff_min_vm_hours * 3600.0:
+                    defer_info = {
+                        "deferred": True,
+                        "reason": "insufficient_vm_lifetime",
+                        "vm_remaining_hours": round(vm_remaining_hours, 3),
+                        "min_rollover_vm_hours": round(eff_min_vm_hours, 3),
+                        "vm_safe_deadline": round(vm_safe_deadline, 3),
+                        "at": datetime.now(UTC).isoformat(),
+                    }
+                    if not dry:
+                        with self._state_lock:
+                            self._rollover_deferred[run_id] = defer_info
+                        _LOG.warning(
+                            "Deferring same-VM rollover for %s: %.2fh remaining < %.2fh minimum VM lifetime",
+                            run_id,
+                            vm_remaining_hours,
+                            eff_min_vm_hours,
+                        )
+                    return {
+                        **plan,
+                        "rollover_session_hours": eff_hours,
+                        "max_rollovers": eff_max_rollovers,
+                        "triggered": False,
+                        "deferred": True,
+                        "reason": "insufficient_vm_lifetime",
+                        "vm_remaining_hours": round(vm_remaining_hours, 3),
+                        "min_rollover_vm_hours": round(eff_min_vm_hours, 3),
+                        "vm_safe_deadline": round(vm_safe_deadline, 3),
+                    }
             if dry:
                 return {
                     **plan,
@@ -1991,6 +2244,8 @@ class Service:
                 child_body["timeouts"] = dict(parent_cfg["timeouts"])
 
             child_deadline = time.time() + eff_hours * 3600.0
+            if vm_safe_deadline is not None:
+                child_deadline = min(child_deadline, vm_safe_deadline)
             child_body.update({
                 "suite": plan["suite"],
                 "label": self._format_rollover_label(str(view.get("label") or ""), int(plan["rollover_index"])),
@@ -2084,6 +2339,9 @@ class Service:
 
             started = self.start_evolution(child_body)
             child_run_id = str(started["run_id"])
+            with self._state_lock:
+                self._rollover_deferred.pop(run_id, None)
+                self._errors.pop(f"rollover:{run_id}", None)
             with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
                 ledger.append(
                     run_id,
@@ -2131,7 +2389,11 @@ class Service:
         rollover_session_hours: float | None = None,
         max_rollovers: int | None = None,
         allow_legacy_rollover: bool = False,
+        allow_incomplete_holdout: bool = False,
         suites: Sequence[str] | None = None,
+        vm_born_ts: float | None = None,
+        vm_hard_cap_hours: float | None = None,
+        min_rollover_vm_hours: float | None = None,
     ) -> list[dict[str, Any]]:
         """Scan persisted ledger runs and launch chained continuation sessions for any eligible
         ``wall_clock_deadline`` runs that ended with remaining generations (and ``auto_rollover=True``,
@@ -2142,9 +2404,14 @@ class Service:
             allowed_suites = {str(s).strip() for s in suites if str(s).strip()}
         with Ledger(self.ledger_path) as ledger:
             self._sync_read_model(ledger)
-        with self._cache_lock:
-            order = list(reversed(self._evo_order))
-            views = {rid: copy.deepcopy(v) for rid, v in self._evo_views.items()}
+            with self._cache_lock:
+                order = list(reversed(self._evo_order))
+                views = {rid: copy.deepcopy(v) for rid, v in self._evo_views.items()}
+            incomplete_counts = {
+                rid: self._incomplete_holdout_attempts(ledger, rid)
+                for rid in order
+                if rid in views
+            }
         triggered: list[dict[str, Any]] = []
         for rid in order:
             view = views.get(rid)
@@ -2162,6 +2429,8 @@ class Service:
                     all_views=views,
                     allow_legacy_rollover=allow_legacy_rollover,
                     max_rollovers=max_rollovers,
+                    allow_incomplete_holdout=allow_incomplete_holdout,
+                    incomplete_holdout_attempts=incomplete_counts.get(rid, 0),
                 )
                 is None
             ):
@@ -2174,8 +2443,14 @@ class Service:
                     rollover_session_hours=rollover_session_hours,
                     max_rollovers=max_rollovers,
                     allow_legacy_rollover=allow_legacy_rollover,
+                    allow_incomplete_holdout=allow_incomplete_holdout,
+                    vm_born_ts=vm_born_ts,
+                    vm_hard_cap_hours=vm_hard_cap_hours,
+                    min_rollover_vm_hours=min_rollover_vm_hours,
                 )
             except ApiError as error:
+                with self._state_lock:
+                    self._errors[f"rollover:{rid}"] = str(error)[:500]
                 triggered.append({"parent_run_id": rid, "triggered": False, "error": str(error)})
                 continue
             if res is not None:
@@ -2196,11 +2471,22 @@ class Service:
             if body.get("allow_legacy_rollover") not in (None, "")
             else False
         )
+        allow_incomplete_holdout = (
+            _flag(body.get("allow_incomplete_holdout"))
+            if body.get("allow_incomplete_holdout") not in (None, "")
+            else False
+        )
         concurrency: int | None = None
         rollover_session_hours: float | None = None
         max_rollovers: int | None = None
         suites: list[str] | None = None
+        vm_born_ts: float | None = None
+        vm_hard_cap_hours: float | None = None
+        min_rollover_vm_hours: float | None = None
         try:
+            _vm_dl, vm_born_ts, min_rollover_vm_hours = _resolve_vm_lifetime(body)
+            if body.get("vm_hard_cap_hours") not in (None, ""):
+                vm_hard_cap_hours = _float(body["vm_hard_cap_hours"])
             if body.get("concurrency") not in (None, ""):
                 concurrency = _int(body["concurrency"])
                 if concurrency < 1:
@@ -2226,7 +2512,11 @@ class Service:
             rollover_session_hours=rollover_session_hours,
             max_rollovers=max_rollovers,
             allow_legacy_rollover=allow_legacy_rollover,
+            allow_incomplete_holdout=allow_incomplete_holdout,
             suites=suites,
+            vm_born_ts=vm_born_ts,
+            vm_hard_cap_hours=vm_hard_cap_hours,
+            min_rollover_vm_hours=min_rollover_vm_hours,
         )
         return {"rollovers": items}
 
@@ -2384,13 +2674,15 @@ class Service:
                         )
                 finally:
                     should_rollover = False
+                    cur_thread = threading.current_thread()
                     with self._jobs:
-                        if self._verifying.get(run_id) is threading.current_thread():
+                        if kind == "holdout" and not self._closing.is_set():
+                            self._rollover_threads.add(cur_thread)
+                            self._rolling_over[run_id] = cur_thread
+                            should_rollover = True
+                        if self._verifying.get(run_id) is cur_thread:
                             self._verifying.pop(run_id, None)
                             self._cancels.pop(run_id, None)
-                        if kind == "holdout" and not self._closing.is_set():
-                            self._rollover_threads.add(threading.current_thread())
-                            should_rollover = True
                 if should_rollover:
                     try:
                         self._maybe_trigger_rollover(run_id)
@@ -2399,7 +2691,9 @@ class Service:
                             self._errors[f"rollover:{run_id}"] = f"{type(error).__name__}: {error}"
                     finally:
                         with self._jobs:
-                            self._rollover_threads.discard(threading.current_thread())
+                            if self._rolling_over.get(run_id) is cur_thread:
+                                self._rolling_over.pop(run_id, None)
+                            self._rollover_threads.discard(cur_thread)
                 self._release_idle_model_workers_if_quiescent()
 
             with self._state_lock:
@@ -2617,18 +2911,49 @@ class Service:
         """Can this model run now? Route, model and key, then one tiny request (successful checks cached 10 min)."""
 
         from .episodes import providers
+        from .episodes.gateway import get_model_health
 
         ref = str(body.get("model") or "").strip()
-        with self._state_lock:
-            cached = self._model_checks.get(ref)
-        if cached is not None and time.monotonic() - cached[0] < MODEL_CHECK_SECONDS:
-            return cached[1]
+        quota_probe = _flag(body.get("quota_probe")) if body.get("quota_probe") not in (None, "") else False
+        refresh = _flag(body.get("refresh")) if body.get("refresh") not in (None, "") else False
+        health_hook = get_model_health(ref) if ref else None
+        active_quota_outage = bool(health_hook is not None and getattr(health_hook, "quota_exhausted", False))
+        if active_quota_outage:
+            quota_probe = True
+            refresh = True
+        if not quota_probe and not refresh:
+            with self._state_lock:
+                cached = self._model_checks.get(ref)
+            if cached is not None and time.monotonic() - cached[0] < MODEL_CHECK_SECONDS:
+                return cached[1]
         try:
             canonical = providers.check(ref)
-            result = {"model": canonical, "ok": True, "note": providers.probe(canonical)}
+            if not quota_probe:
+                canon_health = get_model_health(canonical)
+                if canon_health is not None and getattr(canon_health, "quota_exhausted", False):
+                    quota_probe = True
+            if quota_probe:
+                state, detail = providers.answers(canonical, quota_probe=True)
+                is_q = providers.is_quota_exhausted_error(None, detail)
+                result = {
+                    "model": canonical,
+                    "ok": state == "ok",
+                    "status": state,
+                    "note": detail,
+                    "quota_exhausted": bool(is_q),
+                }
+            else:
+                note = providers.probe(canonical)
+                is_q = providers.is_quota_exhausted_error(None, note)
+                result = {
+                    "model": canonical,
+                    "ok": True,
+                    "note": note,
+                    **({"quota_exhausted": True} if is_q else {}),
+                }
         except providers.ModelError as error:
             return {"model": ref, "ok": False, "error": str(error)}
-        if result.get("note") == "ok":
+        if not quota_probe and result.get("note") == "ok":
             with self._state_lock:
                 self._model_checks[ref] = (time.monotonic(), result)
         return result
@@ -2766,6 +3091,7 @@ class Service:
                 or self._verifying
                 or self._starting
                 or self._rollover_threads
+                or self._rolling_over
             ):
                 return {"released": False, "reason": "service_busy"}
         try:

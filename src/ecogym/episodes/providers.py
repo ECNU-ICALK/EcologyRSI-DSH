@@ -268,6 +268,128 @@ def check(ref: str) -> str:
 
 
 PROBE_REFUSED = (401, 403, 404)  # bad key, no access to the model, unknown model: no session could get a reply
+QUOTA_RECOVERY_CONTEXT_CHARS = 8_000  # realistic prompt size so recovery probes test real turn pre-auth balance
+QUOTA_RECOVERY_MAX_TOKENS = 256  # realistic output reservation so residual micro-balances cannot falsely pass
+
+_PERMANENT_QUOTA_CODES = frozenset({
+    "quota_exceeded",
+    "insufficient_quota",
+    "insufficient_balance",
+    "insufficient_credit",
+    "insufficient_credits",
+    "insufficient_funds",
+    "billing_hard_limit_reached",
+    "billing_not_active",
+    "account_deactivated",
+    "credit_balance_too_low",
+    "balance_insufficient",
+    "out_of_credits",
+    "arrearage",
+    "overdue_payment",
+    "payment_required",
+})
+_TRANSIENT_RATE_LIMIT_CODES = frozenset({
+    "rate_limit_exceeded",
+    "rate_limited",
+    "too_many_requests",
+    "throttled",
+    "concurrency_limit_exceeded",
+    "rpm_limit",
+    "tpm_limit",
+})
+_PERMANENT_QUOTA_PHRASES = (
+    "not enough ink-point balance",
+    "ink-point balance",
+    "ink point balance",
+    "quota_exceeded",
+    "insufficient_quota",
+    "insufficient quota",
+    "exceeded your current quota",
+    "exceeded your quota",
+    "insufficient_balance",
+    "insufficient balance",
+    "balance is insufficient",
+    "balance not enough",
+    "not enough balance",
+    "credit balance is too low",
+    "out of credits",
+    "insufficient credits",
+    "insufficient credit",
+    "insufficient funds",
+    "billing hard limit",
+    "check your plan and billing",
+    "check your billing",
+    "billing details",
+    "payment required",
+    "余额不足",
+    "欠费",
+)
+_INTERNAL_GATEWAY_429_MARKERS = (
+    "session quota exhausted",
+    "local upstream queue busy",
+)
+
+
+def _extract_error_json(text: str) -> dict[str, Any] | None:
+    """Parse JSON error payload directly or from a prefixed string like ``'429: {\"error\": ...}'``."""
+
+    raw = text.strip()
+    if not raw:
+        return None
+    candidates = [raw]
+    brace = raw.find("{")
+    if brace > 0:
+        candidates.append(raw[brace:])
+    for candidate in candidates:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+def is_quota_exhausted_error(status: int | None = None, body_or_error: str | None = None) -> bool:
+    """Classify permanent upstream billing/quota exhaustion distinctly from transient RPM/TPM rate limiting.
+
+    Explicitly ignores EcoGym's own synthetic gateway 429 messages (``session quota exhausted``,
+    ``local upstream queue busy``) and transient rate-limit replies (``rate_limit_exceeded``,
+    ``Too Many Requests``).
+    """
+
+    text = str(body_or_error or "")
+    low = text.casefold()
+    if any(marker in low for marker in _INTERNAL_GATEWAY_429_MARKERS):
+        return False
+    if status == 402:
+        return True
+    if status is not None and status not in (402, 429, 403):
+        return False
+    parsed = _extract_error_json(text)
+    codes: set[str] = set()
+    msg_parts: list[str] = [low]
+    if isinstance(parsed, dict):
+        err_obj = parsed.get("error")
+        containers = [parsed]
+        if isinstance(err_obj, dict):
+            containers.append(err_obj)
+        elif isinstance(err_obj, str):
+            msg_parts.append(err_obj.casefold())
+        for obj in containers:
+            for key in ("code", "type", "error_code", "reason"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    codes.add(val.strip().casefold())
+            msg = obj.get("message")
+            if isinstance(msg, str) and msg.strip():
+                msg_parts.append(msg.casefold())
+    if codes & _PERMANENT_QUOTA_CODES:
+        return True
+    combined_msg = " ".join(msg_parts)
+    if any(phrase in combined_msg for phrase in _PERMANENT_QUOTA_PHRASES):
+        return True
+    if codes and codes <= _TRANSIENT_RATE_LIMIT_CODES:
+        return False
+    return False
 
 
 def _refused(code: int, detail: str) -> bool:
@@ -321,7 +443,13 @@ def _message(text: str) -> str:
     return text.strip()[:300]
 
 
-def probe(ref: str, *, timeout: float = 20.0) -> str:
+def probe(
+    ref: str,
+    *,
+    timeout: float = 20.0,
+    context_chars: int = 0,
+    max_tokens: int = 16,
+) -> str:
     """Send the model one tiny request from the host, as the gateway would; ``ModelError`` if it is refused.
 
     Settings can list a model the key may not use (the provider answers 403 to every call), which only a
@@ -333,17 +461,20 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
     """
 
     route, model = resolve(ref)
-    request, opener = _test_request(route, model)
+    request, opener = _test_request(route, model, context_chars=context_chars, max_tokens=max_tokens)
     try:
         with _open_with_dns_retry(opener, request, timeout=timeout):
             pass  # accepted: closing drops the rest of the stream
         return "ok"
     except urllib.error.HTTPError as error:
         with contextlib.closing(error):
-            detail = _message(error.read(4000).decode("utf-8", "replace"))
-        if _refused(error.code, detail):
+            raw_text = error.read(4000).decode("utf-8", "replace")
+            detail = _message(raw_text)
+        if _refused(error.code, detail) and not is_quota_exhausted_error(error.code, raw_text):
             raise ModelError(f"{route.provider}/{model}: the provider refused a test request ({error.code} "
                              f"{detail}); choose another model or check the key's access") from None
+        if is_quota_exhausted_error(error.code, raw_text):
+            return f"test request answered {error.code}: quota_exhausted: {detail}"
         return f"test request answered {error.code}: {detail}"
     except (OSError, ValueError, http.client.HTTPException) as error:
         return f"test request failed: {type(error).__name__}: {error}"
@@ -444,21 +575,28 @@ def answers(
     timeout: float = 30.0,
     context_chars: int = 0,
     max_tokens: int = 16,
+    quota_probe: bool = False,
 ) -> tuple[str, str]:
     """Whether the model answers a test request now: ``("ok" | "down" | "refused", what happened)``.
 
     Stricter than ``probe``: the reply must carry a choice, streamed (or as one JSON object from a provider that
     ignores ``stream``), within ``timeout`` seconds in all; on 2026-11-02 a gateway answered 200 with an empty body
     for an hour. ``refused``: no wait can help (401, 403 or 404, an unknown route or model, no key); ``down``:
-    anything else (5xx, 429, network errors, empty or slow replies). The loop asks this after an episode or an
-    evolver got no reply, to tell an outage (wait for the service) from one failed session (retry it). Never
-    raises.
+    anything else (5xx, 429, 402 billing/quota exhaustion, network errors, empty or slow replies). When
+    ``quota_probe=True``, bumps ``context_chars`` and ``max_tokens`` to realistic turn pre-auth sizes
+    (``QUOTA_RECOVERY_CONTEXT_CHARS``, ``QUOTA_RECOVERY_MAX_TOKENS``) so residual micro-balances cannot
+    falsely clear a billing outage. The loop asks this after an episode or an evolver got no reply, to tell an
+    outage (wait for the service) from one failed session (retry it). Never raises.
     """
 
+    eff_context_chars = max(int(context_chars), QUOTA_RECOVERY_CONTEXT_CHARS) if quota_probe else int(context_chars)
+    eff_max_tokens = max(int(max_tokens), QUOTA_RECOVERY_MAX_TOKENS) if quota_probe else int(max_tokens)
     started = time.monotonic()
     try:
         route, model = resolve(ref)
-        request, opener = _test_request(route, model, context_chars=context_chars, max_tokens=max_tokens)
+        request, opener = _test_request(
+            route, model, context_chars=eff_context_chars, max_tokens=eff_max_tokens
+        )
         with _open_with_dns_retry(opener, request, timeout=timeout) as response:
             lines: list[bytes] = []
             seen, streamed, problem = 0, False, ""
@@ -489,7 +627,11 @@ def answers(
         return "down", f"the reply had no substantive choice payload ({problem or _message(text)})"
     except urllib.error.HTTPError as error:  # a 400 about tools mid-run is waited out: that one lasted an hour
         with contextlib.closing(error):
-            detail = f"answered {error.code}: {_message(error.read(4000).decode('utf-8', 'replace'))}"
+            raw_text = error.read(4000).decode("utf-8", "replace")
+            msg = _message(raw_text)
+        if is_quota_exhausted_error(error.code, raw_text):
+            return "down", f"quota_exhausted ({error.code}): {msg}"
+        detail = f"answered {error.code}: {msg}"
         return ("refused" if error.code in PROBE_REFUSED else "down"), detail
     except (ModelError, LookupError) as error:  # no such route or model, no key (SecretMissing is a LookupError)
         return "refused", f"{type(error).__name__}: {error}"[:300]
@@ -516,5 +658,6 @@ def describe() -> dict[str, Any]:
     return {"routes": items, "dsh_default": default, "settings": str(settings_path()), "error": error}
 
 
-__all__ = ["DEEPSEEK", "DEEPSEEK_KEY", "DEEPSEEK_URL", "ModelError", "Route", "answers", "canonical", "check",
-           "describe", "dsh_settings", "probe", "resolve", "routes", "settings_path", "split"]
+__all__ = ["DEEPSEEK", "DEEPSEEK_KEY", "DEEPSEEK_URL", "QUOTA_RECOVERY_CONTEXT_CHARS", "QUOTA_RECOVERY_MAX_TOKENS",
+           "ModelError", "Route", "answers", "canonical", "check", "describe", "dsh_settings",
+           "is_quota_exhausted_error", "probe", "resolve", "routes", "settings_path", "split"]

@@ -41,15 +41,32 @@ class RunStopped(RuntimeError):
     """The run was asked to stop between rounds."""
 
 
+def _probe_answers(ref: str, *, quota_probe: bool = False) -> tuple[str, str]:
+    """Call ``providers.answers`` with realistic quota sizing during billing outages, staying mock-compatible."""
+
+    if not quota_probe:
+        return providers.answers(ref)
+    try:
+        return providers.answers(
+            ref,
+            context_chars=providers.QUOTA_RECOVERY_CONTEXT_CHARS,
+            max_tokens=providers.QUOTA_RECOVERY_MAX_TOKENS,
+            quota_probe=True,
+        )
+    except TypeError:
+        return providers.answers(ref)
+
+
 class ServiceDown(RuntimeError):
     """No model replies: every episode of a round, or the evolver, got none. The run fails and can be resumed.
 
     ``outage`` is False when the episodes failed on the host instead (every one an ``error``, or a mix): waiting
     for the model service would not help, so the run is not resumed by itself (``EvolveConfig.auto_resume``)."""
 
-    def __init__(self, message: str, *, outage: bool = True) -> None:
+    def __init__(self, message: str, *, outage: bool = True, quota_exhausted: bool = False) -> None:
         super().__init__(message)
         self.outage = outage
+        self.quota_exhausted = bool(quota_exhausted)
 
 
 class HostFailure(RuntimeError):
@@ -87,6 +104,7 @@ class ModelHealth:
         self._probing = False
         self._status: str = "ok"  # "ok" | "down" | "recovering" | "refused"
         self._note: str = ""
+        self._quota_exhausted: bool = False
         self._outage_id: int = 0
         self._probe_seq: int = 0
         self._epoch: int = 0
@@ -95,7 +113,7 @@ class ModelHealth:
         self._last_probe_at: float = 0.0
         self._next_probe_at: float = 0.0
         self._outage_outcomes: dict[int, tuple[str, str]] = {}
-        self._outage_gave_up: tuple[int, tuple[str, bool]] | None = None
+        self._outage_gave_up: tuple[int, tuple[str, bool, bool]] | None = None
         self._gates: list[weakref.ref[ServiceGate]] = []
 
     def attach_gate(self, gate: ServiceGate) -> None:
@@ -125,10 +143,10 @@ class ModelHealth:
             self._gates = alive
             return picked
 
-    def _gave_up_reason(self) -> tuple[str, bool] | None:
+    def _gave_up_reason(self) -> tuple[str, bool, bool] | None:
         with self._lock:
             alive: list[weakref.ref[ServiceGate]] = []
-            gave_up: tuple[str, bool] | None = None
+            gave_up: tuple[str, bool, bool] | None = None
             for ref in self._gates:
                 obj = ref()
                 if obj is not None:
@@ -142,12 +160,26 @@ class ModelHealth:
                 return self._outage_gave_up[1]
             return None
 
-    def note_gate_gave_up(self, outage_id: int, gave_up: tuple[str, bool]) -> None:
+    def note_gate_gave_up(self, outage_id: int, gave_up: tuple[str, bool, bool]) -> None:
         with self._cond:
             if outage_id == self._outage_id:
                 self._outage_gave_up = (outage_id, gave_up)
             self._epoch += 1
             self._cond.notify_all()
+
+    @property
+    def quota_exhausted(self) -> bool:
+        with self._lock:
+            return self._quota_exhausted
+
+    def mark_quota_exhausted(self, note: str = "") -> None:
+        with self._cond:
+            if not self._up.is_set():
+                self._quota_exhausted = True
+                if note and not self._note:
+                    self._note = note[:500]
+                self._epoch += 1
+                self._cond.notify_all()
 
     @property
     def consecutive_ok_probes(self) -> int:
@@ -188,8 +220,9 @@ class ModelHealth:
         with self._lock:
             return self._outage_outcomes.get(outage_id)
 
-    def mark_down(self, note: str) -> int:
+    def mark_down(self, note: str, *, quota_exhausted: bool = False) -> int:
         with self._cond:
+            is_quota = bool(quota_exhausted) or providers.is_quota_exhausted_error(None, note)
             if self._up.is_set():
                 self._up.clear()
                 self._outage_id += 1
@@ -199,9 +232,17 @@ class ModelHealth:
                 self._outage_gave_up = None
                 self._status = "down"
                 self._note = note
+                self._quota_exhausted = is_quota
                 now = time.monotonic()
                 self._last_probe_at = now
-                self._next_probe_at = now + PROBE_EVERY
+                initial_delay = min(PROBE_MAX_EVERY, 2.0 * PROBE_EVERY) if is_quota else PROBE_EVERY
+                self._next_probe_at = now + initial_delay
+                self._epoch += 1
+                self._cond.notify_all()
+            elif is_quota and not self._quota_exhausted:
+                self._quota_exhausted = True
+                if note:
+                    self._note = note
                 self._epoch += 1
                 self._cond.notify_all()
             return self._outage_id
@@ -213,6 +254,7 @@ class ModelHealth:
             self._last_probe_at = now
             if state == "refused":
                 self._status = "refused"
+                self._quota_exhausted = False
                 self._consecutive_ok = 0
                 self._consecutive_fail = 0
                 if not self._up.is_set() and self._outage_id > 0:
@@ -224,6 +266,7 @@ class ModelHealth:
             elif state == "ok":
                 if self._up.is_set():
                     self._status = "ok"
+                    self._quota_exhausted = False
                     self._consecutive_ok = 0
                     self._consecutive_fail = 0
                 else:
@@ -232,6 +275,7 @@ class ModelHealth:
                     self._consecutive_fail = 0
                     if self._consecutive_ok >= self.recovery_required_probes:
                         self._status = "ok"
+                        self._quota_exhausted = False
                         self._consecutive_ok = 0
                         if self._outage_id > 0:
                             self._outage_outcomes[self._outage_id] = ("ok", note)
@@ -245,6 +289,8 @@ class ModelHealth:
                         self._next_probe_at = now + confirm_delay
             else:
                 self._status = state
+                if providers.is_quota_exhausted_error(None, note):
+                    self._quota_exhausted = True
                 self._consecutive_ok = 0
                 self._consecutive_fail += 1
             self._epoch += 1
@@ -272,6 +318,7 @@ class ModelHealth:
             self._note = note
             if state == "refused":
                 self._status = "refused"
+                self._quota_exhausted = False
                 self._consecutive_ok = 0
                 self._consecutive_fail = 0
                 self._outage_outcomes[outage_id] = ("refused", note)
@@ -284,6 +331,7 @@ class ModelHealth:
                 self._consecutive_fail = 0
                 if self._consecutive_ok >= self.recovery_required_probes:
                     self._status = "ok"
+                    self._quota_exhausted = False
                     self._consecutive_ok = 0
                     self._outage_outcomes[outage_id] = ("ok", note)
                     if len(self._outage_outcomes) > 32:
@@ -297,6 +345,8 @@ class ModelHealth:
                     self._next_probe_at = now + confirm_delay
             else:
                 self._status = state
+                if providers.is_quota_exhausted_error(None, note):
+                    self._quota_exhausted = True
                 self._consecutive_ok = 0
                 self._consecutive_fail += 1
                 backoff_cap = min(PROBE_MAX_EVERY, 3.0 * PROBE_EVERY)
@@ -326,7 +376,11 @@ class ModelHealth:
                 return
             gave_up = self._gave_up_reason()
             if gave_up is not None:
-                raise ServiceDown(gave_up[0], outage=gave_up[1])
+                raise ServiceDown(
+                    gave_up[0],
+                    outage=gave_up[1],
+                    quota_exhausted=bool(gave_up[2]) if len(gave_up) > 2 else False,
+                )
             with self._cond:
                 if self._up.is_set():
                     if self._status == "refused":
@@ -337,15 +391,18 @@ class ModelHealth:
                     return
                 self._cond.wait(timeout=0.1)
 
-    def report_failure(self, error: str) -> bool:
-        """Report consecutive hard upstream transport/5xx failures from an active Gateway."""
+    def report_failure(self, error: str, *, quota_exhausted: bool = False) -> bool:
+        """Report consecutive hard upstream transport/5xx failures or permanent quota exhaustion from a Gateway."""
 
+        is_quota = bool(quota_exhausted) or providers.is_quota_exhausted_error(None, error)
         if not self._up.is_set():
+            if is_quota:
+                self.mark_quota_exhausted(error)
             return True
         gate = self._active_gate()
         if gate is None:
             return False
-        return gate.confirm(error)
+        return gate.confirm(error, quota_exhausted=is_quota)
 
     def wait_for_change(self, seen_epoch: int, timeout: float) -> None:
         with self._cond:
@@ -392,7 +449,8 @@ class ServiceGate:
         self._probes = 0
         self._last_probe_seq = 0
         self._active_outage_id: int | None = None
-        self._gave_up: tuple[str, bool] | None = None
+        self._total_outage_seconds: float = 0.0
+        self._gave_up: tuple[str, bool, bool] | None = None
         if self.limit > 0:
             self._health.attach_gate(self)
 
@@ -406,12 +464,40 @@ class ServiceGate:
             return False
         return not self._health.is_up
 
+    @property
+    def quota_exhausted(self) -> bool:
+        if self._gave_up is not None:
+            return bool(self._gave_up[2]) if len(self._gave_up) > 2 else False
+        return self._health.quota_exhausted
+
+    @property
+    def total_outage_seconds(self) -> float:
+        """Cumulative seconds this gate has waited in outage mode (including any ongoing outage)."""
+
+        with self._lock:
+            total = self._total_outage_seconds
+            if self._active_outage_id is not None and self._since > 0.0:
+                total += max(0.0, time.monotonic() - self._since)
+            return total
+
+    def mark_quota_exhausted(self, note: str = "") -> None:
+        self._health.mark_quota_exhausted(note)
+
     def _refused(self, note: str) -> ServiceDown:
         return ServiceDown(f"{self.ref} refuses requests ({note}); fix the key or the model, then resume",
                            outage=False)
 
-    def _start_local_outage(self, outage_id: int, probe_seq: int, *, error: str, probe: str) -> None:
+    def _start_local_outage(
+        self,
+        outage_id: int,
+        probe_seq: int,
+        *,
+        error: str,
+        probe: str,
+        quota_exhausted: bool = False,
+    ) -> None:
         payload: dict[str, Any] | None = None
+        is_quota = bool(quota_exhausted) or self._health.quota_exhausted
         with self._lock:
             if self._active_outage_id != outage_id:
                 self._active_outage_id = outage_id
@@ -423,6 +509,7 @@ class ServiceGate:
                     "error": (error or "")[:500],
                     "probe": probe,
                     "limit_minutes": round(self.limit / 60, 1),
+                    **({"quota_exhausted": True} if is_quota else {}),
                 }
         if payload is not None:
             self.log("outage_started", payload)
@@ -433,14 +520,19 @@ class ServiceGate:
         *,
         recovered: bool,
         note: str,
-        gave_up: tuple[str, bool] | None = None,
+        gave_up: tuple[str, bool, bool] | None = None,
+        quota_exhausted: bool = False,
     ) -> None:
         payload: dict[str, Any] | None = None
+        is_quota = bool(quota_exhausted) or (
+            bool(gave_up[2]) if (gave_up is not None and len(gave_up) > 2) else False
+        )
         with self._lock:
             if gave_up is not None and self._gave_up is None:
                 self._gave_up = gave_up
             if self._active_outage_id == outage_id:
                 waited = max(0.0, time.monotonic() - self._since)
+                self._total_outage_seconds += waited
                 probes = self._probes
                 self._active_outage_id = None
                 payload = {
@@ -448,6 +540,7 @@ class ServiceGate:
                     "recovered": recovered,
                     "seconds": round(waited),
                     "probes": probes,
+                    **({"quota_exhausted": True} if is_quota else {}),
                     **({} if recovered else {"error": note}),
                 }
         if payload is not None:
@@ -461,30 +554,60 @@ class ServiceGate:
                 self._probes += probe_seq - self._last_probe_seq
                 self._last_probe_seq = probe_seq
 
-    def confirm(self, error: str) -> bool:
+    def confirm(self, error: str, *, quota_exhausted: bool | None = None) -> bool:
         if self.limit <= 0:
             return False
         if self._gave_up is not None:
             return True
+        is_quota = bool(quota_exhausted) or providers.is_quota_exhausted_error(None, error)
         is_up, outage_id, probe_seq, _epoch, _status, note = self._health.snapshot()
         if not is_up:
-            self._start_local_outage(outage_id, probe_seq, error=error, probe=note)
+            if is_quota:
+                self._health.mark_quota_exhausted(error)
+            self._start_local_outage(
+                outage_id,
+                probe_seq,
+                error=error,
+                probe=note or error,
+                quota_exhausted=is_quota or self._health.quota_exhausted,
+            )
             return True
         with self._health._confirm_lock:
             is_up, outage_id, probe_seq, _epoch, _status, note = self._health.snapshot()
             if not is_up:
-                self._start_local_outage(outage_id, probe_seq, error=error, probe=note)
+                if is_quota:
+                    self._health.mark_quota_exhausted(error)
+                self._start_local_outage(
+                    outage_id,
+                    probe_seq,
+                    error=error,
+                    probe=note or error,
+                    quota_exhausted=is_quota or self._health.quota_exhausted,
+                )
                 return True
-            state, probe_note = providers.answers(self.ref)
+            if is_quota:
+                # Permanent billing/quota exhaustion MUST enter outage sleep directly: a tiny 16-token
+                # "ping" probe can pass against residual balance and falsely clear the outage!
+                probe_note = f"quota_exhausted: {(error or 'billing/quota limit reached')[:300]}"
+                outage_id = self._health.mark_down(probe_note, quota_exhausted=True)
+                _, _, probe_seq, _, _, _ = self._health.snapshot()
+                self._start_local_outage(
+                    outage_id, probe_seq, error=error, probe=probe_note, quota_exhausted=True
+                )
+                return True
+            state, probe_note = _probe_answers(self.ref, quota_probe=False)
             if state == "refused":
                 self._health.record_probe("refused", probe_note)
                 raise self._refused(probe_note)
             if state == "ok":
                 self._health.record_probe("ok", probe_note)
                 return False
-            outage_id = self._health.mark_down(probe_note)
+            probe_is_quota = providers.is_quota_exhausted_error(None, probe_note)
+            outage_id = self._health.mark_down(probe_note, quota_exhausted=probe_is_quota)
             _, _, probe_seq, _, _, _ = self._health.snapshot()
-        self._start_local_outage(outage_id, probe_seq, error=error, probe=probe_note)
+        self._start_local_outage(
+            outage_id, probe_seq, error=error, probe=probe_note, quota_exhausted=probe_is_quota
+        )
         return True
 
     def wait(self, cancel: threading.Event) -> None:
@@ -493,10 +616,15 @@ class ServiceGate:
                 gave_up = self._gave_up
                 tracked_id = self._active_outage_id
             if gave_up is not None:
-                raise ServiceDown(gave_up[0], outage=gave_up[1])
+                raise ServiceDown(
+                    gave_up[0],
+                    outage=gave_up[1],
+                    quota_exhausted=bool(gave_up[2]) if len(gave_up) > 2 else False,
+                )
             if self.limit <= 0:
                 return
             is_up, outage_id, probe_seq, epoch, status, note = self._health.snapshot()
+            is_quota = self._health.quota_exhausted
             if tracked_id is not None:
                 if tracked_id == outage_id:
                     self._sync_probes(tracked_id, probe_seq)
@@ -505,9 +633,13 @@ class ServiceGate:
                     out_state, out_note = outcome
                     if out_state == "refused":
                         msg = str(self._refused(out_note))
-                        self._finish_local_outage(tracked_id, recovered=False, note=out_note, gave_up=(msg, False))
+                        self._finish_local_outage(
+                            tracked_id, recovered=False, note=out_note, gave_up=(msg, False, False)
+                        )
                         raise ServiceDown(msg, outage=False)
-                    self._finish_local_outage(tracked_id, recovered=True, note=out_note)
+                    self._finish_local_outage(
+                        tracked_id, recovered=True, note=out_note, quota_exhausted=is_quota
+                    )
                     if is_up:
                         return
                     continue
@@ -515,13 +647,17 @@ class ServiceGate:
                 if tracked_id is not None:
                     if status == "refused" and tracked_id == outage_id:
                         msg = str(self._refused(note))
-                        self._finish_local_outage(tracked_id, recovered=False, note=note, gave_up=(msg, False))
+                        self._finish_local_outage(
+                            tracked_id, recovered=False, note=note, gave_up=(msg, False, False)
+                        )
                         raise ServiceDown(msg, outage=False)
-                    self._finish_local_outage(tracked_id, recovered=True, note=note)
+                    self._finish_local_outage(
+                        tracked_id, recovered=True, note=note, quota_exhausted=is_quota
+                    )
                 return
             if cancel.is_set():
                 raise Cancelled("the run was cancelled")
-            self._start_local_outage(outage_id, probe_seq, error="", probe=note)
+            self._start_local_outage(outage_id, probe_seq, error="", probe=note, quota_exhausted=is_quota)
             self._sync_probes(outage_id, probe_seq)
             with self._lock:
                 waited = time.monotonic() - self._since
@@ -529,8 +665,14 @@ class ServiceGate:
             if waited >= self.limit:
                 msg = (f"{self.ref} gave no reply for {waited / 60:.0f} minutes "
                        f"({probes} test requests; the last: {note})")
-                self._finish_local_outage(outage_id, recovered=False, note=note, gave_up=(msg, True))
-                raise ServiceDown(msg, outage=True)
+                self._finish_local_outage(
+                    outage_id,
+                    recovered=False,
+                    note=note,
+                    gave_up=(msg, True, is_quota),
+                    quota_exhausted=is_quota,
+                )
+                raise ServiceDown(msg, outage=True, quota_exhausted=is_quota)
             if not self._health.try_begin_probe(outage_id):
                 remaining = max(0.0, self.limit - waited)
                 self._health.wait_for_change(epoch, timeout=min(0.2, remaining))
@@ -547,7 +689,8 @@ class ServiceGate:
                     continue
                 if probe_delay > 0.0 and cancel.wait(probe_delay):
                     raise Cancelled("the run was cancelled")
-                state, probe_note = providers.answers(self.ref)
+                quota_probe_active = self._health.quota_exhausted
+                state, probe_note = _probe_answers(self.ref, quota_probe=quota_probe_active)
                 new_seq = self._health.finish_probe(outage_id, state, probe_note)
                 probed = True
                 self._sync_probes(outage_id, new_seq)
@@ -555,17 +698,28 @@ class ServiceGate:
                     waited = time.monotonic() - self._since
                     probes = self._probes
                 if state == "ok" and self._health.is_up:
-                    self._finish_local_outage(outage_id, recovered=True, note=probe_note)
+                    self._finish_local_outage(
+                        outage_id, recovered=True, note=probe_note, quota_exhausted=quota_probe_active
+                    )
                     return
                 if state == "refused":
                     msg = str(self._refused(probe_note))
-                    self._finish_local_outage(outage_id, recovered=False, note=probe_note, gave_up=(msg, False))
+                    self._finish_local_outage(
+                        outage_id, recovered=False, note=probe_note, gave_up=(msg, False, False)
+                    )
                     raise ServiceDown(msg, outage=False)
                 if waited >= self.limit:
+                    still_quota = quota_probe_active or self._health.quota_exhausted
                     msg = (f"{self.ref} gave no reply for {waited / 60:.0f} minutes "
                            f"({probes} test requests; the last: {probe_note})")
-                    self._finish_local_outage(outage_id, recovered=False, note=probe_note, gave_up=(msg, True))
-                    raise ServiceDown(msg, outage=True)
+                    self._finish_local_outage(
+                        outage_id,
+                        recovered=False,
+                        note=probe_note,
+                        gave_up=(msg, True, still_quota),
+                        quota_exhausted=still_quota,
+                    )
+                    raise ServiceDown(msg, outage=True, quota_exhausted=still_quota)
             finally:
                 if not probed:
                     self._health.abort_probe()
@@ -625,15 +779,38 @@ def stale(view: dict[str, Any]) -> bool:
     if view["status"] != "running":
         return False
     proc_owner = view.get("owner") or {}
-    if proc_owner.get("host") == socket.gethostname() and isinstance(proc_owner.get("pid"), int):
+    owner_host = str(proc_owner.get("host") or "").strip()
+    local_host = socket.gethostname()
+    updated_ts = datetime.fromisoformat(view["updated_at"]).timestamp()
+    if owner_host == local_host and isinstance(proc_owner.get("pid"), int):
         booted = _booted_at()
-        if booted is not None and datetime.fromisoformat(view["updated_at"]).timestamp() < booted:
+        if booted is not None and updated_ts < booted:
             return True
         return proc_owner["pid"] == os.getpid() or not _pid_alive(proc_owner["pid"])
     config = view["config"]
     quiet = (datetime.now(UTC) - datetime.fromisoformat(view["updated_at"])).total_seconds()
-    longest = max(float(config.get("minutes") or 0), float(config.get("evolver_minutes") or 0)) * 60
-    return quiet > longest * 2 + 1800 + float(config.get("outage_minutes") or 0) * 60
+    # Cross-VM handoff (e.g., fresh Colab VM mounting persisted Drive ledger): when ECOGYM_VM_BORN_TS is set
+    # and a different container/host wrote its last event BEFORE this VM booted, the predecessor VM is gone.
+    raw_vm_born = os.environ.get("ECOGYM_VM_BORN_TS")
+    if owner_host and owner_host != local_host and raw_vm_born:
+        with contextlib.suppress(ValueError):
+            vm_born = float(raw_vm_born.strip())
+            if math.isfinite(vm_born) and vm_born > 0.0 and updated_ts < vm_born:
+                return True
+    raw_cross_stale = os.environ.get("ECOGYM_CROSS_HOST_STALE_SECONDS")
+    if raw_cross_stale:
+        with contextlib.suppress(ValueError):
+            cross_limit = float(raw_cross_stale.strip())
+            if math.isfinite(cross_limit) and cross_limit > 0.0:
+                return quiet > cross_limit
+    longest = max(float(config.get("minutes") or 0), float(config.get("evolver_minutes") or 0)) * 60.0
+    if view.get("waiting"):
+        # Only add outage_minutes padding when the run explicitly recorded an open outage_started wait.
+        outage_wait = max(600.0, float(config.get("outage_minutes") or 0) * 60.0 + 600.0)
+        return quiet > outage_wait
+    # Prompt cross-VM stale detection (at most 55m when not in an active outage, instead of 5.5-6.0h).
+    threshold = max(900.0, min(longest, 2700.0) + 600.0)
+    return quiet > threshold
 
 
 def claim_resume(

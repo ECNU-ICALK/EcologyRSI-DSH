@@ -94,7 +94,7 @@ from ..episodes.models import (
     verify_artifact,
 )
 from ..episodes.outcome import classify_episode_outcome
-from ..episodes.providers import canonical
+from ..episodes.providers import canonical, is_quota_exhausted_error
 from ..episodes.runner import EpisodeConfig, run_episode
 from ..episodes.sandbox import discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import ToolError, snapshot
@@ -114,7 +114,7 @@ from ..task.spec import task_spec
 from ..task.suite import suite_spec
 from .ancestry import ancestry
 from .fold import SCORED_STATUSES, fold
-from .lifecycle import _booted_at, _pid_alive
+from .lifecycle import ServiceDown, _booted_at, _pid_alive
 from .loop import (
     COLD_START_NAIVE_LOCAL_SCORE,
     EvolveConfig,
@@ -1518,11 +1518,17 @@ def _collect_holdout_diagnostic_probes(
     }
 
 
-def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | None]:
+def _means(
+    results: dict[str, dict[str, dict[str, Any]]],
+    *,
+    task_filter: set[str] | frozenset[str] | None = None,
+) -> dict[str, float | None]:
     means = {}
     for label, by_task in results.items():
         scores: list[float] = []
-        for item in by_task.values():
+        for tid, item in by_task.items():
+            if task_filter is not None and tid not in task_filter:
+                continue
             reps = item.get("replicates")
             if isinstance(reps, list) and reps:
                 rep_scores = [
@@ -1547,6 +1553,33 @@ def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | N
                 scores.append(float(item["score"]))
         means[label] = float(np.mean(scores)) if scores else None
     return means
+
+
+def _split_modes(
+    results: dict[str, dict[str, dict[str, Any]]],
+    train_ids: set[str] | frozenset[str],
+    holdout_ids: set[str] | frozenset[str],
+) -> dict[str, dict[str, str]]:
+    """Summarize execution mode (``episodes`` / ``template_direct`` / ``mixed``) per split and version."""
+
+    out: dict[str, dict[str, str]] = {}
+    for split_name, tids in (("train", train_ids), ("holdout", holdout_ids)):
+        if not tids:
+            continue
+        per_ver: dict[str, str] = {}
+        for label, by_task in results.items():
+            modes = {
+                str(item.get("mode") or (item.get("plan") or {}).get("mode") or "episodes")
+                for tid, item in by_task.items()
+                if tid in tids and isinstance(item, Mapping)
+            }
+            if len(modes) == 1:
+                per_ver[label] = next(iter(modes))
+            elif len(modes) > 1:
+                per_ver[label] = "mixed"
+        if per_ver:
+            out[split_name] = per_ver
+    return out
 
 
 def _source_train_tasks(ledger: Ledger, source_run_id: str) -> tuple[str | None, set[str]]:
@@ -1938,6 +1971,53 @@ def _aggregate_holdout_task_replicates(
     return primary
 
 
+class _CombinedCancelEvent:
+    """Composite cancel event tripped by either caller cancellation or an intra-verification circuit breaker."""
+
+    __slots__ = ("_primary", "_secondary")
+
+    def __init__(self, primary: threading.Event, secondary: threading.Event) -> None:
+        self._primary = primary
+        self._secondary = secondary
+
+    def is_set(self) -> bool:
+        return self._primary.is_set() or self._secondary.is_set()
+
+    def set(self) -> None:
+        self._secondary.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if timeout is None:
+            while not self.is_set():
+                if self._primary.wait(0.05) or self._secondary.wait(0.05):
+                    return True
+            return True
+        end = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self.is_set():
+                return True
+            left = end - time.monotonic()
+            if left <= 0.0:
+                return False
+            step = min(0.05, left)
+            if self._primary.wait(step) or self._secondary.wait(step):
+                return True
+
+
+def _holdout_quota_error(result: Mapping[str, Any]) -> str | None:
+    """Return permanent billing/quota exhaustion detail if an episode result indicates quota exhaustion."""
+
+    gw = result.get("gateway") if isinstance(result.get("gateway"), Mapping) else {}
+    up_err = str(result.get("upstream_error") or gw.get("quota_exhausted_error") or result.get("error") or "").strip()
+    if bool(result.get("quota_exhausted")) or bool(gw.get("quota_exhausted")):
+        return up_err or "upstream billing/quota exhausted"
+    if up_err and is_quota_exhausted_error(None, up_err):
+        return up_err
+    return None
+
+
 def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = None,
                    cancel: threading.Event | None = None,
                    allow_unverified_gates: bool = False,
@@ -2156,12 +2236,43 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 else:
                     jobs.append((label, harness, task, rep_idx, key))
 
-    stop_event = cancel if cancel is not None else threading.Event()
+    user_cancel = cancel if cancel is not None else threading.Event()
+    quota_tripped = threading.Event()
+    job_cancel = _CombinedCancelEvent(user_cancel, quota_tripped)
+    quota_lock = threading.Lock()
+    quota_errors: list[str] = []
+
+    def _trip_quota(detail: str) -> None:
+        clean = str(detail or "").strip()[:500]
+        with quota_lock:
+            if clean and clean not in quota_errors:
+                quota_errors.append(clean)
+        quota_tripped.set()
+
+    def _quota_aborted_entry(task_id: str, rep_idx: int) -> dict[str, Any]:
+        with quota_lock:
+            q_err = quota_errors[0] if quota_errors else "upstream billing/quota exhausted"
+        return {
+            "episode": None,
+            "task": task_id,
+            "status": "quota_aborted",
+            "error": q_err,
+            "score": None,
+            "interval": None,
+            "predictions": None,
+            "predictions_digest": None,
+            "judge_protocol": None,
+            "reused": False,
+            "quota_exhausted": True,
+            **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
+        }
 
     def run(job: tuple[str, str, Any, int, str]) -> tuple[str, str, int, dict[str, Any]]:
-        if stop_event.is_set():
+        label, _harness, task, rep_idx, key = job
+        if user_cancel.is_set():
             raise Cancelled("the verification was cancelled")
-        key = job[4]
+        if quota_tripped.is_set():
+            return label, task.id, rep_idx, _quota_aborted_entry(task.id, rep_idx)
         with _stage_lock(ecogym_home() / "verifications" / "holdout-exposures" / f"{key}.lock", run_id, HOLDOUT):
             return run_claimed(job)
 
@@ -2174,8 +2285,10 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
 
     def run_claimed(job: tuple[str, str, Any, int, str]) -> tuple[str, str, int, dict[str, Any]]:
         label, harness, task, rep_idx, key = job
-        if stop_event.is_set():
+        if user_cancel.is_set():
             raise Cancelled("the verification was cancelled")
+        if quota_tripped.is_set():
+            return label, task.id, rep_idx, _quota_aborted_entry(task.id, rep_idx)
         with Ledger(ledger_path) as ledger:  # claimed right before the episode, so a claim soon has an attempt
             if not ledger.claim_exposure(key, task=task.id, stage=HOLDOUT, method=harness, run_id=run_id):
                 tried = _attempts(ledger, {key}).get(key, [])
@@ -2213,12 +2326,33 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                             )
                         )
                         and _age(record["updated_at"]) < stale]
-                if live or (not force and not tried and claim is not None and _age(claim["at"]) < CLAIM_GRACE):
+                claim_aborted_by_prior_quota = (
+                    claim is not None
+                    and str(claim.get("run_id") or "") == str(run_id)
+                    and isinstance(recorded, Mapping)
+                    and bool(recorded.get("quota_exhausted"))
+                    and isinstance(recorded.get("at"), str)
+                    and isinstance(claim.get("at"), str)
+                    and str(recorded["at"]) >= str(claim["at"])
+                )
+                if live or (
+                    not force
+                    and not tried
+                    and claim is not None
+                    and not claim_aborted_by_prior_quota
+                    and _age(claim["at"]) < CLAIM_GRACE
+                ):
                     raise PermissionError(f"{label} {harness[:12]} on {task.id} is being verified elsewhere "
                                           f"({live[-1]['episode'] if live else 'starting'})")
         entry: dict[str, Any] = {}
+        best_scored_entry: dict[str, Any] | None = None
         rep_suffix = f" r{rep_idx}" if eff_repeats > 1 else ""
         for attempt in range(config.retries + 1):
+            if user_cancel.is_set():
+                raise Cancelled("the verification was cancelled")
+            if quota_tripped.is_set():
+                entry = best_scored_entry if best_scored_entry is not None else _quota_aborted_entry(task.id, rep_idx)
+                break
             episode = EpisodeConfig(task=task.id, harness=harness, minutes=config.minutes, tokens=config.tokens,
                                     model=config.model, reasoning_effort=config.episode_reasoning_effort,
                                     label=f"{run_id} 留出验证 {label} {task.id}{rep_suffix}",
@@ -2242,20 +2376,50 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                              **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
                                              **({"require_probes": True} if req_probes else {})})
             try:
-                ep_kwargs: dict[str, Any] = {"bench": benches[task.id], "cancel": stop_event}
+                ep_kwargs: dict[str, Any] = {"bench": benches[task.id], "cancel": job_cancel}
                 if model_context is not None:
                     ep_kwargs["model_context"] = model_context
                 result = run_episode(episode, ledger_path, **ep_kwargs)
-            except (Cancelled, KeyboardInterrupt):
+            except KeyboardInterrupt:
                 raise
+            except Cancelled:
+                if user_cancel.is_set():
+                    raise
+                entry = best_scored_entry if best_scored_entry is not None else _quota_aborted_entry(task.id, rep_idx)
+                break
+            except ServiceDown as sd_error:
+                _trip_quota(str(sd_error))
+                sd_entry = {
+                    "episode": getattr(sd_error, "episode", None),
+                    "task": task.id,
+                    "status": "infra_failed",
+                    "error": f"ServiceDown: {sd_error}"[:1000],
+                    "score": None,
+                    "interval": None,
+                    "predictions": None,
+                    "predictions_digest": None,
+                    "judge_protocol": None,
+                    "reused": False,
+                    "quota_exhausted": True,
+                    **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
+                }
+                entry = best_scored_entry if best_scored_entry is not None else sd_entry
+                break
             except Exception as error:
-                # this machine failed the episode (an agent that never reached the gateway, a broken judge): tried
-                # again like a service failure, then left missing (``unscored_episode``). Raised, one such task
-                # failed the whole verification, every finished episode with it
-                entry = {"episode": getattr(error, "episode", None), "task": task.id, "status": "error",
-                         "error": f"{type(error).__name__}: {error}"[:1000], "score": None, "interval": None,
-                         "predictions": None, "predictions_digest": None, "judge_protocol": None, "reused": False,
-                         **({"replicate": int(rep_idx)} if eff_repeats > 1 else {})}
+                err_text = f"{type(error).__name__}: {error}"[:1000]
+                is_q_err = is_quota_exhausted_error(None, err_text)
+                err_entry = {
+                    "episode": getattr(error, "episode", None), "task": task.id, "status": "error",
+                    "error": err_text, "score": None, "interval": None,
+                    "predictions": None, "predictions_digest": None, "judge_protocol": None, "reused": False,
+                    **({"quota_exhausted": True} if is_q_err else {}),
+                    **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
+                }
+                if is_q_err:
+                    _trip_quota(err_text)
+                    entry = best_scored_entry if best_scored_entry is not None else err_entry
+                    break
+                entry = best_scored_entry if best_scored_entry is not None else err_entry
                 continue
             scored = result.get("scored") or {}
             ep_outcome = classify_episode_outcome(
@@ -2263,33 +2427,77 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 scored=scored if isinstance(scored, Mapping) else None,
                 budget_seconds=float(config.minutes) * 60.0,
             )
-            entry = {"episode": result["episode"], "task": task.id, "status": result["status"],
-                     "score": result.get("score"), "interval": scored.get("interval"),
-                     "predictions": result.get("predictions"),
-                     "predictions_digest": scored.get("predictions_digest"),
-                     "judge_protocol": scored.get("judge_protocol"),
-                     "score_status": scored.get("status"),
-                     "score_rejudged": bool(scored.get("rejudged")), "reused": False,
-                     **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
-                     **(
-                         {"infra_valid": False, "infra_invalid_reason": ep_outcome.invalid_reason}
-                         if not ep_outcome.infra_valid
-                         else {}
-                     )}
+            q_detail = _holdout_quota_error(result)
+            attempt_entry = {
+                "episode": result["episode"], "task": task.id, "status": result["status"],
+                "score": result.get("score"), "interval": scored.get("interval"),
+                "predictions": result.get("predictions"),
+                "predictions_digest": scored.get("predictions_digest"),
+                "judge_protocol": scored.get("judge_protocol"),
+                "score_status": scored.get("status"),
+                "score_rejudged": bool(scored.get("rejudged")), "reused": False,
+                **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
+                **(
+                    {"infra_valid": False, "infra_invalid_reason": ep_outcome.invalid_reason}
+                    if not ep_outcome.infra_valid
+                    else {}
+                ),
+                **({"quota_exhausted": True, "upstream_error": q_detail[:500]} if q_detail else {}),
+            }
+            if attempt_entry.get("score") is not None and (
+                best_scored_entry is None
+                or (ep_outcome.infra_valid and not best_scored_entry.get("infra_valid", True))
+            ):
+                best_scored_entry = attempt_entry
+            if q_detail is not None:
+                _trip_quota(q_detail)
+                # Preserve any previously scored attempt (never overwrite with an unscored quota 429 failure).
+                if best_scored_entry is not None and attempt_entry.get("score") is None:
+                    entry = {**best_scored_entry, "quota_exhausted": True}
+                else:
+                    entry = attempt_entry
+                break
+            entry = (
+                best_scored_entry
+                if (best_scored_entry is not None and attempt_entry.get("score") is None)
+                else attempt_entry
+            )
             if ep_outcome.infra_valid:
                 break
         return label, task.id, rep_idx, entry
 
     try:
         with ThreadPoolExecutor(max_workers=concurrency or config.concurrency, thread_name_prefix="holdout") as pool:
-            futures = [pool.submit(run, job) for job in jobs]
+            future_jobs = [(job, pool.submit(run, job)) for job in jobs]
             try:
-                for future in futures:
-                    label, task_id, rep_idx, entry = future.result()
+                for job, future in future_jobs:
+                    if quota_tripped.is_set() and not future.done():
+                        future.cancel()
+                    try:
+                        label, task_id, rep_idx, entry = future.result()
+                    except Cancelled:
+                        if user_cancel.is_set():
+                            raise
+                        label, _harness, task, rep_idx, _key = job
+                        task_id = task.id
+                        entry = _quota_aborted_entry(task_id, rep_idx)
+                    existing_slot = rep_results[label][task_id].get(rep_idx)
+                    if (
+                        isinstance(existing_slot, Mapping)
+                        and existing_slot.get("status") in SCORED_STATUSES
+                        and existing_slot.get("infra_valid", True)
+                        and _prediction_intact(existing_slot)
+                        and entry.get("score") is None
+                    ):
+                        continue
                     rep_results[label][task_id][rep_idx] = entry
+                    if quota_tripped.is_set():
+                        for _other_job, other_f in future_jobs:
+                            if not other_f.done():
+                                other_f.cancel()
             except BaseException:
-                stop_event.set()
-                for future in futures:
+                user_cancel.set()
+                for _j, future in future_jobs:
                     future.cancel()
                 raise
         results: dict[str, dict[str, dict[str, Any]]] = {
@@ -2303,6 +2511,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         }
         evaluations: dict[str, dict[str, tuple[Evaluation, ...]]] = {}
         missing = []
+        with quota_lock:
+            quota_msg = quota_errors[0] if quota_errors else ""
         for label, _ in version_list:
             for task in tasks:
                 task_id = task.id
@@ -2324,32 +2534,42 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                         else:
                             task_evals.append(evaluation)
                     else:
-                        miss_reason = (
-                            "infra_invalid_episode"
-                            if entry.get("status") in SCORED_STATUSES and not entry.get("infra_valid", True)
-                            else "unscored_episode"
+                        if entry.get("quota_exhausted") or entry.get("status") == "quota_aborted":
+                            miss_reason = "quota_exhausted"
+                        elif entry.get("status") in SCORED_STATUSES and not entry.get("infra_valid", True):
+                            miss_reason = "infra_invalid_episode"
+                        else:
+                            miss_reason = "unscored_episode"
+                        miss_detail = (
+                            entry.get("infra_invalid_reason")
+                            if miss_reason == "infra_invalid_episode"
+                            else (
+                                entry.get("upstream_error") or entry.get("error") or quota_msg
+                                if miss_reason == "quota_exhausted"
+                                else None
+                            )
                         )
                         missing.append({
                             "version": label,
                             "task": task_id,
                             "reason": miss_reason,
                             **rep_tag,
-                            **(
-                                {"detail": entry["infra_invalid_reason"]}
-                                if miss_reason == "infra_invalid_episode" and entry.get("infra_invalid_reason")
-                                else {}
-                            ),
+                            **({"detail": str(miss_detail)[:300]} if miss_detail else {}),
                         })
                 if len(task_evals) == eff_repeats:
                     evaluations.setdefault(label, {})[task_id] = tuple(task_evals)
-        diagnostic_probes = _collect_holdout_diagnostic_probes(
-            ledger_path,
-            results,
-            evaluations,
-            benches,
-            config,
-            model_context=model_context,
-            cancel=stop_event,
+        diagnostic_probes = (
+            _collect_holdout_diagnostic_probes(
+                ledger_path,
+                results,
+                evaluations,
+                benches,
+                config,
+                model_context=model_context,
+                cancel=user_cancel,
+            )
+            if evaluations
+            else None
         )
     finally:
         if model_context is not None:
@@ -2416,7 +2636,16 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 allow_pareto=False,
             ),
             "missing": missing, "complete": not missing,
-            "status": verification_status(missing, complete=not missing)}
+            "status": verification_status(missing, complete=not missing),
+            **(
+                {
+                    "quota_exhausted": True,
+                    "aborted_reason": "quota_exhausted",
+                    **({"quota_error": quota_msg[:500]} if quota_msg else {}),
+                }
+                if quota_tripped.is_set()
+                else {}
+            )}
     if diagnostic_probes is not None:
         body["diagnostic_probes"] = diagnostic_probes
     with Ledger(ledger_path) as ledger:
@@ -2453,7 +2682,8 @@ def _frozen_validation(ledger: Ledger, run_id: str, *, protocol: str | None = No
     return frozen
 
 
-def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
+def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str, *,
+                prefer_episodes_on_mixed: bool = False
                 ) -> tuple[list[Look], list[dict[str, Any]]]:
     """What a run's verification on ``stage`` judges, fixed before anything is judged: every version (seed and
     final) on every task of the suite. Use its first plan if it already opened a training task, or the programs
@@ -2483,9 +2713,12 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
     inherited_zvp = _inherited_zvp_episodes(view)
     # When any version (e.g. fast-track-adopted final) resolves to template_direct on a train task,
     # pair the other unfrozen version (e.g. seed) as template_direct on that same train task so every
-    # train task keeps apples-to-apples scale parity alongside episode-backed holdout tasks.
+    # train task keeps apples-to-apples scale parity alongside episode-backed holdout tasks — EXCEPT
+    # when ``prefer_episodes_on_mixed=True`` (explicit ``--allow-mixed-scope``), where an existing
+    # episode-backed baseline (e.g. Round 0 seed episodes) is preserved instead of being degraded to
+    # its naive +0.0000 template.
     paired_direct_train: set[str] = set()
-    if stage == "validation":
+    if stage == "validation" and not prefer_episodes_on_mixed:
         for label, harness in version_list:
             trained = trained_by_ver[harness]
             fast_tracked = fast_by_ver[harness]
@@ -2689,12 +2922,16 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                 view = fold(ledger.events(run_id))
                 if stage == "final_test":
                     validation = view["verification"]["sealed"].get("validation")
-                    ahead, missing = sealed_plan(ledger, view, suite, "validation")
+                    ahead, missing = sealed_plan(
+                        ledger, view, suite, "validation", prefer_episodes_on_mixed=allow_mixed_scope
+                    )
                     if (validation is None or validation.get("complete") is False or missing
                             or gaps(ledger, validation, ahead, protocol=expected_protocol)):
                         raise PermissionError("complete the full validation plan before final_test "
                                               "(ecogym evolve verify RUN --sealed validation)")
-                looks, missing = sealed_plan(ledger, view, suite, stage)
+                looks, missing = sealed_plan(
+                    ledger, view, suite, stage, prefer_episodes_on_mixed=allow_mixed_scope
+                )
                 modes_by_task: dict[str, set[str]] = {}
                 for look in looks:
                     modes_by_task.setdefault(look.task, set()).add(look.mode)
@@ -2750,6 +2987,14 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
             )
             recorded_probes = _recorded_scored_probes(view, looks)
             seed_is_naive = _seed_is_naive_template(view)
+            train_task_ids = {task.id for task in suite.tasks("train")}
+            holdout_task_ids = {task.id for task in suite.tasks("holdout")}
+            split_means: dict[str, dict[str, float | None]] = {}
+            if train_task_ids:
+                split_means["train"] = _means(results, task_filter=train_task_ids)
+            if holdout_task_ids:
+                split_means["holdout"] = _means(results, task_filter=holdout_task_ids)
+            split_modes = _split_modes(results, train_task_ids, holdout_task_ids)
             with Ledger(ledger_path) as ledger:
                 body = {"stage": stage, "suite": suite.digest,
                         "tasks": [task.id for task in [*suite.tasks("train"), *suite.tasks("holdout")]],
@@ -2759,6 +3004,8 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                         "versions": {label: {"digest": harness, "tasks": results[label]}
                                      for label, harness in versions(view)},
                         "means": _means(results),
+                        **({"split_means": split_means} if split_means else {}),
+                        **({"split_modes": split_modes} if split_modes else {}),
                         "decision": None if missing else _compare(
                             evaluations,
                             suite.gates,

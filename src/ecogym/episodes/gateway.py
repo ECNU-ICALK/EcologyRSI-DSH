@@ -59,6 +59,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from ..kernel import clock
+from .providers import is_quota_exhausted_error
 from .search import execute_hybrid_search
 
 PREFIX = "/deepseek"
@@ -69,6 +70,7 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "upgrade", "content-length", "content-encoding", "host", "authorization", "x-api-key", "accept-encoding"}
 REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")  # stored as reasoning_content
 CAPTURE_LIMIT = 16_000_000  # bytes of one response kept for assembly
+_ERROR_BODY_PEEK_BYTES = 65_536  # bounded body peek on HTTP 402/429 to distinguish billing/quota from rate limits
 RAW_LOG_LIMIT = 200_000  # characters of a response that cannot be assembled
 MAX_REQUEST_BYTES = 64_000_000  # bytes of one incoming request body accepted from a session
 CACHE_WEIGHT = 0.1  # budget weight of a prompt token served from the provider's cache
@@ -3366,6 +3368,9 @@ class Gateway:
         self.calls = 0
         self.answered = 0  # upstream replied 200 with a body
         self.failed = 0  # upstream error status, no response, or an empty 200 (a provider in trouble)
+        self.quota_exhausted = False  # True once an upstream billing/quota 429/402 was observed
+        self.quota_exhausted_calls = 0
+        self.quota_exhausted_error = ""
         self.refused = 0
         self.deadline_refused = False  # True once any call was refused/aborted due to session deadline
         self.token_budget_refused = False  # True once any call was refused due to token budget exhaustion
@@ -3806,19 +3811,32 @@ class Gateway:
 
         return self._build_early_pacing_hint(now=now, base_budget=base_budget, started_at=started_at, commit=True)
 
-    def _report_outage_failure(self, error: str) -> None:
+    def _report_outage_failure(self, error: str, *, quota_exhausted: bool = False) -> None:
         hook = self._resolve_health_hook()
-        if hook is None or _health_is_down(hook):
+        if hook is None:
+            return
+        if _health_is_down(hook):
+            if quota_exhausted:
+                mark_q = getattr(hook, "mark_quota_exhausted", None)
+                if callable(mark_q):
+                    with contextlib.suppress(Exception):
+                        mark_q(error)
             return
         report_fn = getattr(hook, "report_failure", None)
         if callable(report_fn):
             with contextlib.suppress(Exception):
-                report_fn(error)
+                try:
+                    report_fn(error, quota_exhausted=quota_exhausted)
+                except TypeError:
+                    report_fn(error)
             return
         confirm_fn = getattr(hook, "confirm", None)
         if callable(confirm_fn):
             with contextlib.suppress(Exception):
-                confirm_fn(error)
+                try:
+                    confirm_fn(error, quota_exhausted=quota_exhausted)
+                except TypeError:
+                    confirm_fn(error)
 
     def outage_pause_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
         """Merged awake seconds this gateway spent cleanly paused while an outage gate was open."""
@@ -3870,6 +3888,9 @@ class Gateway:
                 "llm_calls": int(self.calls),
                 "answered_calls": int(self.answered),
                 "failed_calls": int(self.failed),
+                "quota_exhausted": bool(self.quota_exhausted),
+                "quota_exhausted_calls": int(self.quota_exhausted_calls),
+                "quota_exhausted_error": str(self.quota_exhausted_error or ""),
                 "rolling_hard_failures": int(rolling_fails),
                 "refused_calls": int(self.refused),
                 "degenerate_aborts": int(self.degenerate_aborts),
@@ -4691,6 +4712,14 @@ class Gateway:
                     else:
                         detail = entry.get("error") or entry.get("response") or ""
                     self.last_failure = f"{entry.get('status') or 'no response'}: {str(detail).strip()[:400]}"
+                    if entry.get("quota_exhausted") or is_quota_exhausted_error(
+                        entry.get("status") if isinstance(entry.get("status"), int) else None,
+                        str(detail),
+                    ):
+                        entry["quota_exhausted"] = True
+                        self.quota_exhausted = True
+                        self.quota_exhausted_calls += 1
+                        self.quota_exhausted_error = self.last_failure[:400]
             entry["seq"] = self.calls
             entry["tokens_total"] = self.tokens
             entry["metered_total"] = self.metered
@@ -5135,7 +5164,11 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
                 # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
                 status_val = entry.get("status")
-                if status_val in OVERLOAD_STATUSES:
+                if entry.get("quota_exhausted"):
+                    # Permanent billing/quota exhaustion is NOT upstream load saturation: release the
+                    # concurrency slot neutrally without poisoning AIMD / consecutive_429 state.
+                    limiter.release(ok=None)
+                elif status_val in OVERLOAD_STATUSES:
                     limiter.release(
                         ok=False,
                         retry_after=retry_after_seconds,
@@ -5355,8 +5388,22 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     headers_at = time.monotonic()
                     resp_status = int(response.status)
                     parsed_ra = _parse_retry_after(response.getheader("Retry-After"))
+                    prefetched_body: bytes | None = None
+                    is_quota_429 = False
+                    if resp_status in (402, 429):
+                        try:
+                            prefetched_body = response.read(_ERROR_BODY_PEEK_BYTES)
+                        except (OSError, http.client.HTTPException):
+                            prefetched_body = b""
+                        is_quota_429 = is_quota_exhausted_error(
+                            resp_status,
+                            prefetched_body.decode("utf-8", "replace"),
+                        )
+                        if is_quota_429:
+                            entry["quota_exhausted"] = True
                     if (
                         resp_status in UPSTREAM_TRANSIENT_RETRY_STATUSES
+                        and not is_quota_429
                         and retry_attempt < max_retries
                         and not gateway._closed
                         and not gateway._stopping
@@ -5463,7 +5510,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
                 entry["status"] = response.status
                 entry["headers_seconds"] = round(headers_at - upstream_started, 3)
-                if response.status == 429:
+                if response.status == 429 and not is_quota_429:
                     if parsed_ra is None:
                         consec_429 = limiter.consecutive_429
                         # Keep jittered backoff bounded (1.5..2.0s + 0..0.5s jitter) so single HTTP clients do
@@ -5504,7 +5551,24 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 recent_bytes = 0
                 trickle_window_seconds = 60.0
                 sent_tail = b""
-                while True:
+                skip_stream_read = False
+                if prefetched_body is not None:
+                    if prefetched_body:
+                        now_mono = time.monotonic()
+                        first_chunk_at = now_mono
+                        last_chunk_at = now_mono
+                        entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
+                        stream_bytes += len(prefetched_body)
+                        if len(captured) < CAPTURE_LIMIT:
+                            captured.extend(prefetched_body[: CAPTURE_LIMIT - len(captured)])
+                        writing_downstream = True
+                        self.wfile.write(f"{len(prefetched_body):X}\r\n".encode() + prefetched_body + b"\r\n")
+                        self.wfile.flush()
+                        sent_tail = (sent_tail + prefetched_body)[-4:]
+                        writing_downstream = False
+                    if len(prefetched_body) < _ERROR_BODY_PEEK_BYTES or response.isclosed():
+                        skip_stream_read = True
+                while not skip_stream_read:
                     now_mono = time.monotonic()
                     now_awake = clock.now()
                     idle_origin = last_chunk_at if last_chunk_at is not None else headers_at
@@ -5764,11 +5828,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     is_chat_request
                     and not gateway._closed
                     and not gateway._stopping
-                    and _is_hard_outage_entry(entry)
-                    and gateway._should_report_outage_failure()
+                    and (
+                        bool(entry.get("quota_exhausted"))
+                        or (_is_hard_outage_entry(entry) and gateway._should_report_outage_failure())
+                    )
                 ):
                     gateway._report_outage_failure(
-                        str(entry.get("error") or f"HTTP {entry.get('status') or 'error'}")
+                        str(entry.get("error") or entry.get("response") or f"HTTP {entry.get('status') or 'error'}"),
+                        quota_exhausted=bool(entry.get("quota_exhausted")),
                     )
                 writing_downstream = True
                 try:
@@ -5867,5 +5934,5 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "COMBINED_
            "_ThroughputTracker", "_UpstreamLimiter", "_inject_hard_tool_error", "_is_noop_bash",
            "_is_valid_model_reply", "_parse_retry_after",
            "_throughput_tracker_for", "assemble", "effective_dispatch_concurrency", "get_model_health",
-           "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
+           "is_quota_exhausted_error", "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
            "unregister_model_health", "usage_of"]
