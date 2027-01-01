@@ -201,9 +201,10 @@ from ..harness.modules import (
     MODULE_SCOPES,
     ROOT_CAUSE_CLASSES,
     RUNTIME_MODULES_PACKAGE,
+    check_predictor_module_imports,
     is_scaffold_boilerplate_impl,
-    load_modules_from_dir,
-    materialize_modules_package,
+    load_modules_isolated_from_dir,
+    materialize_modules_package_isolated,
     scaffold_starter_impl,
     scan_predictor_module_usage,
     validate_modules,
@@ -2768,6 +2769,13 @@ SPEEDUP_MIN_RATIO = 2.0  # verified speedup refactor must cut total local runtim
 SPEEDUP_MIN_TOTAL_SAVED_SECONDS = 10.0  # minimum total seconds saved across tasks
 SPEEDUP_MIN_MAX_SAVED_SECONDS = 8.0  # or minimum seconds saved on the slowest task
 SPEEDUP_MAX_WORST_RATIO = 0.75  # slowest task must also be at least 25% faster
+RUNTIME_CLIFF_SLOWDOWN_RATIO = 4.0  # >4x slowdown (spd < 0.25) triggers explicit runtime-cliff warning
+RUNTIME_CLIFF_SPEED_FLOOR = 0.25  # spd = ref_seconds / cand_seconds below this is a severe runtime cliff
+RUNTIME_CLIFF_MIN_CAND_TOTAL_SECONDS = 20.0  # avoid false alarms on tiny sub-second naive templates
+RUNTIME_CLIFF_MIN_CAND_TASK_SECONDS = 15.0  # per-task absolute runtime floor for runtime-cliff warning
+RUNTIME_CLIFF_MIN_REF_SECONDS = 2.0  # reference must be >= 2s before ratio slowdown flags a runtime cliff
+BOOTSTRAP_SINGLE_TASK_COLLAPSE_FLOOR = -0.05  # matches loop.py BOOTSTRAP_MAX_STEPS_MIN_TASK_SCORE
+BOOTSTRAP_SINGLE_TASK_MAJORITY_SHARE = 0.75  # >=75% tasks beating seed w/ 1-2 collapses triggers diagnosis
 LAYOUT = frozenset({
     "harness.toml",
     "instructions.md",
@@ -3042,10 +3050,11 @@ def _effective_template_digest(
     mod_root = _resolve_active_modules_dir(template, fallback_harness_root=fallback_harness_root)
     if mod_root is None:
         return base_dig
-    try:
-        specs = [s for s in load_modules_from_dir(mod_root) if s.is_predictor_callable]
-    except (ValueError, OSError):
+    valid_specs, _mod_errs = load_modules_isolated_from_dir(mod_root)
+    specs = [s for s in valid_specs if s.is_predictor_callable]
+    if not specs:
         return base_dig
+    specs = _reachable_predictor_modules(template, specs)
     if not specs:
         return base_dig
     specs = _reachable_predictor_modules(template, specs)
@@ -3086,16 +3095,47 @@ def _materialize_sibling_modules_if_needed(
     dest_program: Path,
     *,
     fallback_harness_root: Path | None = None,
-) -> None:
-    """Materialize predictor/shared ``modules/`` into ``dest_program/harness_modules`` when absent."""
+) -> list[str]:
+    """Fault-isolated materialization of predictor/shared ``modules/`` into ``dest_program/harness_modules``.
+
+    Returns per-module load error strings (empty when all sibling entries under ``modules/`` are valid).
+    NEVER silently drops valid sibling modules when one malformed subdirectory exists!
+    """
 
     if (dest_program / RUNTIME_MODULES_PACKAGE).exists():
-        return
+        return []
     mod_root = _resolve_active_modules_dir(source_template, fallback_harness_root=fallback_harness_root)
     if mod_root is None:
-        return
-    with contextlib.suppress(ValueError, OSError):
-        materialize_modules_package(mod_root.parent, dest_program / RUNTIME_MODULES_PACKAGE)
+        return []
+    _dest, errors = materialize_modules_package_isolated(
+        mod_root.parent, dest_program / RUNTIME_MODULES_PACKAGE
+    )
+    return errors
+
+
+def _check_variant_or_harness_module_imports(
+    program_dir: Path,
+    modules_root: Path | None = None,
+    *,
+    fallback_modules_root: Path | None = None,
+) -> dict[str, Any]:
+    """Merge valid specs from ``fallback_modules_root`` overlaid by ``modules_root`` and AST-verify imports."""
+
+    merged_by_id: dict[str, Any] = {}
+    load_errors: list[str] = []
+    if fallback_modules_root is not None and fallback_modules_root.is_dir() and not fallback_modules_root.is_symlink():
+        fb_specs, fb_errs = load_modules_isolated_from_dir(fallback_modules_root)
+        for sp in fb_specs:
+            merged_by_id[sp.id] = sp
+        load_errors.extend(fb_errs)
+    if modules_root is not None and modules_root.is_dir() and not modules_root.is_symlink():
+        ov_specs, ov_errs = load_modules_isolated_from_dir(modules_root)
+        for sp in ov_specs:
+            merged_by_id[sp.id] = sp
+        load_errors.extend(ov_errs)
+    res = check_predictor_module_imports(program_dir, specs=list(merged_by_id.values()))
+    res["module_load_errors"] = list(dict.fromkeys([*load_errors, *(res.get("module_load_errors") or ())]))
+    return res
 
 
 def _has_usable_sandbox_runtime(runtime: Any) -> bool:
@@ -4342,8 +4382,8 @@ def _monolith_maintainability_problem(
     inc_mdir = baseline / "modules"
     inc_mod_count = 0
     if inc_mdir.is_dir() and not inc_mdir.is_symlink():
-        with contextlib.suppress(Exception):
-            inc_mod_count = sum(1 for m in load_modules_from_dir(inc_mdir) if m.is_predictor_callable)
+        inc_valid_mods, _ = load_modules_isolated_from_dir(inc_mdir)
+        inc_mod_count = sum(1 for m in inc_valid_mods if m.is_predictor_callable)
     if inc_mod_count > 0:
         return None
     cand_lines = len(_read_text(cand_pred, 400_000).splitlines())
@@ -4352,8 +4392,8 @@ def _monolith_maintainability_problem(
     cand_mdir = staging / "modules"
     cand_mod_count = 0
     if not mod_validation_problems and cand_mdir.is_dir() and not cand_mdir.is_symlink():
-        with contextlib.suppress(Exception):
-            cand_mod_count = sum(1 for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable)
+        cand_valid_mods, _ = load_modules_isolated_from_dir(cand_mdir)
+        cand_mod_count = sum(1 for m in cand_valid_mods if m.is_predictor_callable)
     if cand_mod_count >= 1:
         return None
     def _non_comment_code_lines(py_path: Path) -> int:
@@ -9732,6 +9772,215 @@ def _project_hidden_runtime(
     }
 
 
+def _detect_runtime_cliff_regression(
+    reports: Mapping[str, Mapping[str, Any]],
+    reference: Mapping[str, Mapping[str, Any]],
+    *,
+    limits: Limits | None = None,
+    mode_b: bool = False,
+    slowdown_ratio_threshold: float = RUNTIME_CLIFF_SLOWDOWN_RATIO,
+) -> dict[str, Any] | None:
+    """Detect severe runtime-cliff slowdowns (``spd < 0.25`` / ``> 4x`` slowdown vs incumbent).
+
+    Catches online-refit / per-origin compute cliffs (such as every-5-row refits causing a 9x
+    slowdown bomb) early in ``screen_templates`` and ``check_candidate`` before they lock into
+    the incumbent and later trigger fail-closed ``probe_run_timeout`` on 24-sample ``submit()`` probes.
+    """
+
+    def _rt_sec(rep: Mapping[str, Any] | None) -> float | None:
+        if not isinstance(rep, Mapping):
+            return None
+        if mode_b:
+            py_s = finite_float(rep.get("python_seconds"))
+            if py_s is not None and py_s >= 0.0:
+                return py_s
+        sec = finite_float(rep.get("seconds"))
+        return sec if (sec is not None and sec >= 0.0) else None
+
+    cand_total = 0.0
+    ref_total = 0.0
+    paired = 0
+    worst_task = ""
+    worst_task_ratio = 0.0
+    worst_task_cand = 0.0
+    worst_task_ref = 0.0
+    for tid, rep in sorted(reports.items()):
+        if not isinstance(rep, Mapping) or rep.get("status") != "ok":
+            continue
+        ref_rep = reference.get(tid)
+        if not isinstance(ref_rep, Mapping) or ref_rep.get("status") != "ok":
+            continue
+        c_s = _rt_sec(rep)
+        r_s = _rt_sec(ref_rep)
+        if c_s is None or r_s is None:
+            continue
+        cand_total += c_s
+        ref_total += r_s
+        paired += 1
+        if r_s >= RUNTIME_CLIFF_MIN_REF_SECONDS and c_s >= RUNTIME_CLIFF_MIN_CAND_TASK_SECONDS:
+            t_ratio = c_s / r_s
+            if t_ratio > worst_task_ratio:
+                worst_task_ratio = t_ratio
+                worst_task = str(tid)
+                worst_task_cand = c_s
+                worst_task_ref = r_s
+
+    if paired == 0 or cand_total <= 0.0:
+        return None
+    overall_ratio = (cand_total / ref_total) if ref_total >= RUNTIME_CLIFF_MIN_REF_SECONDS else 0.0
+    overall_spd = (ref_total / cand_total) if cand_total > 0.0 and ref_total > 0.0 else None
+    overall_cliff = bool(
+        ref_total >= RUNTIME_CLIFF_MIN_REF_SECONDS
+        and cand_total >= RUNTIME_CLIFF_MIN_CAND_TOTAL_SECONDS
+        and overall_ratio >= float(slowdown_ratio_threshold)
+    )
+    task_cliff = bool(
+        worst_task
+        and worst_task_ratio >= float(slowdown_ratio_threshold)
+        and worst_task_cand >= RUNTIME_CLIFF_MIN_CAND_TASK_SECONDS
+    )
+    if not (overall_cliff or task_cliff):
+        return None
+
+    eff_ratio = max(overall_ratio, worst_task_ratio)
+    eff_spd = (1.0 / eff_ratio) if eff_ratio > 0.0 else 0.0
+    lim_total = float(getattr(limits, "total_seconds", 0.0) or 0.0) if limits is not None else 0.0
+    lim_clause = f"（裁判单任务总时限 {lim_total:.0f}s）" if lim_total > 0.0 else ""
+    if overall_cliff:
+        scope_desc = (
+            f"全任务本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s"
+            f"（慢化 {overall_ratio:.1f}×，spd={overall_spd:.4f} < {RUNTIME_CLIFF_SPEED_FLOOR:.2f}）"
+        )
+        if task_cliff and worst_task:
+            scope_desc += (
+                f"，最慢单任务 `{worst_task}` {worst_task_ref:.1f}s → "
+                f"{worst_task_cand:.1f}s ({worst_task_ratio:.1f}×)"
+            )
+    else:
+        scope_desc = (
+            f"单任务 `{worst_task}` 本地耗时 {worst_task_ref:.1f}s → {worst_task_cand:.1f}s"
+            f"（慢化 {worst_task_ratio:.1f}×，spd={1.0 / worst_task_ratio:.4f} < {RUNTIME_CLIFF_SPEED_FLOOR:.2f}）"
+        )
+    warn_msg = (
+        f"⚠ 运行时悬崖预警（runtime_cliff）：{scope_desc}{lim_clause}；"
+        "严重慢化虽可能侥幸通过 10-样本 evaluate_local，但极易在后续回合的 24-样本 submit_full 探针"
+        "（2.4× 样本量）上触发 fail-closed `probe_run_timeout`！请先放宽在线重拟合步幅（如每 10–20 行）、"
+        "降低迭代/树规模或批量化预测，避免把慢化炸弹锁进在任模板。"
+    )
+    return {
+        "slowdown_ratio": round(eff_ratio, 2),
+        "speed_ratio": round(overall_spd if overall_spd is not None else eff_spd, 4),
+        "cand_total_seconds": round(cand_total, 2),
+        "ref_total_seconds": round(ref_total, 2),
+        "worst_task": worst_task or None,
+        "worst_task_ratio": round(worst_task_ratio, 2) if worst_task else None,
+        "worst_task_cand_seconds": round(worst_task_cand, 2) if worst_task else None,
+        "worst_task_ref_seconds": round(worst_task_ref, 2) if worst_task else None,
+        "warning": warn_msg,
+    }
+
+
+def _render_runtime_cliff_triage_section(
+    view: Mapping[str, Any] | None,
+    cached_reps: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    limits: Limits | None = None,
+    mode_b: bool = False,
+) -> tuple[str, str | None]:
+    """Build a ``triage.md`` runtime-cliff section (and short structural warning) from ledger & local timing."""
+
+    bullets: list[str] = []
+    short_warn: str | None = None
+    if isinstance(view, Mapping):
+        for rd in reversed(list(view.get("rounds") or ())):
+            if not isinstance(rd, Mapping):
+                continue
+            gen = rd.get("generation")
+            adopted_name = rd.get("adopted")
+            for cand in rd.get("candidates") or ():
+                if not isinstance(cand, Mapping):
+                    continue
+                is_adopted = (cand.get("status") == "adopted") or (
+                    bool(adopted_name) and cand.get("name") == adopted_name
+                )
+                if not is_adopted:
+                    continue
+                dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else {}
+                spd = finite_float(dec.get("speedup_ratio"))
+                if spd is None:
+                    inc_rt = finite_float(dec.get("incumbent_runtime_seconds"))
+                    cand_rt = finite_float(dec.get("candidate_runtime_seconds"))
+                    if (
+                        inc_rt is not None
+                        and cand_rt is not None
+                        and inc_rt >= RUNTIME_CLIFF_MIN_REF_SECONDS
+                        and cand_rt > 0.0
+                    ):
+                        spd = inc_rt / cand_rt
+                if spd is not None and 0.0 < spd < RUNTIME_CLIFF_SPEED_FLOOR:
+                    slow_x = 1.0 / spd
+                    inc_rt = finite_float(dec.get("incumbent_runtime_seconds"))
+                    cand_rt = finite_float(dec.get("candidate_runtime_seconds"))
+                    rt_txt = (
+                        f"（{inc_rt:.1f}s → {cand_rt:.1f}s）"
+                        if (inc_rt is not None and cand_rt is not None)
+                        else ""
+                    )
+                    lbl = str(cand.get("label") or cand.get("name") or f"g{gen}")
+                    line = (
+                        f"- **历史采纳慢化悬崖**：G{gen} 采纳候选 `{lbl}` 导致运行时骤降 "
+                        f"**{slow_x:.1f}×**（`spd={spd:.4f} < {RUNTIME_CLIFF_SPEED_FLOOR:.2f}`）{rt_txt}，"
+                        "显著放大后续内循环 `submit_full`（24 样本）`probe_run_timeout` 风险；"
+                        "建议优先优化在线重拟合步幅/迭代上限以释放速度与 `pareto_speedup` 收益。"
+                    )
+                    bullets.append(line)
+                    if short_warn is None:
+                        short_warn = (
+                            f"在任谱系在 G{gen} (`{lbl}`) 锁入了 {slow_x:.1f}× 运行时慢化悬崖"
+                            f"（spd={spd:.4f} < {RUNTIME_CLIFF_SPEED_FLOOR:.2f}），易触发 submit_full 24-样本探针超时，"
+                            "请优先优化重拟合步幅/预测开销。"
+                        )
+                    break
+            if bullets:
+                break
+
+    if isinstance(cached_reps, Mapping) and cached_reps:
+        lim_total = float(getattr(limits, "total_seconds", 60.0) or 60.0) if limits is not None else 60.0
+        probe_cliff_tasks: list[str] = []
+        for tid, rep in sorted(cached_reps.items()):
+            if not isinstance(rep, Mapping) or rep.get("status") != "ok":
+                continue
+            fit_s = max(0.0, finite_float(rep.get("fit_seconds")) or 0.0)
+            tot_s = finite_float(rep.get("python_seconds") if mode_b else rep.get("seconds"))
+            if tot_s is None:
+                tot_s = finite_float(rep.get("seconds"))
+            if tot_s is None or tot_s <= 0.0:
+                continue
+            fc_s = max(0.0, tot_s - fit_s)
+            extrap_24 = fit_s + fc_s * (24.0 / 10.0)
+            if extrap_24 >= 0.75 * max(60.0, lim_total) and tot_s >= RUNTIME_CLIFF_MIN_CAND_TASK_SECONDS:
+                probe_cliff_tasks.append(f"`{tid}` (local {tot_s:.1f}s, 24-sample外推≈{extrap_24:.0f}s)")
+        if probe_cliff_tasks:
+            bullets.append(
+                f"- **当前在任模板 `submit_full` 24-样本探针超时高危任务**：{'、'.join(probe_cliff_tasks[:4])}；"
+                "内循环 `evaluate_local` 仅跑 10 样本，但 `submit()` 会跑 24 样本，请勿继续叠加高频逐行重拟合。"
+            )
+            if short_warn is None:
+                short_warn = (
+                    f"当前在任模板在 {'、'.join(probe_cliff_tasks[:2])} 上已逼近 submit_full 24-样本探针耗时悬崖，"
+                    "请优先加速推理/放宽重拟合步幅。"
+                )
+
+    if not bullets:
+        return "", None
+    section = (
+        "\n## 运行时悬崖预警（Runtime Cliff / `submit_full` 探针超时风险）\n\n"
+        + "\n".join(bullets)
+        + "\n"
+    )
+    return section, short_warn
+
+
 def _resolve_probe_gate_incumbent(
     ref_probes: Mapping[str, Mapping[str, Any]] | None,
     suite_gates: Any = None,
@@ -10667,16 +10916,14 @@ def _verified_pareto_modularize(
     ref_mod_ids: set[str] = set()
     ref_mdir = ref_root / "modules"
     if ref_mdir.is_dir() and not ref_mdir.is_symlink():
-        with contextlib.suppress(Exception):
-            ref_mod_ids = {m.id for m in load_modules_from_dir(ref_mdir) if m.is_predictor_callable}
+        ref_valid_mods, _ = load_modules_isolated_from_dir(ref_mdir)
+        ref_mod_ids = {m.id for m in ref_valid_mods if m.is_predictor_callable}
 
     cand_mdir = cand_root / "modules"
     if not cand_mdir.is_dir() or cand_mdir.is_symlink():
         return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
-    try:
-        cand_mods = [m for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable]
-    except Exception:
-        return False, ref_lines, cand_lines, ref_lines - cand_lines, 0, []
+    cand_valid_mods, _ = load_modules_isolated_from_dir(cand_mdir)
+    cand_mods = [m for m in cand_valid_mods if m.is_predictor_callable]
 
     new_mods = [m for m in cand_mods if m.id not in ref_mod_ids]
     if not new_mods:
@@ -15960,14 +16207,12 @@ class EvolverTools:
             ):
                 # Hard-reject untouched scaffold_module boilerplate impl.py and unreferenced newly added
                 # scope="predictor" dead modules (RC-B).
-                cand_mod_specs = ()
-                with contextlib.suppress(Exception):
-                    cand_mod_specs = load_modules_from_dir(staging / "modules")
+                cand_mod_specs, _ = load_modules_isolated_from_dir(staging / "modules")
                 inc_mod_ids: set[str] = set()
                 inc_mdir = baseline / "modules"
                 if inc_mdir.is_dir() and not inc_mdir.is_symlink():
-                    with contextlib.suppress(Exception):
-                        inc_mod_ids = {m.id for m in load_modules_from_dir(inc_mdir)}
+                    inc_valid_specs, _ = load_modules_isolated_from_dir(inc_mdir)
+                    inc_mod_ids = {m.id for m in inc_valid_specs}
                 boilerplate_probs: list[str] = []
                 for mspec in cand_mod_specs:
                     entry_p = mspec.root / f"{mspec.entrypoint_module}.py"
@@ -16011,6 +16256,14 @@ class EvolverTools:
             staging, all_benches=self._all_benches()
         )
         problems.extend(mt_problems)
+        mod_imp_diag = check_predictor_module_imports(
+            staging / "template",
+            (staging / "modules") if (staging / "modules").is_dir() else None,
+        )
+        for imp_p in mod_imp_diag["problems"]:
+            if imp_p not in problems:
+                problems.append(imp_p)
+        mod_imp_warnings = list(mod_imp_diag["broad_except_warnings"])
         if (not self.pinned and harness.agent.model != self.incumbent.agent.model
                 and (problem := self.model_problem(harness.agent.model))):
             problems.append(problem)
@@ -16036,6 +16289,7 @@ class EvolverTools:
             *bloat_warnings(staging),
             *instruction_warnings(staging, local_selection=self.local_selection),
             *model_tools_warnings,
+            *mod_imp_warnings,
         ]
         diff_cls: DiffClassification = classify_candidate_diff(
             changes=changes,
@@ -16439,6 +16693,17 @@ class EvolverTools:
                     )
                     problems.extend(rt_blockers)
                 reference = self.incumbent_smoke()
+                if predictor_code_changed:
+                    cliff_info = _detect_runtime_cliff_regression(
+                        reports,
+                        reference,
+                        limits=self.limits,
+                        mode_b=self._model_tools_enabled(),
+                    )
+                    if cliff_info is not None:
+                        smoke["runtime_cliff"] = {k: v for k, v in cliff_info.items() if k != "warning"}
+                        if cliff_info["warning"] not in warnings:
+                            warnings.append(cliff_info["warning"])
                 timeout_task_set = set(timeout_tasks)
                 unhealthy_blocking: list[str] = []
                 unhealthy_preexisting: list[str] = []
@@ -18316,7 +18581,7 @@ class EvolverTools:
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
-            _materialize_sibling_modules_if_needed(
+            mat_mod_errors = _materialize_sibling_modules_if_needed(
                 template,
                 program,
                 fallback_harness_root=inc_root,
@@ -18362,6 +18627,8 @@ class EvolverTools:
                 report, evaluation, inline_runs = raw_judged
             else:
                 report, evaluation = raw_judged
+            if mat_mod_errors and isinstance(report, Mapping):
+                report = {**report, "module_load_errors": list(mat_mod_errors)}
             if (
                 slow_no_warmup_cap_stage is not None
                 and isinstance(report, Mapping)
@@ -20298,6 +20565,34 @@ class EvolverTools:
                         for ct_p in run_module_contract_tests(raw_var_dir, self.runtime):
                             _add_blocker(ct_p)
                             static_hits.append("modules契约自测")
+                inc_root_imp = getattr(getattr(self, "incumbent", None), "root", None)
+                inc_mods_imp = (
+                    (inc_root_imp / "modules")
+                    if isinstance(inc_root_imp, Path) and (inc_root_imp / "modules").is_dir()
+                    else None
+                )
+                var_imp_diag = _check_variant_or_harness_module_imports(
+                    vdir,
+                    (raw_var_dir / "modules") if has_variant_modules else None,
+                    fallback_modules_root=inc_mods_imp,
+                )
+                if var_imp_diag["missing_symbols"]:
+                    item["missing_module_symbols"] = list(var_imp_diag["missing_symbols"][:6])
+                    for imp_blk in var_imp_diag["problems"]:
+                        _add_blocker(imp_blk)
+                        static_hits.append("modules符号缺失")
+                if var_imp_diag["broad_except_warnings"]:
+                    item["module_broad_except_warning"] = var_imp_diag["broad_except_warnings"][0]
+                    for bew in var_imp_diag["broad_except_warnings"]:
+                        _add_warn(bew)
+                if var_imp_diag["module_load_errors"] and not has_variant_modules:
+                    err_prev = "；".join(var_imp_diag["module_load_errors"][:3])
+                    item["module_load_errors"] = list(var_imp_diag["module_load_errors"][:5])
+                    item["module_isolation_warning"] = (
+                        f"⚠ 模块故障隔离告警：在任 modules/ 中存在无效子目录/文件（{err_prev}），"
+                        "已隔离跳过并继续挂载其余有效模块；请修复或清理无效目录。"
+                    )
+                    _add_warn(item["module_isolation_warning"])
                 if (vdir / "predictor.py").is_file():
                     ref_schema_scr = _extract_reference_schema_for_invariance_probe(
                         all_suite_tasks, all_benches
@@ -20502,8 +20797,11 @@ class EvolverTools:
                 "origin_mutation_warning",
                 "local_smoke_degraded_advisory",
                 "projected_hidden_runtime_warning",
+                "runtime_cliff_warning",
                 "ipc_calls_per_origin_warning",
                 "ecotk_sync_hint",
+                "module_broad_except_warning",
+                "module_isolation_warning",
                 "sibling_duplicate_warning",
                 "clonal_peer_warning",
                 "noop_edit_warning",
@@ -21030,6 +21328,19 @@ class EvolverTools:
             if gain_conc_warn_variants
             else ""
         )
+        rt_cliff_variants = [
+            f"{item['name']}({float((item.get('runtime_cliff') or {}).get('slowdown_ratio') or 0.0):.1f}×)"
+            for item in results
+            if item.get("status") == "ok" and isinstance(item.get("runtime_cliff"), Mapping)
+        ]
+        rt_cliff_note = (
+            f"运行时悬崖预警：变体 {'、'.join(rt_cliff_variants[:4])} 相对在任模板慢化 >= "
+            f"{RUNTIME_CLIFF_SLOWDOWN_RATIO:g}×（spd < {RUNTIME_CLIFF_SPEED_FLOOR:.2f}），"
+            "极易在后续回合 submit_full（24 样本）探针触发 fail-closed `probe_run_timeout`；"
+            "请先放宽在线重拟合步幅或缩减单步开销后再提交。"
+            if rt_cliff_variants
+            else ""
+        )
         return {"scope": scope_norm, "incumbent_mean": base,
                 "tasks": [bench.task.id for bench in active_benches],
                 "variants": results, "left": left_out,
@@ -21070,6 +21381,7 @@ class EvolverTools:
                         + bb_note
                         + dead_h_note
                         + gain_conc_note
+                        + rt_cliff_note
                         + pair_note
                         + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
                         "分组一致性（group_gains/group_split）、误差相关性（err_corr）与纯样本外因果凸融合增益"
@@ -21490,6 +21802,25 @@ class EvolverTools:
                     )
                     res["ecotk_sync_hint"] = hint_msg
                     res["problem"] = f"{res.get('problem') or ''}；{hint_msg}".lstrip("；")
+        if res.get("status") != "ok":
+            inc_root_s1 = getattr(getattr(self, "incumbent", None), "root", None)
+            inc_mods_s1 = (
+                (inc_root_s1 / "modules")
+                if isinstance(inc_root_s1, Path) and (inc_root_s1 / "modules").is_dir()
+                else None
+            )
+            has_raw_mods_s1 = (raw_source / "modules").is_dir() and not (raw_source / "modules").is_symlink()
+            s1_imp = _check_variant_or_harness_module_imports(
+                source,
+                (raw_source / "modules") if has_raw_mods_s1 else None,
+                fallback_modules_root=inc_mods_s1,
+            )
+            if s1_imp["missing_symbols"]:
+                res["missing_module_symbols"] = list(s1_imp["missing_symbols"][:6])
+                first_sym_msg = s1_imp["problems"][0]
+                res["problem"] = (
+                    f"{res.get('problem') or ''}；⚠ 真实根因（非沙箱未挂载 harness_modules）：{first_sym_msg}"
+                ).lstrip("；")
         if res.get("status") == "ok":
             proj_rt = _project_hidden_runtime(
                 reports,
@@ -21510,6 +21841,16 @@ class EvolverTools:
                 non_ipc_warns = [w for w in proj_rt["warnings"] if w != proj_rt.get("ipc_advisory")]
                 if non_ipc_warns:
                     res["projected_hidden_runtime_warning"] = non_ipc_warns[0]
+            rt_cliff_s = _detect_runtime_cliff_regression(
+                reports,
+                reference,
+                limits=getattr(self, "limits", None),
+                mode_b=self._model_tools_enabled(),
+            )
+            if rt_cliff_s is not None:
+                res["runtime_speed_ratio"] = rt_cliff_s["speed_ratio"]
+                res["runtime_cliff"] = {k: v for k, v in rt_cliff_s.items() if k != "warning"}
+                res["runtime_cliff_warning"] = rt_cliff_s["warning"]
             rt_blks_s, _ = self._validate_template_runtime_and_quadratic_blockers(reports)
             for r_blk in rt_blks_s:
                 if "O(T²)" in r_blk and "quadratic_probe_blocker" not in res:
@@ -34262,7 +34603,223 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
     return handoff, session
 
 
-def _render_bootstrap_frontier_md(bootstrap_frontier: Sequence[Mapping[str, Any]]) -> str:
+def _extract_seed_task_scores_from_view(view: Mapping[str, Any] | None) -> dict[str, float]:
+    """Extract per-task seed/Gen-0 incumbent baseline scores from a folded evolution ``view``."""
+
+    if not isinstance(view, Mapping):
+        return {}
+    seed_dig = str(((view.get("seed") or {}) if isinstance(view.get("seed"), Mapping) else {}).get("digest") or "")
+    by_task: dict[str, list[float]] = {}
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        gen = int(rd.get("generation") or 0)
+        for ep in rd.get("episodes") or ():
+            if not isinstance(ep, Mapping):
+                continue
+            role = str(ep.get("role") or "").strip().lower()
+            h_dig = str(ep.get("harness") or "")
+            if not (role in ("incumbent", "seed") or (gen == 0) or (seed_dig and h_dig == seed_dig)):
+                continue
+            tid = str(ep.get("task") or "").strip()
+            sc = finite_float(ep.get("score"))
+            if tid and sc is not None:
+                by_task.setdefault(tid, []).append(sc)
+        if by_task:
+            break
+    if not by_task:
+        seed_obj = view.get("seed")
+        if isinstance(seed_obj, Mapping) and isinstance(seed_obj.get("tasks"), Mapping):
+            for tid, val in seed_obj["tasks"].items():
+                sc = finite_float(val.get("score", val.get("mean")) if isinstance(val, Mapping) else val)
+                if sc is not None:
+                    by_task[str(tid)] = [sc]
+    return {tid: round(sum(vs) / len(vs), 6) for tid, vs in by_task.items() if vs}
+
+
+def diagnose_bootstrap_single_task_collapse(
+    view: Mapping[str, Any] | None,
+    bootstrap_frontier: Sequence[Mapping[str, Any]] = (),
+    *,
+    min_task_score: float = BOOTSTRAP_SINGLE_TASK_COLLAPSE_FLOOR,
+    min_majority_share: float = BOOTSTRAP_SINGLE_TASK_MAJORITY_SHARE,
+) -> dict[str, Any] | None:
+    """Diagnose bootstrap single-task collapse (``plateau_task_collapse``) without weakening graduation gates.
+
+    Triggers when a bootstrap frontier/step candidate beats seed on a strong majority of tasks
+    (``>= 75%``) yet fails graduation solely because 1–2 outlier tasks drop below ``min_task_score``
+    (``-0.05``). Returns structured per-task collapse evidence, inferred failure/fallback/runtime cause,
+    and prior-step timeout/slow-runtime indicators for targeted recovery on the next bootstrap step.
+    """
+
+    candidates: list[Mapping[str, Any]] = []
+    for item in bootstrap_frontier or ():
+        if isinstance(item, Mapping) and isinstance(item.get("task_scores"), Mapping) and item["task_scores"]:
+            candidates.append(item)
+    boot_steps = [
+        st for st in ((view.get("bootstrap_steps") or ()) if isinstance(view, Mapping) else ())
+        if isinstance(st, Mapping)
+    ]
+    prior_step_timeout = False
+    slow_tasks: list[dict[str, Any]] = []
+    seen_slow: set[str] = set()
+    seed_tpl_score = 0.0
+    seed_agent_mean: float | None = None
+    for st in boot_steps:
+        if (itp := finite_float(st.get("inc_tpl_score"))) is not None:
+            seed_tpl_score = itp
+        if (iag := finite_float(st.get("inc_agent_score"))) is not None:
+            seed_agent_mean = iag
+        ev_meta = st.get("evolver")
+        if isinstance(ev_meta, Mapping) and str(ev_meta.get("status") or "").strip().lower() == "timeout":
+            prior_step_timeout = True
+        for cand in st.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            if isinstance(cand.get("task_scores"), Mapping) and cand["task_scores"]:
+                candidates.append(cand)
+            sm = cand.get("smoke")
+            sm_tasks = sm.get("tasks") if isinstance(sm, Mapping) else None
+            if isinstance(sm_tasks, Mapping):
+                for tid, tinfo in sm_tasks.items():
+                    if not isinstance(tinfo, Mapping):
+                        continue
+                    t_sec = finite_float(tinfo.get("seconds"))
+                    if t_sec is not None and t_sec >= 45.0 and str(tid) not in seen_slow:
+                        seen_slow.add(str(tid))
+                        slow_tasks.append({"task": str(tid), "seconds": round(t_sec, 1)})
+    if not candidates:
+        return None
+
+    def _cand_key(item: Mapping[str, Any]) -> tuple[int, float, int]:
+        hard_ok = 1 if item.get("hard_gates_passed") else 0
+        det = finite_float(item.get("det_score", item.get("score", item.get("mean_score"))))
+        step_n = int(item.get("step") or 0)
+        return (hard_ok, det if det is not None else -1e9, step_n)
+
+    best_cand = max(candidates, key=_cand_key)
+    raw_tasks = best_cand.get("task_scores")
+    if not isinstance(raw_tasks, Mapping):
+        return None
+    task_scores: dict[str, float] = {
+        str(k): sc
+        for k, v in raw_tasks.items()
+        if (sc := finite_float(v)) is not None
+    }
+    total_tasks = len(task_scores)
+    if total_tasks < 2:
+        return None
+
+    seed_task_scores = _extract_seed_task_scores_from_view(view)
+    if seed_agent_mean is None and seed_task_scores:
+        seed_agent_mean = sum(seed_task_scores.values()) / len(seed_task_scores)
+
+    collapsing_ids = sorted(
+        [tid for tid, sc in task_scores.items() if sc < float(min_task_score)],
+        key=lambda t: task_scores[t],
+    )
+    if not (1 <= len(collapsing_ids) <= 2) or len(collapsing_ids) >= total_tasks:
+        return None
+
+    strong_ids: list[str] = []
+    for tid, sc in task_scores.items():
+        if tid in collapsing_ids:
+            continue
+        seed_sc = seed_task_scores.get(tid)
+        if seed_sc is not None:
+            if sc > seed_sc:
+                strong_ids.append(tid)
+        elif sc > max(seed_tpl_score, 0.0):
+            strong_ids.append(tid)
+
+    non_collapsing_share = float(total_tasks - len(collapsing_ids)) / float(total_tasks)
+    strong_share = float(len(strong_ids)) / float(total_tasks)
+    det_score = finite_float(best_cand.get("det_score", best_cand.get("score", best_cand.get("mean_score"))))
+    if det_score is None:
+        det_score = sum(task_scores.values()) / total_tasks
+    beats_majority = (
+        strong_share + 1e-9 >= float(min_majority_share)
+        or (
+            non_collapsing_share + 1e-9 >= float(min_majority_share)
+            and det_score > seed_tpl_score
+            and (seed_agent_mean is None or det_score >= seed_agent_mean - 0.02)
+        )
+    )
+    if not beats_majority:
+        return None
+
+    sm_obj = best_cand.get("smoke") if isinstance(best_cand.get("smoke"), Mapping) else {}
+    sm_tasks_best = sm_obj.get("tasks") if isinstance(sm_obj.get("tasks"), Mapping) else {}
+    diag_errs = best_cand.get("diagnostic_errors") if isinstance(best_cand.get("diagnostic_errors"), Mapping) else {}
+    diag_viols = (
+        best_cand.get("diagnostic_violations")
+        if isinstance(best_cand.get("diagnostic_violations"), Mapping)
+        else {}
+    )
+    missing_set = {str(m) for m in (best_cand.get("missing") or ())}
+
+    collapsing_details: list[dict[str, Any]] = []
+    for tid in collapsing_ids:
+        sc = task_scores[tid]
+        seed_sc = seed_task_scores.get(tid)
+        t_sm = sm_tasks_best.get(tid) if isinstance(sm_tasks_best.get(tid), Mapping) else {}
+        t_sec = finite_float(t_sm.get("seconds"))
+        t_err = str(t_sm.get("error") or "").strip()
+        if not t_err and isinstance(t_sm.get("errors"), (list, tuple)) and t_sm["errors"]:
+            t_err = str(t_sm["errors"][0]).strip()
+        t_status = str(t_sm.get("status") or "").strip()
+        causes: list[str] = []
+        if tid in missing_set:
+            causes.append("missing_in_outer_eval")
+        if t_err:
+            causes.append(f"error: {t_err[:120]}")
+        elif t_status and t_status != "ok":
+            causes.append(f"status={t_status}")
+        if tid in diag_errs:
+            causes.append(f"diag_error={diag_errs[tid]}")
+        if tid in diag_viols:
+            vr = finite_float(diag_viols[tid])
+            if vr is not None:
+                causes.append(f"diag_viol={vr:.1%}")
+        if t_sec is not None and t_sec >= 45.0:
+            causes.append(f"slow_runtime={t_sec:.1f}s")
+        if not causes:
+            if seed_sc is not None and seed_sc < 0.0:
+                causes.append("noisy_or_regime_shifted_outlier_site (over-extrapolation / weak shrinkage)")
+            else:
+                causes.append("residual_extrapolation_or_scale_collapse")
+        collapsing_details.append({
+            "task": tid,
+            "score": round(sc, 4),
+            "seed_score": round(seed_sc, 4) if seed_sc is not None else None,
+            "delta_vs_seed": round(sc - seed_sc, 4) if seed_sc is not None else None,
+            "threshold": float(min_task_score),
+            "cause": "; ".join(causes),
+            **({"seconds": round(t_sec, 1)} if t_sec is not None else {}),
+        })
+
+    return {
+        "triggered": True,
+        "candidate_label": str(best_cand.get("label") or best_cand.get("name") or "frontier_1"),
+        "step": best_cand.get("step"),
+        "det_score": round(det_score, 4),
+        "seed_agent_mean": round(seed_agent_mean, 4) if seed_agent_mean is not None else None,
+        "total_tasks": total_tasks,
+        "strong_task_count": len(strong_ids),
+        "strong_task_share": round(strong_share, 4),
+        "non_collapsing_count": total_tasks - len(collapsing_ids),
+        "collapsing_tasks": collapsing_details,
+        "slow_tasks": slow_tasks[:4],
+        "prior_step_timeout": prior_step_timeout,
+    }
+
+
+def _render_bootstrap_frontier_md(
+    bootstrap_frontier: Sequence[Mapping[str, Any]],
+    *,
+    collapse_diagnosis: Mapping[str, Any] | None = None,
+    seed_task_scores: Mapping[str, float] | None = None,
+) -> str:
     """Render concise Markdown summary of Top-K deterministic bootstrap frontier templates."""
 
     lines = [
@@ -34317,6 +34874,72 @@ def _render_bootstrap_frontier_md(bootstrap_frontier: Sequence[Mapping[str, Any]
         summary = " ".join(str(item.get("summary") or "").split())[:180]
         header = f"{rank}. **`{label}`**" + (f"（{'，'.join(bits)}）" if bits else "")
         lines.append(header + (f" — {summary}" if summary else ""))
+        raw_ts = item.get("task_scores")
+        if isinstance(raw_ts, Mapping) and raw_ts:
+            t_parts: list[str] = []
+            for tk, tv in sorted(raw_ts.items(), key=lambda kv: finite_float(kv[1]) or 0.0):
+                t_num = finite_float(tv)
+                if t_num is None:
+                    continue
+                seed_ref = (
+                    finite_float(seed_task_scores.get(str(tk)))
+                    if isinstance(seed_task_scores, Mapping)
+                    else None
+                )
+                ref_s = f"/seed={seed_ref:+.4f}" if seed_ref is not None else ""
+                flag = " **[COLLAPSE < -0.05]**" if t_num < BOOTSTRAP_SINGLE_TASK_COLLAPSE_FLOOR else ""
+                t_parts.append(f"`{tk}`={t_num:+.4f}{ref_s}{flag}")
+            if t_parts:
+                lines.append("   - 分任务得分：" + "，".join(t_parts[:10]))
+    if isinstance(collapse_diagnosis, Mapping) and collapse_diagnosis.get("triggered"):
+        cd = collapse_diagnosis
+        lines += [
+            "",
+            "## 单任务塌陷阻断毕业诊断（`plateau_task_collapse` 定向修复指南）",
+            "",
+            f"- 最佳引导模板 `{cd['candidate_label']}`（step={cd.get('step')}，det_score={cd['det_score']:+.4f}"
+            + (
+                f" vs seed={cd['seed_agent_mean']:+.4f}"
+                if cd.get("seed_agent_mean") is not None
+                else ""
+            )
+            + f"）已在 **{cd['non_collapsing_count']}/{cd['total_tasks']}** 个任务上稳健"
+            f"（其中 {cd['strong_task_count']}/{cd['total_tasks']} = {cd['strong_task_share']:.0%} 优于 seed），"
+            f"**仅因 {len(cd['collapsing_tasks'])} 个单任务低于毕业底线 "
+            f"{BOOTSTRAP_SINGLE_TASK_COLLAPSE_FLOOR:+.2f} 而未能毕业**：",
+        ]
+        for ct in cd.get("collapsing_tasks") or ():
+            seed_txt = (
+                f"（vs seed {ct['seed_score']:+.4f}，Δ={ct['delta_vs_seed']:+.4f}）"
+                if ct.get("seed_score") is not None
+                else ""
+            )
+            lines.append(
+                f"  - 塌陷任务 `{ct['task']}`：得分 `{ct['score']:+.4f}` < `{ct['threshold']:+.2f}`"
+                f"{seed_txt}；诊断原因：`{ct['cause']}`"
+            )
+        if cd.get("slow_tasks") or cd.get("prior_step_timeout"):
+            slow_txt = "、".join(f"`{s['task']}`({s['seconds']:.0f}s)" for s in (cd.get("slow_tasks") or ()))
+            lines.append(
+                "- ⚠ **运行时/超时警告**：上一步引导"
+                + ("触发了进化器超时" if cd.get("prior_step_timeout") else "出现高耗时任务")
+                + (f"（慢任务：{slow_txt}）" if slow_txt else "")
+                + "；严禁在 `forecast()` 内逐起点重扫全量 `history[:t]` 引发 `O(T²)` 90s 硬拦截！"
+            )
+        lines += [
+            "- **定向修复指令（严禁硬编码任务名，严禁推倒重来）**：",
+            (
+                f"  1. 直接以 `{cd['candidate_label']}` 为起点"
+                f"（`reset_candidate(..., '{cd['candidate_label']}', scope='template')`），"
+                "保留已验证生效的 75%+ 任务骨架；"
+            ),
+            (
+                "  2. 以**领域无关**机制保护高噪声/稀疏/分布漂移站点的稳定性："
+                "按近期历史尺度裁剪残差幅度、对低信噪比/高共线性站点增强向持续性或季节锚点的自适应收缩"
+                "（shrinkage）、避免失控线性外推；"
+            ),
+            "  3. 保持流式 `O(1)` 末行特征提取与轻量拟合，确保单任务本地耗时远低于 90s 硬上限。",
+        ]
     lines.append("")
     return "\n".join(lines)
 
@@ -34326,6 +34949,7 @@ def _render_bootstrap_brief_section(
     bootstrap_frontier: Sequence[Mapping[str, Any]],
     bootstrap_probe_floor: float | None,
     min_probe_pass_rate: float | None,
+    collapse_diagnosis: Mapping[str, Any] | None = None,
 ) -> list[str]:
     floor_v = finite_float(bootstrap_probe_floor)
     target_v = finite_float(min_probe_pass_rate)
@@ -34358,6 +34982,31 @@ def _render_bootstrap_brief_section(
                 + (f" ({', '.join(meta)})" if meta else "")
                 + (f": {sm}" if sm else "")
             )
+    if isinstance(collapse_diagnosis, Mapping) and collapse_diagnosis.get("triggered"):
+        cd = collapse_diagnosis
+        c_bits = [
+            f"`{ct['task']}` ({ct['score']:+.4f}"
+            + (f" vs seed {ct['seed_score']:+.4f}" if ct.get("seed_score") is not None else "")
+            + f", {ct['cause']})"
+            for ct in (cd.get("collapsing_tasks") or ())
+        ]
+        lines.append(
+            f"  - ⚠ **单任务塌陷阻断毕业（`plateau_task_collapse` 定向诊断）**："
+            f"前沿模板 `{cd['candidate_label']}`（det_score={cd['det_score']:+.4f}）已在 "
+            f"**{cd['non_collapsing_count']}/{cd['total_tasks']}** 个任务上稳健"
+            f"（{cd['strong_task_count']}/{cd['total_tasks']} = {cd['strong_task_share']:.0%} 优于 seed），"
+            f"仅因 {len(cd['collapsing_tasks'])} 个单任务低于 "
+            f"`{BOOTSTRAP_SINGLE_TASK_COLLAPSE_FLOOR:+.2f}` 毕业门控未毕业："
+            + "；".join(c_bits)
+            + "。"
+        )
+        lines.append(
+            f"  - **本步定向修复优先级**：**切勿推倒重写**已生效的 `{cd['candidate_label']}` 模板，"
+            "也**切勿**引入逐起点重扫 `history[:t]` 的 `O(T²)` 慢特征（避免 90s 硬拦截/超时）；"
+            "请直接加载前沿模板并增加领域无关的离群/高漂移站点自适应收缩与残差幅度保护"
+            "（按近期波动率裁剪外推幅度、对低信噪比拟合向持续性/季节锚点回缩），"
+            "将塌陷任务拉回 ≥ -0.05 即可立即满足严格毕业门控！"
+        )
     return lines
 
 
@@ -34920,6 +35569,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 bootstrap_frontier=bootstrap_frontier,
                 bootstrap_probe_floor=bootstrap_probe_floor,
                 min_probe_pass_rate=getattr(gates, "min_probe_pass_rate", None),
+                collapse_diagnosis=diagnose_bootstrap_single_task_collapse(view, bootstrap_frontier),
             )
             if bootstrap_mode
             else []
@@ -36049,11 +36699,33 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
+    boot_collapse_diag = (
+        diagnose_bootstrap_single_task_collapse(view, eff_bootstrap_frontier)
+        if bootstrap_mode
+        else None
+    )
+    boot_seed_task_scores = _extract_seed_task_scores_from_view(view) if bootstrap_mode else {}
     if eff_bootstrap_frontier:
         (work / "evidence").mkdir(parents=True, exist_ok=True)
         (work / "evidence" / "bootstrap_frontier.md").write_text(
-            _render_bootstrap_frontier_md(eff_bootstrap_frontier),
+            _render_bootstrap_frontier_md(
+                eff_bootstrap_frontier,
+                collapse_diagnosis=boot_collapse_diag,
+                seed_task_scores=boot_seed_task_scores,
+            ),
             encoding="utf-8",
+        )
+    if bootstrap_mode and isinstance(boot_collapse_diag, Mapping) and boot_collapse_diag.get("triggered"):
+        c_names = "、".join(
+            f"`{ct['task']}`({ct['score']:+.4f})" for ct in (boot_collapse_diag.get("collapsing_tasks") or ())
+        )
+        prompt = (
+            prompt
+            + f" ⚠ 引导单任务塌陷诊断：前沿 `{boot_collapse_diag['candidate_label']}` 已在 "
+            f"{boot_collapse_diag['non_collapsing_count']}/{boot_collapse_diag['total_tasks']} 任务稳健，"
+            f"仅因 {c_names} < {BOOTSTRAP_SINGLE_TASK_COLLAPSE_FLOOR:+.2f} 未毕业；"
+            "请详见 evidence/bootstrap_frontier.md "
+            "并在该前沿上用领域无关的收缩/幅度保护修复塌陷任务（切勿重写或引入 O(T²) 慢特征）。"
         )
     acq_round_snap = _acquired_resources_snapshot() if mode_b else {"packages": [], "models": []}
     has_acquired_resources = bool(
@@ -36153,6 +36825,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     inc_struct_warnings: list[str] = []
     max_inc_local_sec = 0.0
+    cached_reps_triage: Mapping[str, Mapping[str, Any]] = {}
     if active_tpl is not None and (active_tpl / "predictor.py").is_file():
         real_benches = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
         if real_benches:
@@ -36162,6 +36835,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     model_tools_digest=(str(getattr(model_context, "digest", "") or "") if mode_b else ""),
                 )
                 cached_reps = session_shared_judged.get(inc_key) or {}
+                cached_reps_triage = cached_reps
                 seen_inc_warns: set[str] = set()
                 for rep in cached_reps.values():
                     if isinstance(rep, Mapping):
@@ -36181,6 +36855,41 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     ),
                     default=0.0,
                 )
+    rt_cliff_triage_md, rt_cliff_short_warn = _render_runtime_cliff_triage_section(
+        view, cached_reps_triage, limits=limits, mode_b=mode_b
+    )
+    if rt_cliff_triage_md:
+        triage_file = work / "evidence" / "triage.md"
+        if triage_file.is_file():
+            with contextlib.suppress(OSError):
+                existing_triage = triage_file.read_text(encoding="utf-8", errors="replace")
+                if "运行时悬崖预警" not in existing_triage:
+                    triage_file.write_text(
+                        existing_triage.rstrip() + "\n" + rt_cliff_triage_md,
+                        encoding="utf-8",
+                    )
+    if rt_cliff_short_warn and rt_cliff_short_warn not in inc_struct_warnings:
+        inc_struct_warnings.append(rt_cliff_short_warn)
+    inc_pred_lines_op = 0
+    inc_mod_count_op = 0
+    inc_monolith_growing = False
+    inc_root_op = getattr(incumbent, "root", None)
+    if isinstance(inc_root_op, Path):
+        inc_pred_p_op = inc_root_op / "template" / "predictor.py"
+        if inc_pred_p_op.is_file() and not inc_pred_p_op.is_symlink():
+            inc_pred_lines_op = len(_read_text(inc_pred_p_op, 400_000).splitlines())
+        inc_mods_p_op = inc_root_op / "modules"
+        if inc_mods_p_op.is_dir() and not inc_mods_p_op.is_symlink():
+            inc_valid_op, inc_mod_errs_op = load_modules_isolated_from_dir(inc_mods_p_op)
+            inc_mod_count_op = len(inc_valid_op)
+            if inc_mod_errs_op:
+                err_txt = "；".join(inc_mod_errs_op[:3])
+                mod_iso_warn = (
+                    f"在任 modules/ 存在 {len(inc_mod_errs_op)} 个无效目录/文件（{err_txt}），"
+                    "已通过故障隔离保留其余有效模块，请及时修复或清理无效目录。"
+                )
+                if mod_iso_warn not in inc_struct_warnings:
+                    inc_struct_warnings.append(mod_iso_warn)
     struct_directives = build_structural_directives(
         inc_struct_warnings, max_local_seconds=max_inc_local_sec, atlas=atlas,
     )
@@ -36219,18 +36928,6 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         for m in unified_dead_end_mechanisms(exp_artifacts.get("playbook"))
         if m not in MODE_B_SCOPED_MECHANISMS
     ]
-    inc_pred_lines_op = 0
-    inc_mod_count_op = 0
-    inc_monolith_growing = False
-    inc_root_op = getattr(incumbent, "root", None)
-    if isinstance(inc_root_op, Path):
-        inc_pred_p_op = inc_root_op / "template" / "predictor.py"
-        if inc_pred_p_op.is_file() and not inc_pred_p_op.is_symlink():
-            inc_pred_lines_op = len(_read_text(inc_pred_p_op, 400_000).splitlines())
-        inc_mods_p_op = inc_root_op / "modules"
-        if inc_mods_p_op.is_dir() and not inc_mods_p_op.is_symlink():
-            with contextlib.suppress(Exception):
-                inc_mod_count_op = len(load_modules_from_dir(inc_mods_p_op))
     if inc_pred_lines_op >= 800 and archived:
         for arch_h in archived.values():
             arch_r = getattr(arch_h, "root", None)

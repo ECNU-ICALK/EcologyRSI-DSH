@@ -48,8 +48,8 @@ from ..evaluation.suite import evaluate_probe_gate, extract_diagnostic_violation
 from ..harness.modules import (
     RUNTIME_MODULES_PACKAGE,
     ModuleSpec,
-    load_modules_from_dir,
-    materialize_modules_from_dir,
+    load_modules_isolated_from_dir,
+    materialize_modules_from_dir_isolated,
 )
 from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
@@ -175,6 +175,7 @@ _DEFAULT_JUDGE_PROGRAM = judge_program
 LOCAL_PROBE_MAX_SECONDS = 60.0
 LOCAL_PROBE_MAX_FIT_SECONDS = 150.0  # fallback cap when standalone probe run is invoked without inline fit reuse
 LOCAL_PROBE_MAX_TOTAL_SECONDS = 210.0
+SUBMIT_PROBE_RUNTIME_WARN_SHARE = 0.75  # warn in evaluate_local when extrapolated 24-sample submit probe > 75% budget
 MODE_B_RATCHET_UPGRADE_GRACE_SECONDS = 180.0
 LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS = 15.0
 ERROR_ELIMINATION_SCORE_TOL = 1e-4  # non-inferiority tolerance for strict runtime error elimination tie-break
@@ -1991,6 +1992,201 @@ def _evaluation_coverage(evaluation: Evaluation) -> float:
     return float(np.isfinite(evaluation.predicted).mean())
 
 
+def _extract_observed_fit_forecast_seconds(summary: Mapping[str, Any] | None) -> tuple[float, float, float]:
+    """Return ``(obs_fit_s, obs_forecast_s, obs_total_s)`` from a local evaluation summary dict."""
+
+    if not isinstance(summary, Mapping):
+        return 0.0, 0.0, 0.0
+
+    def _pos_float(val: Any) -> float:
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+            and float(val) > 0.0
+        ):
+            return float(val)
+        return 0.0
+
+    obs_fit = _pos_float(summary.get("fit_seconds"))
+    obs_total = _pos_float(summary.get("seconds"))
+    explicit_forecast = _pos_float(summary.get("forecast_seconds"))
+    if explicit_forecast > 0.0:
+        obs_forecast = explicit_forecast
+        if obs_total <= 0.0:
+            obs_total = obs_fit + obs_forecast
+    elif obs_total > 0.0:
+        obs_forecast = max(0.0, obs_total - obs_fit)
+    else:
+        obs_forecast = 0.0
+    return obs_fit, obs_forecast, obs_total
+
+
+def compute_local_probe_budget(
+    summary: Mapping[str, Any] | None,
+    limits: Limits,
+    *,
+    probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+    left_seconds: float | None = None,
+    ignore_deadline: bool = False,
+    max_total_seconds: float | None = None,
+    model_context_active: bool = False,
+) -> dict[str, Any]:
+    """Scale local counterfactual probe timeout budgets fairly with ``probe_sample_size`` ratio and observed timings.
+
+    Preserves lightweight defaults (30s fit / 60s total) for fast models with no slow forecast phase, while
+    scaling ``total_seconds`` and ``forecast_seconds`` proportionally to ``req_n / LOCAL_EVAL_PROBE_SAMPLE_SIZE``
+    (e.g., ``24 / 10 = 2.4x``) plus observed ``fit_seconds`` / ``forecast_seconds`` headroom so online-refit
+    predictors do not hit an artificial flat 60s/30s cliff on ``submit()`` (24 probe samples).
+    """
+
+    req_n = max(1, int(probe_sample_size))
+    sample_ratio = max(1.0, float(req_n) / float(max(1, LOCAL_EVAL_PROBE_SAMPLE_SIZE)))
+    obs_fit, obs_forecast, obs_total = _extract_observed_fit_forecast_seconds(summary)
+
+    desired_fit = max(
+        LOCAL_PROBE_MAX_SECONDS * 0.5,
+        min(LOCAL_PROBE_MAX_FIT_SECONDS, obs_fit * 1.5 + 15.0),
+    )
+    if obs_forecast > 0.0:
+        desired_forecast = max(
+            LOCAL_PROBE_MAX_SECONDS * 0.5,
+            obs_forecast * sample_ratio * 1.5 + 15.0,
+        )
+        scaled_max_total = max(
+            LOCAL_PROBE_MAX_TOTAL_SECONDS,
+            min(float(limits.total_seconds), LOCAL_PROBE_MAX_TOTAL_SECONDS * min(sample_ratio, 2.5)),
+        )
+    else:
+        desired_forecast = LOCAL_PROBE_MAX_SECONDS * 0.5
+        scaled_max_total = LOCAL_PROBE_MAX_TOTAL_SECONDS
+
+    desired_total = max(
+        LOCAL_PROBE_MAX_SECONDS,
+        min(scaled_max_total, desired_fit + desired_forecast),
+    )
+    if ignore_deadline and model_context_active and max_total_seconds is not None:
+        desired_total = max(
+            desired_total,
+            min(scaled_max_total, max(LOCAL_PROBE_MAX_SECONDS, float(max_total_seconds))),
+        )
+    if ignore_deadline or left_seconds is None:
+        cap_s = desired_total
+    else:
+        cap_s = min(desired_total, max(10.0, float(left_seconds) - 5.0))
+    if max_total_seconds is not None:
+        cap_s = min(cap_s, max(10.0, float(max_total_seconds)))
+    fit_cap = min(desired_fit, max(5.0, cap_s - 10.0 if cap_s > 20.0 else cap_s * 0.5))
+    if obs_forecast > 0.0:
+        raw_forecast_cap = max(
+            LOCAL_PROBE_MAX_SECONDS * 0.5,
+            min(max(5.0, cap_s - fit_cap), obs_forecast * sample_ratio + 15.0),
+        )
+        forecast_cap = max(5.0, min(float(limits.forecast_seconds), raw_forecast_cap))
+    else:
+        forecast_cap = max(5.0, min(LOCAL_PROBE_MAX_SECONDS * 0.5, cap_s * 0.5))
+    eff_total = min(float(limits.total_seconds), cap_s)
+    eff_fit = min(float(limits.fit_seconds), fit_cap)
+    eff_forecast = min(float(limits.forecast_seconds), forecast_cap)
+    return {
+        "sample_ratio": round(sample_ratio, 3),
+        "obs_fit_seconds": obs_fit,
+        "obs_forecast_seconds": obs_forecast,
+        "obs_total_seconds": obs_total,
+        "desired_fit": desired_fit,
+        "desired_forecast": desired_forecast,
+        "desired_total": desired_total,
+        "cap_s": cap_s,
+        "fit_cap": fit_cap,
+        "forecast_cap": forecast_cap,
+        "effective_total_seconds": eff_total,
+        "effective_fit_seconds": eff_fit,
+        "effective_forecast_seconds": eff_forecast,
+    }
+
+
+def estimate_submit_probe_runtime_warning(
+    summary: Mapping[str, Any] | None,
+    limits: Limits,
+    *,
+    has_task_probes: bool = True,
+    probe_wall_seconds: float | None = None,
+    eval_wall_seconds: float | None = None,
+    left_seconds: float | None = None,
+    warn_share: float = SUBMIT_PROBE_RUNTIME_WARN_SHARE,
+) -> dict[str, Any] | None:
+    """Return an early runtime-budget warning dict when ``evaluate_local`` nears the 24-sample ``submit()`` cliff."""
+
+    if not has_task_probes:
+        return None
+    sample_ratio = float(LOCAL_SUBMIT_PROBE_SAMPLE_SIZE) / float(max(1, LOCAL_EVAL_PROBE_SAMPLE_SIZE))
+    obs_fit, obs_forecast, obs_total = _extract_observed_fit_forecast_seconds(summary)
+
+    probe_s = (
+        float(probe_wall_seconds)
+        if isinstance(probe_wall_seconds, (int, float))
+        and not isinstance(probe_wall_seconds, bool)
+        and math.isfinite(float(probe_wall_seconds))
+        and float(probe_wall_seconds) > 0.0
+        else 0.0
+    )
+    eval_s = (
+        float(eval_wall_seconds)
+        if isinstance(eval_wall_seconds, (int, float))
+        and not isinstance(eval_wall_seconds, bool)
+        and math.isfinite(float(eval_wall_seconds))
+        and float(eval_wall_seconds) > 0.0
+        else 0.0
+    )
+    if probe_s > 0.0:
+        est_submit_s = (
+            obs_fit + max(0.0, probe_s - obs_fit) * sample_ratio
+            if probe_s > obs_fit
+            else probe_s * sample_ratio
+        )
+    elif obs_forecast > 0.0:
+        est_submit_s = obs_fit + obs_forecast * sample_ratio
+    elif eval_s > 0.0:
+        est_submit_s = (
+            obs_fit + max(0.0, eval_s - obs_fit) * sample_ratio
+            if eval_s > obs_fit
+            else eval_s * sample_ratio
+        )
+    else:
+        return None
+
+    submit_budget_info = compute_local_probe_budget(
+        summary,
+        limits,
+        probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+        left_seconds=left_seconds,
+        ignore_deadline=(left_seconds is None),
+    )
+    ref_budget = max(1.0, float(submit_budget_info["effective_total_seconds"]))
+    share = est_submit_s / ref_budget
+    if share < float(warn_share) - 1e-9 or est_submit_s < 10.0:
+        return None
+    warning_text = (
+        f"⚠ submit_full 探针耗时悬崖预警（外推占预算 {share:.0%} >= {float(warn_share):.0%}）："
+        f"当前 evaluate_local（{LOCAL_EVAL_PROBE_SAMPLE_SIZE} 样本，fit={obs_fit:.1f}s / "
+        f"forecast={obs_forecast:.1f}s / total={obs_total:.1f}s）按 "
+        f"{LOCAL_SUBMIT_PROBE_SAMPLE_SIZE}/{LOCAL_EVAL_PROBE_SAMPLE_SIZE}（{sample_ratio:.1f}×）"
+        f"外推至 submit() 24-样本探针约需 {est_submit_s:.1f}s（预算约 {ref_budget:.0f}s），"
+        "高风险触发 fail-closed `probe_run_timeout`；"
+        "建议在 submit() 前放宽在线重拟合步幅（如每 10–20 行而非每 5 行）、"
+        "降低 max_iter/n_estimators 或缓存逐起点特征！"
+    )
+    return {
+        "extrapolated_submit_probe_seconds": round(est_submit_s, 1),
+        "submit_probe_budget_seconds": round(ref_budget, 1),
+        "budget_share": round(share, 3),
+        "obs_fit_seconds": round(obs_fit, 2),
+        "obs_forecast_seconds": round(obs_forecast, 2),
+        "sample_ratio": round(sample_ratio, 2),
+        "warning": warning_text,
+    }
+
+
 def _is_probe_timeout_failure(probes: Mapping[str, Any] | None) -> bool:
     """Return True when a local probe result failed or skipped due to timeout / budget exhaustion."""
 
@@ -3108,10 +3304,8 @@ def snapshot(source: Path, target: Path, *, harness_modules_dir: Path | None = N
         and not harness_modules_dir.is_symlink()
         and harness_modules_dir.is_dir()
     ):
-        with contextlib.suppress(ValueError, OSError):
-            has_runtime_mods = any(
-                m.is_predictor_callable for m in load_modules_from_dir(harness_modules_dir)
-            )
+        valid_mods, _mod_errs = load_modules_isolated_from_dir(harness_modules_dir)
+        has_runtime_mods = any(m.is_predictor_callable for m in valid_mods)
     try:
         if not has_runtime_mods:
             return copy_regular_tree(
@@ -3133,7 +3327,7 @@ def snapshot(source: Path, target: Path, *, harness_modules_dir: Path | None = N
             hash_header=None,
         )
         assert harness_modules_dir is not None
-        materialize_modules_from_dir(harness_modules_dir, target / RUNTIME_MODULES_PACKAGE)
+        materialize_modules_from_dir_isolated(harness_modules_dir, target / RUNTIME_MODULES_PACKAGE)
         return hash_regular_tree(
             target,
             max_files=MAX_FILES,
@@ -3197,10 +3391,8 @@ def submission_digest_of(source: Path, *, harness_modules_dir: Path | None = Non
         and not harness_modules_dir.is_symlink()
         and harness_modules_dir.is_dir()
     ):
-        with contextlib.suppress(ValueError, OSError):
-            has_runtime_mods = any(
-                m.is_predictor_callable for m in load_modules_from_dir(harness_modules_dir)
-            )
+        valid_mods, _mod_errs = load_modules_isolated_from_dir(harness_modules_dir)
+        has_runtime_mods = any(m.is_predictor_callable for m in valid_mods)
     if has_runtime_mods:
         try:
             with tempfile.TemporaryDirectory(prefix="ecogym-subdig-", dir=scratch_root()) as tmp:
@@ -4584,9 +4776,10 @@ class EpisodeTools:
             cand_mods = root / "harness" / "modules"
             self._harness_modules_dir = cand_mods if (not cand_mods.is_symlink() and cand_mods.is_dir()) else None
         self._modules: tuple[ModuleSpec, ...] = ()
+        self._module_load_errors: list[str] = []
         if self._harness_modules_dir is not None:
-            with contextlib.suppress(ValueError, OSError):
-                self._modules = load_modules_from_dir(self._harness_modules_dir)
+            self._modules, self._module_load_errors = load_modules_isolated_from_dir(self._harness_modules_dir)
+        self._last_local_timing: tuple[float, float] | None = None
         self._module_calls: dict[str, int] = {}
         self._module_errors: dict[str, int] = {}
         self.selection_policy = selection_policy
@@ -4904,7 +5097,30 @@ class EpisodeTools:
                     )
             if planned_scenarios:
                 judge_extra["probe_scenarios"] = planned_scenarios
-            raw = judge_program(self.bench, program, stage, self.runtime, limits=self.limits,
+            judge_limits = self.limits
+            if planned_scenarios and req_probe_n > LOCAL_EVAL_PROBE_SAMPLE_SIZE:
+                sample_ratio = float(req_probe_n) / float(max(1, LOCAL_EVAL_PROBE_SAMPLE_SIZE))
+                with self._lock:
+                    last_timing = getattr(self, "_last_local_timing", None)
+                if last_timing is not None:
+                    obs_fit_i, obs_fc_i = last_timing
+                else:
+                    start_loc = self.start.get("local") if isinstance(self.start, Mapping) else None
+                    obs_fit_i, obs_fc_i, _ = _extract_observed_fit_forecast_seconds(start_loc)
+                extra_inline = max(0.0, (sample_ratio - 1.0) * max(15.0, obs_fc_i)) + (
+                    0.5 * obs_fit_i if obs_fit_i > 0.0 else 0.0
+                )
+                inline_cap = max(
+                    float(self.limits.total_seconds),
+                    LOCAL_PROBE_MAX_TOTAL_SECONDS * min(sample_ratio, 2.5),
+                )
+                target_total = min(inline_cap, float(self.limits.total_seconds) + extra_inline)
+                if wall_dl is not None:
+                    avail_wall = max(0.0, float(wall_dl) - time.monotonic() - 2.0)
+                    target_total = max(float(self.limits.total_seconds), min(target_total, avail_wall))
+                if target_total > float(self.limits.total_seconds) + 1e-6:
+                    judge_limits = replace(self.limits, total_seconds=target_total)
+            raw = judge_program(self.bench, program, stage, self.runtime, limits=judge_limits,
                                 cancel=stop_event, **judge_extra)
             inline_runs: list[Run] | None = None
             if len(raw) == 3:
@@ -4913,6 +5129,11 @@ class EpisodeTools:
                 report, evaluation = raw
             self._record_report_devices(report)
             self._record_model_tool_seconds(report.get("model_tool_seconds"))
+            if stage == LOCAL_STAGE and report.get("status") == "ok":
+                rf, rfc, _rt = _extract_observed_fit_forecast_seconds(report)
+                if rf > 0.0 or rfc > 0.0:
+                    with self._lock:
+                        self._last_local_timing = (rf, rfc)
             if self._reuse_local and digest and (
                 _healthy(report)
                 or (
@@ -5328,34 +5549,19 @@ class EpisodeTools:
         # e.g. start template without cached probes, submit(24) upgrading after evaluate_local(10),
         # or direct unit-test invocation).
         left = self._current_deadline() + max(0.0, float(grace_seconds)) - clock.now()
-        raw_obs_fit = summary.get("fit_seconds")
-        obs_fit = (
-            float(raw_obs_fit)
-            if isinstance(raw_obs_fit, (int, float))
-            and not isinstance(raw_obs_fit, bool)
-            and math.isfinite(float(raw_obs_fit))
-            and float(raw_obs_fit) > 0.0
-            else 0.0
+        budget_info = compute_local_probe_budget(
+            summary,
+            self.limits,
+            probe_sample_size=req_n,
+            left_seconds=left,
+            ignore_deadline=ignore_deadline,
+            max_total_seconds=max_total_seconds,
+            model_context_active=(self.model_context is not None),
         )
-        desired_fit = max(
-            LOCAL_PROBE_MAX_SECONDS * 0.5,
-            min(LOCAL_PROBE_MAX_FIT_SECONDS, obs_fit * 1.5 + 15.0),
-        )
-        desired_total = max(
-            LOCAL_PROBE_MAX_SECONDS,
-            min(LOCAL_PROBE_MAX_TOTAL_SECONDS, desired_fit + 30.0),
-        )
-        if ignore_deadline and self.model_context is not None and max_total_seconds is not None:
-            desired_total = max(
-                desired_total,
-                min(LOCAL_PROBE_MAX_TOTAL_SECONDS, max(LOCAL_PROBE_MAX_SECONDS, float(max_total_seconds))),
-            )
-        cap_s = desired_total if ignore_deadline else min(desired_total, max(10.0, left - 5.0))
-        if max_total_seconds is not None:
-            cap_s = min(cap_s, max(10.0, float(max_total_seconds)))
-        fit_cap = min(desired_fit, max(5.0, cap_s - 10.0 if cap_s > 20.0 else cap_s * 0.5))
-        forecast_cap = max(5.0, min(LOCAL_PROBE_MAX_SECONDS * 0.5, cap_s * 0.5))
-        eff_fit_cap = min(self.limits.fit_seconds, fit_cap)
+        obs_fit = float(budget_info["obs_fit_seconds"])
+        desired_fit = float(budget_info["desired_fit"])
+        fit_cap = float(budget_info["fit_cap"])
+        eff_fit_cap = float(budget_info["effective_fit_seconds"])
         unclamped_fit = min(self.limits.fit_seconds, desired_fit)
         min_fit_needed = min(unclamped_fit, obs_fit * 1.1 + 2.0) if obs_fit > 0.0 else 0.0
         if not ignore_deadline and (
@@ -5380,9 +5586,9 @@ class EpisodeTools:
             }
         probe_limits = replace(
             self.limits,
-            total_seconds=min(self.limits.total_seconds, cap_s),
+            total_seconds=float(budget_info["effective_total_seconds"]),
             fit_seconds=eff_fit_cap,
-            forecast_seconds=min(self.limits.forecast_seconds, forecast_cap),
+            forecast_seconds=float(budget_info["effective_forecast_seconds"]),
         )
         eff_cancel = self.closing if (cancel is None and check_open) else cancel
         wall_dl = self._wall_deadline(
@@ -6885,6 +7091,7 @@ class EpisodeTools:
         }
 
     def evaluate_local(self) -> dict[str, Any]:
+        eval_t0 = time.monotonic()
         eval_kw: dict[str, Any] = (
             {"probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE}
             if _accepts_kwarg(self._run_local_with_eval, "probe_sample_size")
@@ -6893,6 +7100,7 @@ class EpisodeTools:
         number, digest, program, summary, accepted, selection, evaluation = self._run_local_with_eval(
             "evals", **eval_kw
         )
+        probe_t0 = time.monotonic()
         probe_kw: dict[str, Any] = (
             {"probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE}
             if _accepts_kwarg(self._run_local_probes, "probe_sample_size")
@@ -6905,6 +7113,8 @@ class EpisodeTools:
             summary,
             **probe_kw,
         )
+        probe_elapsed = max(0.0, time.monotonic() - probe_t0)
+        eval_elapsed = max(0.0, time.monotonic() - eval_t0)
         selection, probe_guard_warn = self._apply_local_probe_guard(selection, local_probes, accepted=accepted)
         with self._lock:
             self._open()
@@ -6932,6 +7142,19 @@ class EpisodeTools:
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         if probe_guard_warn:
             audit_warnings = [probe_guard_warn, *audit_warnings][:HOOK_MAX_WARNINGS]
+        has_task_probes = bool(
+            getattr(getattr(self, "bench", None), "task", None) and getattr(self.bench.task, "probes", None)
+        )
+        submit_probe_rt_est = estimate_submit_probe_runtime_warning(
+            summary,
+            self.limits,
+            has_task_probes=has_task_probes,
+            probe_wall_seconds=(probe_elapsed if probe_elapsed >= 1.0 else None),
+            eval_wall_seconds=(eval_elapsed if eval_elapsed >= 1.0 else None),
+            left_seconds=max(0.0, self._current_deadline() + float(self.grace_seconds or 0.0) - clock.now()),
+        )
+        if submit_probe_rt_est is not None:
+            audit_warnings = [submit_probe_rt_est["warning"], *audit_warnings][:HOOK_MAX_WARNINGS]
         if isinstance(local_probes, Mapping) and local_probes.get("failed_probes"):
             pr = local_probes.get("pass_rate")
             pr_txt = f"{float(pr):.1%}" if isinstance(pr, (int, float)) else "?"
@@ -7019,11 +7242,18 @@ class EpisodeTools:
                                          "probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE,
                                          "probe_tier": "fast_eval",
                                          **({"probes": local_probes} if local_probes is not None else {}),
+                                         **(
+                                             {"submit_probe_runtime_estimate": submit_probe_rt_est}
+                                             if submit_probe_rt_est is not None
+                                             else {}
+                                         ),
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
         return {"digest": digest[:12], "minutes_left": self._minutes_left(), "local_selection": selection,
                 "probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE, "probe_tier": "fast_eval", **summary,
                 **({"probes": local_probes} if local_probes is not None else {}),
+                **({"submit_probe_runtime_warning": submit_probe_rt_est["warning"],
+                    "submit_probe_runtime_estimate": submit_probe_rt_est} if submit_probe_rt_est is not None else {}),
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                 **({"budget_rescue": rescue} if rescue else {}),
                 **({"wrap_up_notice": wrap_up} if wrap_up else {})}

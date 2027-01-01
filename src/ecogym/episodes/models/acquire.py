@@ -88,9 +88,10 @@ def _core_constraint_spec(pkg: str, installed_version: str) -> str:
     return f"{pkg}=={installed_version}"
 # Known HuggingFace repo prefixes -> (import_module_name, pip_package_hint) for non-blocking runtime checks.
 _REPO_COMPANION_FRAMEWORKS: tuple[tuple[str, str, str], ...] = (
-    ("ibm-granite/granite-timeseries-ttm", "tsfm_public", "granite-tsfm"),
-    ("ibm-granite/granite-timeseries", "tsfm_public", "granite-tsfm"),
-    ("ibm/ttm", "tsfm_public", "granite-tsfm"),
+    ("ibm-granite/granite-timeseries-ttm-r2", "tsfm_public", "granite-tsfm>=0.3"),
+    ("ibm-granite/granite-timeseries-ttm", "tsfm_public", "granite-tsfm>=0.3"),
+    ("ibm-granite/granite-timeseries", "tsfm_public", "granite-tsfm>=0.3"),
+    ("ibm/ttm", "tsfm_public", "granite-tsfm>=0.3"),
     ("google/timesfm", "timesfm", "timesfm[torch]"),
     ("amazon/chronos", "chronos", "chronos-forecasting"),
     ("autogluon/chronos", "chronos", "chronos-forecasting"),
@@ -3041,6 +3042,7 @@ def download_model_weights(
     root: Path | str | None = None,
     timeout: float = 900.0,
     cancel: threading.Event | None = None,
+    check_companion_abi: bool = True,
 ) -> dict[str, Any]:
     """Download Agent-chosen HuggingFace model weights on the HOST into a read-only offline directory.
 
@@ -3195,6 +3197,81 @@ def download_model_weights(
                 **({"warning": probe_warn} if (probe_warn and not is_unbridged) else {}),
                 **({"bridge_warning": probe_warn} if (probe_warn and is_unbridged) else {}),
             }
+
+        # Pre-download companion package ABI check (persisted failed_packages cache + protected-torch dry-run)
+        # so incompatible companions (e.g. granite-tsfm>=0.3 vs torch==2.16.0) fail fast BEFORE downloading weights.
+        if check_companion_abi:
+            comp_specs = resolve_repo_companion_packages(clean_repo)
+            if comp_specs:
+                eff_py_abi: Path | None = None
+                if model_python is not None:
+                    cand_py_abi = Path(model_python).expanduser()
+                    if cand_py_abi.is_file() and os.access(cand_py_abi, os.X_OK):
+                        eff_py_abi = cand_py_abi
+                else:
+                    with contextlib.suppress(Exception):
+                        from .catalog import resolve_model_python
+
+                        resolved_py_abi = resolve_model_python()
+                        if (
+                            resolved_py_abi is not None
+                            and resolved_py_abi.is_file()
+                            and os.access(resolved_py_abi, os.X_OK)
+                        ):
+                            eff_py_abi = resolved_py_abi
+                probed_torch_abi: str | None = None
+                if eff_py_abi is not None:
+                    with contextlib.suppress(Exception):
+                        probed_t_map = _probe_dist_versions(eff_py_abi, ("torch",))
+                        if isinstance(probed_t_map, Mapping) and probed_t_map.get("torch"):
+                            probed_torch_abi = str(probed_t_map["torch"]).strip() or None
+                has_persisted_conflict = any(
+                    (
+                        (rec_f := reg.get_failed_package(
+                            _normalize_pkg_name(_extract_pkg_name(cs)),
+                            protected_torch=probed_torch_abi,
+                        ))
+                        is not None
+                        and bool(rec_f.get("abi_conflict", True))
+                    )
+                    for cs in comp_specs
+                )
+                if has_persisted_conflict or probed_torch_abi is not None:
+                    abi_check = check_package_abi_compatibility(
+                        comp_specs,
+                        model_python=eff_py_abi,
+                        repo_id=clean_repo,
+                        registry=reg,
+                        root=dest_root,
+                        timeout=min(20.0, max(2.0, deadline - time.monotonic())),
+                    )
+                    if abi_check.get("compatible") is False:
+                        conf_pkgs = list(abi_check.get("conflicting_packages") or [])
+                        prot_t = abi_check.get("protected_torch") or probed_torch_abi
+                        abi_err = str(abi_check.get("error") or "companion package ABI conflict")
+                        return {
+                            "ok": False,
+                            "abi_conflict": True,
+                            "conflicting_packages": conf_pkgs,
+                            "protected_torch": prot_t,
+                            "abi_check_source": str(abi_check.get("source") or "abi_precheck"),
+                            "repo_id": clean_repo,
+                            "canonical_key": canonical_model_key(clean_repo, resolved_rev),
+                            "revision": clean_rev or resolved_rev or "main",
+                            "resolved_revision": resolved_rev or "",
+                            "local_path": "",
+                            "size_bytes": 0,
+                            "size_mb": 0.0,
+                            "files_count": 0,
+                            "cached": False,
+                            "execution_contract": weight_contract,
+                            "reason": clean_reason,
+                            "error": (
+                                f"pre-download companion ABI check blocked {clean_repo!r}: "
+                                f"companion package(s) {', '.join(conf_pkgs or comp_specs)} conflict with "
+                                f"protected torch ({prot_t or 'installed'}): {abi_err[:320]}"
+                            ),
+                        }
 
         # Disk quota pre-check before starting any download.
         current_total_bytes, _ = _tree_stats(
@@ -3479,24 +3556,87 @@ def _is_abi_or_solver_conflict_error(error_text: str) -> bool:
     return any(tok in low for tok in _ABI_CONFLICT_HINTS)
 
 
+_SPEC_CONSTRAINT_RE = re.compile(r"(?:>=|<=|==|!=|~=|===|>|<)")
+
+
+def _spec_has_version_constraint(spec: str) -> bool:
+    return bool(_SPEC_CONSTRAINT_RE.search(str(spec or "")))
+
+
+def _version_satisfies_spec(installed_version: str | None, spec: str) -> bool:
+    """Return True if ``installed_version`` satisfies any PEP 440 version specifiers in ``spec``."""
+
+    if not installed_version:
+        return False
+    raw = str(spec or "").strip()
+    m_op = _SPEC_CONSTRAINT_RE.search(raw)
+    if not m_op:
+        return True
+    spec_part = raw[m_op.start():].split(";", 1)[0].strip()
+    if not spec_part:
+        return True
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+
+        return Version(str(installed_version).strip()) in SpecifierSet(spec_part)
+    except Exception:
+        # Lightweight stdlib numeric tuple fallback for common >=, <=, >, <, == clauses
+        def _ver_tuple(v: str) -> tuple[int, ...]:
+            nums = [int(tok) for tok in re.findall(r"\d+", v.split("+", 1)[0])[:4]]
+            return tuple(nums) if nums else (0,)
+
+        inst_t = _ver_tuple(str(installed_version))
+        for clause in spec_part.split(","):
+            cm = re.match(r"^\s*(>=|<=|==|!=|>|<)\s*([0-9][0-9.]*)", clause)
+            if not cm:
+                continue
+            op, rhs_s = cm.group(1), cm.group(2)
+            rhs_t = _ver_tuple(rhs_s)
+            n = max(len(inst_t), len(rhs_t))
+            a = inst_t + (0,) * (n - len(inst_t))
+            b = rhs_t + (0,) * (n - len(rhs_t))
+            if op == ">=" and not (a >= b):
+                return False
+            if op == "<=" and not (a <= b):
+                return False
+            if op == ">" and not (a > b):
+                return False
+            if op == "<" and not (a < b):
+                return False
+            if op == "==" and a != b:
+                return False
+            if op == "!=" and a == b:
+                return False
+        return True
+
+
 def resolve_repo_companion_packages(repo_id: str) -> list[str]:
-    """Resolve companion PyPI package specs from catalog, repo mappings, and weight execution contracts."""
+    """Resolve companion PyPI package specs from catalog, repo mappings, and weight execution contracts.
+
+    Prefers version-constrained specs (e.g. ``granite-tsfm>=0.3``) over bare unversioned specs for
+    the same normalized package name so ABI prechecks validate the real compatible release range.
+    """
 
     raw = str(repo_id or "").strip()
     if not raw:
         return []
     low = raw.lower()
     pkgs: list[str] = []
-    seen_norm: set[str] = set()
+    idx_by_norm: dict[str, int] = {}
 
     def _add(spec: str | None) -> None:
         s = str(spec or "").strip()
         if not s:
             return
         norm = _normalize_pkg_name(_extract_pkg_name(s))
-        if norm and norm not in seen_norm:
-            seen_norm.add(norm)
+        if not norm:
+            return
+        if norm not in idx_by_norm:
+            idx_by_norm[norm] = len(pkgs)
             pkgs.append(s)
+        elif _spec_has_version_constraint(s) and not _spec_has_version_constraint(pkgs[idx_by_norm[norm]]):
+            pkgs[idx_by_norm[norm]] = s
 
     with contextlib.suppress(Exception):
         from .catalog import MODEL_CATALOG, catalog_ids_for_repo
@@ -3543,16 +3683,20 @@ def check_package_abi_compatibility(
     """
 
     cand_specs: list[str] = []
-    seen_norm: set[str] = set()
+    idx_by_norm: dict[str, int] = {}
 
     def _push(raw_spec: str) -> None:
         s = str(raw_spec or "").strip()
         if not s:
             return
         norm = _normalize_pkg_name(_extract_pkg_name(s))
-        if norm and norm not in seen_norm:
-            seen_norm.add(norm)
+        if not norm:
+            return
+        if norm not in idx_by_norm:
+            idx_by_norm[norm] = len(cand_specs)
             cand_specs.append(s)
+        elif _spec_has_version_constraint(s) and not _spec_has_version_constraint(cand_specs[idx_by_norm[norm]]):
+            cand_specs[idx_by_norm[norm]] = s
 
     for item in (packages or ()):
         _push(str(item))
@@ -3600,7 +3744,8 @@ def check_package_abi_compatibility(
     missing_names: list[str] = []
     for spec_s in cand_specs:
         pname = _extract_pkg_name(spec_s)
-        if installed_map.get(pname) is not None:
+        inst_ver = installed_map.get(pname)
+        if inst_ver is not None and _version_satisfies_spec(inst_ver, spec_s):
             continue
         missing_specs.append(spec_s)
         missing_names.append(_normalize_pkg_name(pname))

@@ -469,6 +469,42 @@ def load_module_spec(module_dir: Path) -> ModuleSpec:
     )
 
 
+def load_modules_isolated_from_dir(mod_root: Path) -> tuple[tuple[ModuleSpec, ...], list[str]]:
+    """Fault-isolated loader for ``modules/``: returns ``(valid_specs, errors)``.
+
+    Unlike ``load_modules_from_dir`` (strict fail-fast), a malformed/empty/symlinked sibling
+    entry records a structured error message while all valid sibling modules still load.
+    """
+
+    root = Path(mod_root)
+    if not root.exists():
+        return (), []
+    if root.is_symlink() or not root.is_dir():
+        return (), [f"{root}: modules path must be a regular directory"]
+    specs: list[ModuleSpec] = []
+    errors: list[str] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or entry.name == "__pycache__":
+            continue
+        if entry.is_symlink():
+            errors.append(f"modules/{entry.name}: symlinks are not allowed")
+            continue
+        if not entry.is_dir():
+            errors.append(f"modules/{entry.name}: unexpected loose file inside modules/")
+            continue
+        try:
+            specs.append(load_module_spec(entry))
+        except (ConfigError, ValueError, OSError) as exc:
+            errors.append(str(exc))
+    return tuple(specs), errors
+
+
+def load_modules_isolated(harness_root: Path) -> tuple[tuple[ModuleSpec, ...], list[str]]:
+    """Fault-isolated loader for ``<harness_root>/modules/``: returns ``(valid_specs, errors)``."""
+
+    return load_modules_isolated_from_dir(modules_dir(harness_root))
+
+
 def load_modules_from_dir(mod_root: Path) -> tuple[ModuleSpec, ...]:
     """Load all module specifications directly from a ``modules/`` directory."""
 
@@ -512,21 +548,139 @@ def _docstring_nodes(tree: ast.AST) -> set[ast.AST]:
     return nodes
 
 
-def _top_level_defined_names(tree: ast.Module) -> set[str]:
-    names: set[str] = set()
-    for node in tree.body:
+def _collect_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, out)
+
+
+def _top_level_bound_names_from_stmts(stmts: Sequence[ast.stmt], out: set[str]) -> None:
+    for node in stmts:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
+            out.add(node.name)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name):
-                    names.add(target.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            names.add(node.target.id)
+                _collect_target_names(target, out)
+        elif isinstance(node, ast.AnnAssign):
+            _collect_target_names(node.target, out)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                out.add(alias.asname or alias.name.split(".", 1)[0])
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                names.add(alias.asname or alias.name)
+                if alias.name != "*":
+                    out.add(alias.asname or alias.name)
+        elif isinstance(node, ast.If):
+            _top_level_bound_names_from_stmts(node.body, out)
+            _top_level_bound_names_from_stmts(node.orelse, out)
+        elif isinstance(node, ast.Try):
+            _top_level_bound_names_from_stmts(node.body, out)
+            for handler in node.handlers:
+                _top_level_bound_names_from_stmts(handler.body, out)
+            _top_level_bound_names_from_stmts(node.orelse, out)
+            _top_level_bound_names_from_stmts(node.finalbody, out)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            _top_level_bound_names_from_stmts(node.body, out)
+
+
+def _top_level_defined_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    _top_level_bound_names_from_stmts(tree.body, names)
     return names
+
+
+def module_exported_symbols(spec: ModuleSpec, submodule: str | None = None) -> set[str] | None:
+    """Return AST-verified exported symbol names for ``harness_modules.<spec.id>`` (or a submodule).
+
+    Mirrors ``materialize_modules_from_dir`` exactly:
+    - When ``submodule is None``:
+      * If ``<spec.root>/__init__.py`` exists, returns its top-level bound/imported names plus
+        direct submodule/subpackage names under ``spec.root``.
+      * Otherwise returns the auto-generated package exports (declared entrypoint callable,
+        ``"run"`` alias, all public top-level ``def``/``async def``/``class`` in ``<entrypoint_module>.py``)
+        plus direct submodule/subpackage names under ``spec.root`` (e.g., ``"impl"``).
+    - When ``submodule`` is specified (e.g., ``"impl"`` or ``"helpers.math"``):
+      * Returns ``None`` if the submodule file/package does not exist.
+      * Otherwise returns all top-level bound/imported names in that submodule (plus child submodule
+        names if it is a subpackage directory).
+    """
+
+    root = Path(spec.root)
+    if root.is_symlink() or not root.is_dir():
+        return None
+
+    def _direct_children(parent: Path) -> set[str]:
+        children: set[str] = set()
+        if parent.is_symlink() or not parent.is_dir():
+            return children
+        for item in parent.iterdir():
+            if item.name.startswith(".") or item.name == "__pycache__" or item.is_symlink():
+                continue
+            if item.is_file() and item.suffix == ".py":
+                if item.name in ("__init__.py", "contract_test.py") and parent == root:
+                    continue
+                if item.name != "__init__.py":
+                    children.add(item.stem)
+            elif item.is_dir():
+                children.add(item.name)
+        return children
+
+    if submodule is None:
+        exports: set[str] = _direct_children(root)
+        init_path = root / "__init__.py"
+        if init_path.is_file() and not init_path.is_symlink():
+            try:
+                tree = ast.parse(init_path.read_text(encoding="utf-8", errors="replace"), filename=init_path.name)
+                exports.update(_top_level_defined_names(tree))
+            except (OSError, SyntaxError):
+                pass
+            return exports
+        ep_fn = spec.entrypoint_callable
+        exports.add(ep_fn)
+        if ep_fn != "run":
+            exports.add("run")
+        ep_path = root / f"{spec.entrypoint_module}.py"
+        if ep_path.is_file() and not ep_path.is_symlink():
+            try:
+                ep_tree = ast.parse(ep_path.read_text(encoding="utf-8", errors="replace"), filename=ep_path.name)
+                for stmt in ep_tree.body:
+                    if (
+                        isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                        and not stmt.name.startswith("_")
+                    ):
+                        exports.add(stmt.name)
+            except (OSError, SyntaxError):
+                pass
+        return exports
+
+    parts = [p for p in str(submodule).split(".") if p]
+    if not parts or any(p in (".", "..") or p.startswith(".") or p == "__pycache__" for p in parts):
+        return None
+    if parts == ["contract_test"]:
+        return None
+    sub_base = root.joinpath(*parts)
+    sub_py = sub_base.with_suffix(".py")
+    if sub_py.is_file() and not sub_py.is_symlink():
+        try:
+            tree = ast.parse(sub_py.read_text(encoding="utf-8", errors="replace"), filename=sub_py.name)
+            return _top_level_defined_names(tree)
+        except (OSError, SyntaxError):
+            return set()
+    if sub_base.is_dir() and not sub_base.is_symlink():
+        exports = _direct_children(sub_base)
+        sub_init = sub_base / "__init__.py"
+        if sub_init.is_file() and not sub_init.is_symlink():
+            try:
+                tree = ast.parse(sub_init.read_text(encoding="utf-8", errors="replace"), filename=sub_init.name)
+                exports.update(_top_level_defined_names(tree))
+            except (OSError, SyntaxError):
+                pass
+        return exports
+    return None
 
 
 def _is_path_expr(
@@ -1080,6 +1234,11 @@ def validate_modules(
                 if hits:
                     problems.append(f"{rel_p} names forbidden task-specific terms: {', '.join(hits[:5])}")
 
+    tpl_dir = Path(harness_root) / "template"
+    if tpl_dir.is_dir() and not tpl_dir.is_symlink():
+        imp_check = check_predictor_module_imports(tpl_dir, mroot)
+        problems.extend(imp_check["problems"])
+
     return problems
 
 
@@ -1200,17 +1359,11 @@ def copy_module_python_tree(src_dir: Path, dst_dir: Path, *, include_tests: bool
                     cur = cur.parent
 
 
-def materialize_modules_from_dir(mod_root: Path, dest_dir: Path) -> Path | None:
-    """Materialize predictor/shared modules from a ``modules/`` directory into ``dest_dir`` (``harness_modules/``).
+def _materialize_module_specs(specs: Sequence[ModuleSpec], dest_dir: Path) -> Path | None:
+    """Materialize pre-loaded predictor/shared ``ModuleSpec`` objects into ``dest_dir``."""
 
-    Returns ``None`` without creating ``dest_dir`` when no ``predictor`` or ``shared`` modules exist.
-    """
-
-    root = Path(mod_root)
-    if not root.exists() or root.is_symlink() or not root.is_dir():
-        return None
-    specs = [spec for spec in load_modules_from_dir(root) if spec.is_predictor_callable]
-    if not specs:
+    pred_specs = [spec for spec in specs if spec.is_predictor_callable]
+    if not pred_specs:
         return None
 
     dest = Path(dest_dir)
@@ -1223,15 +1376,15 @@ def materialize_modules_from_dir(mod_root: Path, dest_dir: Path) -> Path | None:
 
     manifest = {
         "schema": MODULE_SCHEMA,
-        "modules": [spec.to_dict() for spec in specs],
+        "modules": [spec.to_dict() for spec in pred_specs],
     }
     (dest / "manifest.json").write_text(
         json.dumps(jsonable(manifest), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    (dest / "__init__.py").write_text(_render_package_init(specs), encoding="utf-8")
+    (dest / "__init__.py").write_text(_render_package_init(pred_specs), encoding="utf-8")
 
-    for spec in specs:
+    for spec in pred_specs:
         sub = dest / spec.id
         copy_module_python_tree(spec.root, sub, include_tests=False)
         sub_init = sub / "__init__.py"
@@ -1260,10 +1413,548 @@ def materialize_modules_from_dir(mod_root: Path, dest_dir: Path) -> Path | None:
     return dest
 
 
+def materialize_modules_from_dir(mod_root: Path, dest_dir: Path) -> Path | None:
+    """Materialize predictor/shared modules from a ``modules/`` directory into ``dest_dir`` (``harness_modules/``).
+
+    Returns ``None`` without creating ``dest_dir`` when no ``predictor`` or ``shared`` modules exist.
+    """
+
+    root = Path(mod_root)
+    if not root.exists() or root.is_symlink() or not root.is_dir():
+        return None
+    specs = load_modules_from_dir(root)
+    return _materialize_module_specs(specs, dest_dir)
+
+
+def materialize_modules_from_dir_isolated(
+    mod_root: Path, dest_dir: Path
+) -> tuple[Path | None, list[str]]:
+    """Fault-isolated materialization of ``modules/`` into ``dest_dir``: returns ``(dest_or_none, errors)``.
+
+    Malformed/invalid sibling subdirectories record errors in ``errors`` while all valid predictor/shared
+    sibling modules are still materialized cleanly into ``dest_dir``.
+    """
+
+    root = Path(mod_root)
+    if not root.exists():
+        return None, []
+    if root.is_symlink() or not root.is_dir():
+        return None, [f"{root}: modules path must be a regular directory"]
+    specs, errors = load_modules_isolated_from_dir(root)
+    dest = _materialize_module_specs(specs, dest_dir)
+    return dest, errors
+
+
 def materialize_modules_package(harness_root: Path, dest_dir: Path) -> Path | None:
     """Materialize predictor/shared modules from ``<harness_root>/modules/`` into ``dest_dir``."""
 
     return materialize_modules_from_dir(modules_dir(harness_root), dest_dir)
+
+
+def materialize_modules_package_isolated(
+    harness_root: Path, dest_dir: Path
+) -> tuple[Path | None, list[str]]:
+    """Fault-isolated materialization of ``<harness_root>/modules/`` into ``dest_dir``."""
+
+    return materialize_modules_from_dir_isolated(modules_dir(harness_root), dest_dir)
+
+
+_PACKAGE_TOP_LEVEL_EXPORTS: frozenset[str] = frozenset({
+    "MODULE_IDS",
+    "get_module",
+    "invoke",
+    "list_modules",
+})
+_IGNORED_MODULE_ATTRS: frozenset[str] = frozenset({
+    "__all__",
+    "__doc__",
+    "__file__",
+    "__loader__",
+    "__name__",
+    "__package__",
+    "__path__",
+    "__spec__",
+})
+_BROAD_EXCEPT_NAMES: frozenset[str] = frozenset({
+    "Exception",
+    "BaseException",
+})
+
+
+def _extract_handler_exception_names(handler_type: ast.expr | None) -> list[str]:
+    if handler_type is None:
+        return ["bare except"]
+    if isinstance(handler_type, ast.Name):
+        return [handler_type.id]
+    if isinstance(handler_type, ast.Attribute):
+        return [handler_type.attr]
+    if isinstance(handler_type, ast.Tuple):
+        out: list[str] = []
+        for elt in handler_type.elts:
+            out.extend(_extract_handler_exception_names(elt))
+        return out
+    return []
+
+
+def _is_broad_except_handler(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    return any(nm in _BROAD_EXCEPT_NAMES for nm in _extract_handler_exception_names(handler.type))
+
+
+def check_predictor_module_imports(
+    program_dir: Path,
+    modules_root: Path | None = None,
+    *,
+    specs: Sequence[ModuleSpec] | None = None,
+    non_predictor_scopes: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """AST-verify ``harness_modules`` imports/attribute accesses in ``program_dir`` and detect broad ``except`` traps.
+
+    Catches stale/removed symbol names (``from harness_modules.<id> import <missing>`` or
+    ``harness_modules.<id>.<missing>``) even when wrapped inside ``try ... except Exception:`` blocks,
+    returning actionable ``missing_module_symbol`` diagnostics with exact missing symbol names and
+    available exports, plus explicit warnings for broad ``try ... except Exception:`` blocks swallowing
+    ``harness_modules`` imports.
+    """
+
+    root = Path(program_dir)
+    if root.is_symlink() or not root.is_dir():
+        return {
+            "problems": [],
+            "missing_symbols": [],
+            "broad_except_warnings": [],
+            "broad_except_hits": [],
+            "module_load_errors": [],
+        }
+
+    load_errors: list[str] = []
+    if specs is not None:
+        loaded_specs = tuple(specs)
+    elif modules_root is not None:
+        loaded_specs, load_errors = load_modules_isolated_from_dir(Path(modules_root))
+    else:
+        loaded_specs = ()
+
+    specs_by_id: dict[str, ModuleSpec] = {
+        s.id: s for s in loaded_specs if s.is_predictor_callable
+    }
+    non_pred: dict[str, str] = {
+        s.id: s.scope for s in loaded_specs if not s.is_predictor_callable
+    }
+    if non_predictor_scopes:
+        for k, v in non_predictor_scopes.items():
+            if k not in specs_by_id:
+                non_pred[str(k)] = str(v)
+
+    exports_cache: dict[tuple[str, str | None], set[str] | None] = {}
+
+    def _get_exports(mod_id: str, submod: str | None = None) -> set[str] | None:
+        key = (mod_id, submod)
+        if key not in exports_cache:
+            spec = specs_by_id.get(mod_id)
+            exports_cache[key] = module_exported_symbols(spec, submod) if spec is not None else None
+        return exports_cache[key]
+
+    problems: list[str] = []
+    missing_symbols: list[dict[str, Any]] = []
+    broad_except_warnings: list[str] = []
+    broad_except_hits: list[dict[str, Any]] = []
+    seen_problems: set[str] = set()
+    pkg = RUNTIME_MODULES_PACKAGE
+    avail_mod_ids = sorted(specs_by_id.keys())
+
+    for py_path in sorted(root.rglob("*.py")):
+        if py_path.is_symlink() or not py_path.is_file():
+            continue
+        rel_parts = py_path.relative_to(root).parts
+        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+            continue
+        if rel_parts and rel_parts[0] == pkg:
+            continue
+        rel_str = py_path.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(py_path.read_text(encoding="utf-8", errors="replace"), filename=py_path.name)
+        except (OSError, SyntaxError):
+            continue
+
+        # Identify which AST nodes sit inside a broad `try: ... except Exception:` block that imports harness_modules
+        broad_try_nodes: dict[int, dict[str, Any]] = {}
+        node_to_broad_try: dict[int, int] = {}
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            broad_handlers = [h for h in node.handlers if _is_broad_except_handler(h)]
+            if not broad_handlers:
+                continue
+            hm_imports: list[str] = []
+            body_nodes: list[ast.AST] = []
+            for stmt in node.body:
+                for sub in ast.walk(stmt):
+                    body_nodes.append(sub)
+                    if isinstance(sub, ast.Import):
+                        for alias in sub.names:
+                            if alias.name == pkg or alias.name.startswith(f"{pkg}."):
+                                hm_imports.append(f"import {alias.name}")
+                    elif isinstance(sub, ast.ImportFrom) and sub.module and (
+                        sub.module == pkg or sub.module.startswith(f"{pkg}.")
+                    ):
+                        syms_txt = ", ".join(a.name for a in sub.names[:6])
+                        hm_imports.append(f"from {sub.module} import {syms_txt}")
+            if hm_imports:
+                handler_names = sorted({
+                    nm for h in broad_handlers for nm in _extract_handler_exception_names(h.type)
+                })
+                tid = id(node)
+                broad_try_nodes[tid] = {
+                    "file": rel_str,
+                    "lineno": int(getattr(node, "lineno", 0) or 0),
+                    "handlers": handler_names,
+                    "imports": list(dict.fromkeys(hm_imports))[:6],
+                    "masked_missing_symbols": [],
+                }
+                for sub in body_nodes:
+                    node_to_broad_try.setdefault(id(sub), tid)
+
+        # Bind aliases for attribute-access validation:
+        # pkg_aliases: `import harness_modules as hm`
+        # mod_aliases: `import harness_modules.foo as foo` / `from harness_modules import foo as f` -> (mod_id, submod)
+        pkg_aliases: set[str] = set()
+        mod_aliases: dict[str, tuple[str, str | None]] = {}
+
+        def _record_missing(
+            *,
+            code: str,
+            lineno: int,
+            module_id: str,
+            submodule: str | None,
+            symbol: str,
+            available: Sequence[str],
+            node_id: int,
+            detail: str,
+            _rel_str: str = rel_str,
+            _node_to_bt: Mapping[int, int] = node_to_broad_try,
+            _bt_nodes: Mapping[int, dict[str, Any]] = broad_try_nodes,
+        ) -> None:
+            bt_id = _node_to_bt.get(node_id)
+            masked = bt_id is not None
+            mask_note = (
+                " [MASKED BY BROAD `try...except Exception:` — this ImportError/AttributeError would silently "
+                "nullify module callables to None instead of being a sandbox mount failure!]"
+                if masked
+                else ""
+            )
+            msg = f"{_rel_str}:{lineno}: {code}: {detail}{mask_note}"
+            rec = {
+                "code": code,
+                "file": _rel_str,
+                "lineno": lineno,
+                "module_id": module_id,
+                "submodule": submodule,
+                "symbol": symbol,
+                "available_exports": list(available)[:20],
+                "masked_by_broad_except": masked,
+                "message": msg,
+            }
+            missing_symbols.append(rec)
+            if masked and bt_id in _bt_nodes:
+                _bt_nodes[bt_id]["masked_missing_symbols"].append(
+                    f"{module_id}.{symbol}" if symbol else module_id
+                )
+            if msg not in seen_problems:
+                seen_problems.add(msg)
+                problems.append(msg)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == pkg:
+                        pkg_aliases.add(alias.asname or pkg)
+                    elif alias.name.startswith(f"{pkg}."):
+                        parts = alias.name.split(".")
+                        mod_id = parts[1] if len(parts) >= 2 else ""
+                        submod = ".".join(parts[2:]) if len(parts) >= 3 else None
+                        if mod_id in non_pred:
+                            _record_missing(
+                                code="missing_module_symbol",
+                                lineno=int(getattr(node, "lineno", 0) or 0),
+                                module_id=mod_id,
+                                submodule=submod,
+                                symbol="",
+                                available=avail_mod_ids,
+                                node_id=id(node),
+                                detail=(
+                                    f"module {mod_id!r} has scope={non_pred[mod_id]!r} and is not "
+                                    f"predictor-callable; available predictor modules: {avail_mod_ids}"
+                                ),
+                            )
+                        elif mod_id not in specs_by_id:
+                            _record_missing(
+                                code="missing_module_symbol",
+                                lineno=int(getattr(node, "lineno", 0) or 0),
+                                module_id=mod_id,
+                                submodule=submod,
+                                symbol="",
+                                available=avail_mod_ids,
+                                node_id=id(node),
+                                detail=(
+                                    f"unknown module {mod_id!r} in 'import {alias.name}'; "
+                                    f"available predictor modules: {avail_mod_ids}"
+                                ),
+                            )
+                        elif submod is not None and _get_exports(mod_id, submod) is None:
+                            top_exp = sorted(_get_exports(mod_id, None) or ())
+                            _record_missing(
+                                code="missing_module_symbol",
+                                lineno=int(getattr(node, "lineno", 0) or 0),
+                                module_id=mod_id,
+                                submodule=submod,
+                                symbol=submod,
+                                available=top_exp,
+                                node_id=id(node),
+                                detail=(
+                                    f"submodule {submod!r} does not exist under modules/{mod_id}/ "
+                                    f"(imported via 'import {alias.name}'); available exports: {top_exp}"
+                                ),
+                            )
+                        else:
+                            if alias.asname:
+                                mod_aliases[alias.asname] = (mod_id, submod)
+                            else:
+                                pkg_aliases.add(pkg)
+
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == pkg:
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        if alias.name in _PACKAGE_TOP_LEVEL_EXPORTS:
+                            continue
+                        if alias.name in specs_by_id:
+                            mod_aliases[alias.asname or alias.name] = (alias.name, None)
+                            continue
+                        if alias.name in non_pred:
+                            _record_missing(
+                                code="missing_module_symbol",
+                                lineno=int(getattr(node, "lineno", 0) or 0),
+                                module_id=alias.name,
+                                submodule=None,
+                                symbol=alias.name,
+                                available=[*sorted(_PACKAGE_TOP_LEVEL_EXPORTS), *avail_mod_ids],
+                                node_id=id(node),
+                                detail=(
+                                    f"module {alias.name!r} has scope={non_pred[alias.name]!r} and is not "
+                                    f"exported in {pkg}; available predictor modules: {avail_mod_ids}"
+                                ),
+                            )
+                        else:
+                            _record_missing(
+                                code="missing_module_symbol",
+                                lineno=int(getattr(node, "lineno", 0) or 0),
+                                module_id=alias.name,
+                                submodule=None,
+                                symbol=alias.name,
+                                available=[*sorted(_PACKAGE_TOP_LEVEL_EXPORTS), *avail_mod_ids],
+                                node_id=id(node),
+                                detail=(
+                                    f"symbol/module {alias.name!r} does not exist in {pkg} "
+                                    f"(imported via 'from {pkg} import {alias.name}'); "
+                                    f"available predictor modules: {avail_mod_ids}"
+                                ),
+                            )
+                elif node.module.startswith(f"{pkg}."):
+                    parts = node.module.split(".")
+                    mod_id = parts[1] if len(parts) >= 2 else ""
+                    submod = ".".join(parts[2:]) if len(parts) >= 3 else None
+                    if mod_id in non_pred:
+                        _record_missing(
+                            code="missing_module_symbol",
+                            lineno=int(getattr(node, "lineno", 0) or 0),
+                            module_id=mod_id,
+                            submodule=submod,
+                            symbol=",".join(a.name for a in node.names[:4]),
+                            available=avail_mod_ids,
+                            node_id=id(node),
+                            detail=(
+                                f"module {mod_id!r} has scope={non_pred[mod_id]!r} and is not "
+                                f"predictor-callable; available predictor modules: {avail_mod_ids}"
+                            ),
+                        )
+                        continue
+                    if mod_id not in specs_by_id:
+                        _record_missing(
+                            code="missing_module_symbol",
+                            lineno=int(getattr(node, "lineno", 0) or 0),
+                            module_id=mod_id,
+                            submodule=submod,
+                            symbol=",".join(a.name for a in node.names[:4]),
+                            available=avail_mod_ids,
+                            node_id=id(node),
+                            detail=(
+                                f"unknown module {mod_id!r} in 'from {node.module} import ...'; "
+                                f"available predictor modules: {avail_mod_ids}"
+                            ),
+                        )
+                        continue
+                    avail_set = _get_exports(mod_id, submod)
+                    if avail_set is None:
+                        top_exp = sorted(_get_exports(mod_id, None) or ())
+                        _record_missing(
+                            code="missing_module_symbol",
+                            lineno=int(getattr(node, "lineno", 0) or 0),
+                            module_id=mod_id,
+                            submodule=submod,
+                            symbol=str(submod or ""),
+                            available=top_exp,
+                            node_id=id(node),
+                            detail=(
+                                f"submodule {submod!r} does not exist under modules/{mod_id}/ "
+                                f"(imported via 'from {node.module} import ...'); "
+                                f"available exports: {top_exp}"
+                            ),
+                        )
+                        continue
+                    avail_sorted = sorted(avail_set)
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        if alias.name not in avail_set:
+                            spec_m = specs_by_id[mod_id]
+                            src_hint = (
+                                f"modules/{mod_id}/{submod.replace('.', '/')}.py"
+                                if submod
+                                else f"modules/{mod_id}/{spec_m.entrypoint_module}.py"
+                            )
+                            _record_missing(
+                                code="missing_module_symbol",
+                                lineno=int(getattr(node, "lineno", 0) or 0),
+                                module_id=mod_id,
+                                submodule=submod,
+                                symbol=alias.name,
+                                available=avail_sorted,
+                                node_id=id(node),
+                                detail=(
+                                    f"symbol {alias.name!r} is not exported by {src_hint} "
+                                    f"(imported via 'from {node.module} import {alias.name}'); "
+                                    f"available exports: {avail_sorted}"
+                                ),
+                            )
+                        else:
+                            # If importing a submodule (e.g. `from harness_modules.foo import impl as fi`),
+                            # track alias so `fi.missing_attr` is also verified!
+                            cand_sub = f"{submod}.{alias.name}" if submod else alias.name
+                            if _get_exports(mod_id, cand_sub) is not None:
+                                mod_aliases[alias.asname or alias.name] = (mod_id, cand_sub)
+
+        # Second pass: verify attribute accesses `harness_modules.<mod_id>.<attr>` and `<alias>.<attr>`
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute):
+                continue
+            attr = node.attr
+            if attr in _IGNORED_MODULE_ATTRS:
+                continue
+            # Pattern 1: `<mod_alias>.<attr>`
+            if isinstance(node.value, ast.Name) and node.value.id in mod_aliases:
+                mod_id, submod = mod_aliases[node.value.id]
+                avail_set = _get_exports(mod_id, submod)
+                if avail_set is not None and attr not in avail_set:
+                    avail_sorted = sorted(avail_set)
+                    target_disp = f"{pkg}.{mod_id}.{submod}" if submod else f"{pkg}.{mod_id}"
+                    _record_missing(
+                        code="missing_module_symbol",
+                        lineno=int(getattr(node, "lineno", 0) or 0),
+                        module_id=mod_id,
+                        submodule=submod,
+                        symbol=attr,
+                        available=avail_sorted,
+                        node_id=id(node),
+                        detail=(
+                            f"attribute {attr!r} does not exist on {target_disp} "
+                            f"(accessed via '{node.value.id}.{attr}'); "
+                            f"available exports: {avail_sorted}"
+                        ),
+                    )
+            # Pattern 2: `<pkg_alias>.<mod_id>.<attr>`
+            elif (
+                isinstance(node.value, ast.Attribute)
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id in pkg_aliases
+            ):
+                mod_id = node.value.attr
+                if mod_id in _PACKAGE_TOP_LEVEL_EXPORTS or mod_id in _IGNORED_MODULE_ATTRS:
+                    continue
+                if mod_id in specs_by_id:
+                    avail_set = _get_exports(mod_id, None)
+                    if avail_set is not None and attr not in avail_set:
+                        avail_sorted = sorted(avail_set)
+                        _record_missing(
+                            code="missing_module_symbol",
+                            lineno=int(getattr(node, "lineno", 0) or 0),
+                            module_id=mod_id,
+                            submodule=None,
+                            symbol=attr,
+                            available=avail_sorted,
+                            node_id=id(node),
+                            detail=(
+                                f"attribute {attr!r} does not exist on {pkg}.{mod_id} "
+                                f"(accessed via '{node.value.value.id}.{mod_id}.{attr}'); "
+                                f"available exports: {avail_sorted}"
+                            ),
+                        )
+                elif mod_id in non_pred:
+                    _record_missing(
+                        code="missing_module_symbol",
+                        lineno=int(getattr(node, "lineno", 0) or 0),
+                        module_id=mod_id,
+                        submodule=None,
+                        symbol=attr,
+                        available=avail_mod_ids,
+                        node_id=id(node),
+                        detail=(
+                            f"module {mod_id!r} has scope={non_pred[mod_id]!r} and is not "
+                            f"predictor-callable; available predictor modules: {avail_mod_ids}"
+                        ),
+                    )
+                else:
+                    _record_missing(
+                        code="missing_module_symbol",
+                        lineno=int(getattr(node, "lineno", 0) or 0),
+                        module_id=mod_id,
+                        submodule=None,
+                        symbol=attr,
+                        available=avail_mod_ids,
+                        node_id=id(node),
+                        detail=(
+                            f"unknown module {mod_id!r} accessed via "
+                            f"'{node.value.value.id}.{mod_id}.{attr}'; "
+                            f"available predictor modules: {avail_mod_ids}"
+                        ),
+                    )
+
+        for hit in broad_try_nodes.values():
+            broad_except_hits.append(hit)
+            h_txt = ", ".join(hit["handlers"])
+            imp_txt = "; ".join(hit["imports"][:3])
+            masked_txt = (
+                f"（已捕获被其掩盖的缺失符号：{', '.join(hit['masked_missing_symbols'][:4])}）"
+                if hit["masked_missing_symbols"]
+                else ""
+            )
+            broad_except_warnings.append(
+                f"⚠ {hit['file']}:{hit['lineno']}: 检测到宽泛 `try ... except {h_txt}:` 块包裹了 "
+                f"`{pkg}` 导入（{imp_txt}）{masked_txt}；宿主会自动为 predictor/shared 模块挂载 `{pkg}/`，"
+                "宽泛 except 会把缺失/改名符号引起的 ImportError/AttributeError 静默吞成 NoneType 报错"
+                "并诱发“沙箱未挂载 harness_modules”误诊。请移除宽泛 except 直接顶层导入。"
+            )
+
+    return {
+        "problems": problems,
+        "missing_symbols": missing_symbols,
+        "broad_except_warnings": broad_except_warnings,
+        "broad_except_hits": broad_except_hits,
+        "module_load_errors": load_errors,
+    }
 
 
 def _collect_str_bindings(tree: ast.AST) -> dict[str, set[str]]:
@@ -1424,10 +2115,7 @@ def module_summary_markdown(modules: Sequence[ModuleSpec]) -> str:
 def modules_metadata_dicts(harness_root: Path) -> list[dict[str, object]]:
     """Return JSON-serializable metadata dicts for all valid modules under ``harness_root``."""
 
-    try:
-        specs = load_modules(harness_root)
-    except (ConfigError, ValueError, OSError):
-        return []
+    specs, _errors = load_modules_isolated(harness_root)
     return [spec.to_dict() for spec in specs]
 
 
@@ -1683,13 +2371,19 @@ __all__ = [
     "ModuleAttribution",
     "ModuleContract",
     "ModuleSpec",
+    "check_predictor_module_imports",
     "copy_module_python_tree",
     "is_scaffold_boilerplate_impl",
     "load_module_spec",
     "load_modules",
     "load_modules_from_dir",
+    "load_modules_isolated",
+    "load_modules_isolated_from_dir",
     "materialize_modules_from_dir",
+    "materialize_modules_from_dir_isolated",
     "materialize_modules_package",
+    "materialize_modules_package_isolated",
+    "module_exported_symbols",
     "module_summary_markdown",
     "modules_dir",
     "modules_metadata_dicts",
