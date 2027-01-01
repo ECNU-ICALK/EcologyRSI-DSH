@@ -103,13 +103,25 @@ class Route:
     headers: dict[str, str] = field(default_factory=dict)  # sent upstream by the gateway, never to the sandbox
     problem: str = ""  # why the route cannot run, or ""
 
+    def effective_max_tokens(self, model: str) -> int:
+        """The ``maxTokens`` reservation used by real sessions for ``model`` on this route."""
+
+        entries = [
+            entry for entry in self.profile.get("models") or []
+            if isinstance(entry, dict) and entry.get("id") == model
+        ]
+        raw = entries[0].get("maxTokens") if entries else None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            return int(raw)
+        return DEFAULT_ROUTE_MAX_TOKENS
+
     def session_profile(self, model: str, effort: str, base_url: str, key_env: str) -> dict[str, Any]:
         """The route as one agent session sees it: only ``model``, through the gateway, with a session key."""
 
         entries = [entry for entry in self.profile.get("models") or [] if isinstance(entry, dict)
                    and entry.get("id") == model] or [{"id": model}]
         chosen = dict(entries[0])
-        chosen.setdefault("maxTokens", DEFAULT_ROUTE_MAX_TOKENS)
+        chosen.setdefault("maxTokens", self.effective_max_tokens(model))
         body = {key: value for key, value in self.profile.items() if key not in SESSION_FIELDS_DROPPED}
         body.update({"displayName": self.name, "api": self.api, "baseURL": base_url, "apiKeyEnv": key_env,
                      "models": [chosen]})
@@ -268,8 +280,19 @@ def check(ref: str) -> str:
 
 
 PROBE_REFUSED = (401, 403, 404)  # bad key, no access to the model, unknown model: no session could get a reply
-QUOTA_RECOVERY_CONTEXT_CHARS = 8_000  # realistic prompt size so recovery probes test real turn pre-auth balance
-QUOTA_RECOVERY_MAX_TOKENS = 256  # realistic output reservation so residual micro-balances cannot falsely pass
+QUOTA_RECOVERY_CONTEXT_CHARS = 16_000  # realistic first-turn prompt size so recovery probes test real pre-auth balance
+# match real session maxTokens reservation (DEFAULT_ROUTE_MAX_TOKENS=32,768) so residual micro-balances cannot pass
+QUOTA_RECOVERY_MAX_TOKENS = DEFAULT_ROUTE_MAX_TOKENS
+
+
+def quota_probe_max_tokens(ref: str) -> int:
+    """Return the route's real ``maxTokens`` reservation for quota recovery probes."""
+
+    try:
+        route, model = resolve(ref)
+    except ModelError:
+        return QUOTA_RECOVERY_MAX_TOKENS
+    return route.effective_max_tokens(model)
 
 _PERMANENT_QUOTA_CODES = frozenset({
     "quota_exceeded",
@@ -576,11 +599,15 @@ def answers(
     outage (wait for the service) from one failed session (retry it). Never raises.
     """
 
-    eff_context_chars = max(int(context_chars), QUOTA_RECOVERY_CONTEXT_CHARS) if quota_probe else int(context_chars)
-    eff_max_tokens = max(int(max_tokens), QUOTA_RECOVERY_MAX_TOKENS) if quota_probe else int(max_tokens)
     started = time.monotonic()
     try:
         route, model = resolve(ref)
+        eff_context_chars = (
+            max(int(context_chars), QUOTA_RECOVERY_CONTEXT_CHARS) if quota_probe else int(context_chars)
+        )
+        eff_max_tokens = (
+            max(int(max_tokens), route.effective_max_tokens(model)) if quota_probe else int(max_tokens)
+        )
         request, opener = _test_request(
             route, model, context_chars=eff_context_chars, max_tokens=eff_max_tokens
         )
@@ -645,6 +672,8 @@ def describe() -> dict[str, Any]:
     return {"routes": items, "dsh_default": default, "settings": str(settings_path()), "error": error}
 
 
-__all__ = ["DEEPSEEK", "DEEPSEEK_KEY", "DEEPSEEK_URL", "QUOTA_RECOVERY_CONTEXT_CHARS", "QUOTA_RECOVERY_MAX_TOKENS",
+__all__ = ["DEEPSEEK", "DEEPSEEK_KEY", "DEEPSEEK_URL", "DEFAULT_ROUTE_MAX_TOKENS",
+           "QUOTA_RECOVERY_CONTEXT_CHARS", "QUOTA_RECOVERY_MAX_TOKENS",
            "ModelError", "Route", "answers", "canonical", "check", "describe", "dsh_settings",
-           "is_quota_exhausted_error", "probe", "resolve", "routes", "settings_path", "split"]
+           "is_quota_exhausted_error", "probe", "quota_probe_max_tokens", "resolve", "routes",
+           "settings_path", "split"]

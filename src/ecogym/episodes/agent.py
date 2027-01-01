@@ -33,7 +33,7 @@ import subprocess
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,7 @@ ROUTE_KEY = "ECOGYM_ROUTE_API_KEY"  # the session's token for a provider route (
 # them afterwards
 OUTPUT_LIMIT = 8 << 20
 TAIL_BYTES = 64 << 10  # bytes read back from the end of the agent's stdout for its last reply
+STDERR_TAIL_LIMIT = 1024  # bounded scrubbed stderr tail captured onto Session on crash/error/timeout
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +145,7 @@ class Session:
     qualifying_output_tokens: int = 0  # completion tokens from qualifying streaming calls
     quota_exhausted: bool = False  # True once upstream billing/quota 429/402 was observed on this gateway
     quota_exhausted_error: str = ""  # diagnostic detail of permanent billing/quota exhaustion when observed
+    stderr_tail: str = ""  # bounded scrubbed tail of agent stderr on crash/error/non-zero exit
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -785,20 +787,95 @@ class AgentCrashed(RuntimeError):
 
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_BEARER_SECRET = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_PREFIX_SECRET = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{12,})")
+_KV_SECRET = re.compile(
+    r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|access[_-]?token|secret|password|passwd)[A-Za-z0-9_.-]*)"
+    r"(\s*[:=]\s*)(['\"]?)([^\s'\",;}{]{6,})\3"
+)
+
+
+def _scrub_stderr(
+    text: str,
+    *,
+    root: Path | None = None,
+    trajectory: Path | None = None,
+    redact_tokens: Sequence[str] = (),
+    limit: int = STDERR_TAIL_LIMIT,
+    collapse_whitespace: bool = False,
+) -> str:
+    """Scrub episode/host paths, UUIDs, pointer addresses, and credentials from stderr text."""
+
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    for tok in redact_tokens:
+        secret = str(tok or "").strip()
+        if len(secret) >= 6:
+            cleaned = cleaned.replace(secret, "<redacted>")
+    replacements: list[tuple[str, str]] = []
+    if root is not None:
+        for place in {str(root), str(root.resolve())}:
+            if place:
+                replacements.append((place, "<episode>"))
+    if trajectory is not None:
+        for place in {str(trajectory), str(trajectory.resolve())}:
+            if place:
+                replacements.append((place, "<trajectory>"))
+    with contextlib.suppress(OSError, RuntimeError):
+        home = str(Path.home())
+        if home and len(home) > 1:
+            replacements.append((home, "<home>"))
+    # Longest path first so nested episode/trajectory paths replace before parent home paths.
+    for src, dst in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
+        cleaned = cleaned.replace(src, dst)
+    cleaned = _BEARER_SECRET.sub(r"\1<redacted>", cleaned)
+    cleaned = _PREFIX_SECRET.sub("<redacted>", cleaned)
+    cleaned = _KV_SECRET.sub(r"\1\2\3<redacted>\3", cleaned)
+    cleaned = _UUID.sub("<id>", _ADDRESS.sub("0x…", cleaned))
+    if collapse_whitespace:
+        return " ".join(cleaned.split())[: max(0, int(limit))]
+    lines = [line.rstrip() for line in cleaned.splitlines() if line.strip()]
+    joined = "\n".join(lines).strip()
+    if limit > 0 and len(joined) > limit:
+        return joined[-limit:].lstrip()
+    return joined
+
+
+def _read_stderr_tail(
+    stderr: Path,
+    *,
+    root: Path | None = None,
+    trajectory: Path | None = None,
+    redact_tokens: Sequence[str] = (),
+    max_bytes: int = 8192,
+    limit: int = STDERR_TAIL_LIMIT,
+) -> str:
+    """Read and scrub the bounded tail of ``stderr`` for crash diagnostics."""
+
+    raw = _tail(stderr, start=0, limit=max_bytes)
+    if not raw:
+        return ""
+    return _scrub_stderr(
+        raw,
+        root=root,
+        trajectory=trajectory,
+        redact_tokens=redact_tokens,
+        limit=limit,
+        collapse_whitespace=False,
+    )
 
 
 def _crash_message(exit_code: int | None, killed: bool, stderr: Path, root: Path) -> str:
     """Why a session never reached the gateway, the same text for the same cause: the exit and the start of the
-    agent's stderr, without addresses, ids or the episode's own paths."""
+    agent's stderr, without addresses, ids, secrets or the episode's own paths."""
 
     try:
         with stderr.open("rb") as stream:
             head = stream.read(4096).decode("utf-8", "replace")
     except OSError:
         head = ""
-    for place in {str(root), str(root.resolve())}:
-        head = head.replace(place, "<episode>")
-    head = _UUID.sub("<id>", _ADDRESS.sub("0x…", " ".join(head.split())))[:300]
+    head = _scrub_stderr(head, root=root, limit=300, collapse_whitespace=True)
     how = "ran until its deadline" if killed else f"exited with code {exit_code}"
     return (f"the agent {how} before its first model call, so no provider was asked"
             + (f"; its stderr began: {head}" if head else ""))
@@ -1098,6 +1175,22 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         else "finished"
     )
     final_text = _tail(stdout_path)[-8000:]
+    capture_stderr = bool(
+        mid_session_crashed
+        or crashed
+        or (status in ("crashed", "error", "timeout", "infra_failed") and exit_code not in (0, None))
+        or (status != "interrupted" and exit_code not in (0, None))
+    )
+    stderr_tail = (
+        _read_stderr_tail(
+            stderr_path,
+            root=root,
+            trajectory=trajectory,
+            redact_tokens=(gateway.token,),
+        )
+        if capture_stderr
+        else ""
+    )
     session = Session(status=status, exit_code=exit_code, killed=killed, seconds=round(time.time() - started, 1),
                       tokens=gateway.tokens, metered_tokens=gateway.metered, llm_calls=gateway.calls,
                       answered_calls=gateway.answered,
@@ -1148,7 +1241,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       ),
                       qualifying_output_tokens=int(getattr(gateway, "qualifying_output_tokens", 0) or 0),
                       quota_exhausted=bool(getattr(gateway, "quota_exhausted", False)),
-                      quota_exhausted_error=str(getattr(gateway, "quota_exhausted_error", "") or ""))
+                      quota_exhausted_error=str(getattr(gateway, "quota_exhausted_error", "") or ""),
+                      stderr_tail=stderr_tail)
     if cancelled is not None:
         cancelled.session = session
         raise cancelled
@@ -1157,6 +1251,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     return session
 
 
-__all__ = ["DISABLE_WEB_SEARCH_ENV", "SEARCH_MODE_ENV", "SESSION_TELEMETRY_KEYS", "AgentCrashed", "AgentSpec",
-           "Cancelled", "Session", "dsh_patch", "dsh_version", "install_shims", "make_gateway",
+__all__ = ["DISABLE_WEB_SEARCH_ENV", "SEARCH_MODE_ENV", "SESSION_TELEMETRY_KEYS", "STDERR_TAIL_LIMIT",
+           "AgentCrashed", "AgentSpec",
+           "Cancelled", "Session", "_read_stderr_tail", "_scrub_stderr", "dsh_patch", "dsh_version",
+           "install_shims", "make_gateway",
            "resolve_search_mode", "run_agent", "session_env", "session_telemetry_dict", "web_search_disabled"]

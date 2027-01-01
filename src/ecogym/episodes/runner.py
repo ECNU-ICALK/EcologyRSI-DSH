@@ -73,6 +73,7 @@ from .agent import (
     AgentSpec,
     Cancelled,
     Session,
+    _read_stderr_tail,
     make_gateway,
     run_agent,
     session_telemetry_dict,
@@ -589,6 +590,32 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         and float(raw_ref_tps) > 0.0
         else None
     )
+    raw_recent_tps = gw_dict.get("recent_stream_tps")
+    if raw_recent_tps is None:
+        for src in (gateway, session):
+            if src is None:
+                continue
+            cand = getattr(src, "recent_stream_tps", None)
+            if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
+                raw_recent_tps = float(cand)
+                break
+    recent_stream_tps = (
+        round(float(raw_recent_tps), 2)
+        if isinstance(raw_recent_tps, (int, float))
+        and not isinstance(raw_recent_tps, bool)
+        and math.isfinite(float(raw_recent_tps))
+        and float(raw_recent_tps) > 0.0
+        else None
+    )
+    local_queue_timeouts = _int_metric("local_queue_timeouts")
+    local_queue_timeout_seconds = _float_metric("local_queue_timeout_seconds")
+    if local_queue_timeout_seconds <= 0.0 and gateway is not None:
+        lqt_fn = getattr(gateway, "local_queue_timeout_seconds", None)
+        if callable(lqt_fn):
+            with contextlib.suppress(Exception):
+                raw_lqt = float(lqt_fn())
+                if math.isfinite(raw_lqt) and raw_lqt > 0.0:
+                    local_queue_timeout_seconds = round(raw_lqt, 1)
     raw_sat = gw_dict.get("throttle_cap_saturated")
     if raw_sat is None:
         sat_fn = getattr(gateway, "throttle_cap_saturated", None) if gateway is not None else None
@@ -635,7 +662,10 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         "throttle_excess_seconds": throttle_excess,
         "throttle_compensated_seconds": throttle_comp,
         "throttle_cap_saturated": throttle_cap_saturated,
+        "local_queue_timeouts": local_queue_timeouts,
+        "local_queue_timeout_seconds": local_queue_timeout_seconds,
         **({"baseline_stream_tps": baseline_stream_tps} if baseline_stream_tps is not None else {}),
+        **({"recent_stream_tps": recent_stream_tps} if recent_stream_tps is not None else {}),
         **({"output_tokens": int(out_tokens)} if out_tokens is not None else {}),
         **({"streaming_tokens_per_sec": tok_per_sec} if tok_per_sec is not None else {}),
     }
@@ -734,6 +764,35 @@ def _accepted_submissions_count(tools: Any) -> int:
     )
 
 
+def _resolve_local_queue_timeout_seconds(session: Any, *, gateway: Any | None = None) -> float:
+    """Resolve awake seconds spent specifically in local limiter ``queue_timeout`` contention."""
+
+    if gateway is not None:
+        lqt_fn = getattr(gateway, "local_queue_timeout_seconds", None)
+        if callable(lqt_fn):
+            with contextlib.suppress(Exception):
+                raw_lqt = float(lqt_fn())
+                if math.isfinite(raw_lqt) and raw_lqt > 0.0:
+                    return raw_lqt
+    raw_sess_lqt = getattr(session, "local_queue_timeout_seconds", None)
+    if (
+        isinstance(raw_sess_lqt, (int, float))
+        and not isinstance(raw_sess_lqt, bool)
+        and math.isfinite(float(raw_sess_lqt))
+    ):
+        return max(0.0, float(raw_sess_lqt))
+    return 0.0
+
+
+def _provider_lost_seconds(session: Any, *, gateway: Any | None = None) -> float:
+    """Session lost_seconds excluding pure local limiter ``queue_timeout`` contention."""
+
+    stalled = max(0.0, float(getattr(session, "stalled_seconds", 0.0) or 0.0))
+    lost = max(stalled, float(getattr(session, "lost_seconds", 0.0) or 0.0))
+    local_q_timeout_s = _resolve_local_queue_timeout_seconds(session, gateway=gateway)
+    return max(stalled, lost - min(local_q_timeout_s, max(0.0, lost - stalled)))
+
+
 def _is_slow_stream_provider_starved(
     session: Any,
     tools: Any,
@@ -784,10 +843,7 @@ def _is_slow_stream_provider_starved(
 
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
     hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
-    lost = max(
-        float(getattr(session, "stalled_seconds", 0.0) or 0.0),
-        float(getattr(session, "lost_seconds", 0.0) or 0.0),
-    )
+    lost = _provider_lost_seconds(session, gateway=gateway)
     payload: dict[str, Any] = {
         **telem,
         "status": status_override if status_override is not None else getattr(session, "status", None),
@@ -884,10 +940,7 @@ def _is_combined_provider_starved(
 
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
     hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
-    lost = max(
-        float(getattr(session, "stalled_seconds", 0.0) or 0.0),
-        float(getattr(session, "lost_seconds", 0.0) or 0.0),
-    )
+    lost = _provider_lost_seconds(session, gateway=gateway)
     resolved_telem = telem if telem is not None else _gateway_telemetry(session, gateway)
     payload: dict[str, Any] = {
         **resolved_telem,
@@ -924,14 +977,14 @@ def _provider_starved(
 
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
     hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
-    lost = max(session.stalled_seconds, float(getattr(session, "lost_seconds", 0.0) or 0.0))
-    uncompensated = max(0.0, lost - hard_comp)
+    provider_lost = _provider_lost_seconds(session, gateway=gateway)
+    uncompensated = max(0.0, provider_lost - hard_comp)
     comp_note = f" ({hard_comp:.0f}s hard-stall compensated)" if hard_comp > 0 else ""
     if uncompensated > STALL_SHARE * budget:
-        if lost > session.stalled_seconds + 0.5:
+        if provider_lost > session.stalled_seconds + 0.5:
             queued = float(getattr(session, "queued_seconds", 0.0) or 0.0)
             return (f"provider stalls and upstream queueing kept the agent from working for "
-                    f"{lost:.0f} of its {budget:.0f} seconds "
+                    f"{provider_lost:.0f} of its {budget:.0f} seconds "
                     f"(stalled {session.stalled_seconds:.0f}s, queued {queued:.0f}s{comp_note})")
         return (f"failed model calls kept the agent from working for "
                 f"{session.stalled_seconds:.0f} of its {budget:.0f} seconds{comp_note}")
@@ -940,8 +993,8 @@ def _provider_starved(
             and tools.evaluations == 0 and len(tools.submissions) == 0
             and uncompensated >= ZERO_PROGRESS_STALL_SHARE * budget):
         ending = "to timeout" if session.status == "timeout" else f"to exit code {exit_code}"
-        if lost > session.stalled_seconds + 0.5:
-            return (f"provider stalls and upstream queueing ({lost:.0f} of {budget:.0f} seconds) "
+        if provider_lost > session.stalled_seconds + 0.5:
+            return (f"provider stalls and upstream queueing ({provider_lost:.0f} of {budget:.0f} seconds) "
                     f"starved the episode {ending} before any local evaluation or submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds) "
                 f"starved the episode {ending} before any local evaluation or submission")
@@ -974,10 +1027,10 @@ def _provider_starved(
         has_scored_passing = has_passing if session.status == "timeout" else (has_passing_sub or has_clean_kept_start)
     if (session.status == "timeout" and not has_passing
             and uncompensated >= NO_SUBMISSION_TIMEOUT_STALL_SHARE * budget
-            and lost >= NO_SUBMISSION_TIMEOUT_LOST_SHARE * budget):
-        if lost > session.stalled_seconds + 0.5:
+            and provider_lost >= NO_SUBMISSION_TIMEOUT_LOST_SHARE * budget):
+        if provider_lost > session.stalled_seconds + 0.5:
             queued = float(getattr(session, "queued_seconds", 0.0) or 0.0)
-            return (f"provider stalls and upstream queueing ({lost:.0f} of {budget:.0f} seconds; "
+            return (f"provider stalls and upstream queueing ({provider_lost:.0f} of {budget:.0f} seconds; "
                     f"stalled {session.stalled_seconds:.0f}s, queued {queued:.0f}s{comp_note}) "
                     "starved the episode to timeout without a passing submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds{comp_note}) "
@@ -988,12 +1041,15 @@ def _provider_starved(
         if uncompensated > NO_SUBMISSION_HARD_STALL_SHARE * budget:
             return (
                 f"uncompensated hard provider stalls ({uncompensated:.0f}s of {budget:.0f}s budget; "
-                f"lost {lost:.0f}s{comp_note}, status={session.status}) "
+                f"lost {provider_lost:.0f}s{comp_note}, status={session.status}) "
                 "crippled the episode without a passing submission"
             )
-        if failed_calls >= NO_SUBMISSION_OUTAGE_FAILED_CALLS and lost > NO_SUBMISSION_OUTAGE_LOST_SHARE * budget:
+        if (
+            failed_calls >= NO_SUBMISSION_OUTAGE_FAILED_CALLS
+            and provider_lost > NO_SUBMISSION_OUTAGE_LOST_SHARE * budget
+        ):
             return (
-                f"severe provider outage burst ({failed_calls} failed calls, {lost:.0f}s lost "
+                f"severe provider outage burst ({failed_calls} failed calls, {provider_lost:.0f}s lost "
                 f"of {budget:.0f}s budget, status={session.status}) "
                 "crippled the episode without a passing submission"
             )
@@ -1008,7 +1064,7 @@ def _provider_starved(
         ):
             return (
                 f"upstream transport/SSL outage crashed the episode ({failed_calls} failed calls, "
-                f"lost {lost:.0f}s, error={upstream_error[:160]}) without a passing submission"
+                f"lost {provider_lost:.0f}s, error={upstream_error[:160]}) without a passing submission"
             )
     slow_starved, telem = _is_slow_stream_provider_starved(
         session,
@@ -2305,6 +2361,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             if stalled_note is not None:
                 status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
             accepted_submissions = _accepted_submissions_count(tools)
+            local_q_timeout_s = max(0.0, float(gw_telem.get("local_queue_timeout_seconds") or 0.0))
+            provider_lost_s = max(
+                float(session.stalled_seconds),
+                lost_s - min(local_q_timeout_s, max(0.0, lost_s - float(session.stalled_seconds))),
+            )
+            sess_stderr_tail = str(getattr(session, "stderr_tail", "") or "")
             post_outcome_input: dict[str, Any] = {
                 **session.to_dict(),
                 **session_telemetry_dict(session),
@@ -2322,7 +2384,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "has_passing": has_valid_completion,
                 "kept_start": bool(tools.kept_start is not None and not has_passing_final),
                 "hard_stall_compensated_seconds": hard_comp_s,
-                "lost_seconds": lost_s,
+                "lost_seconds": provider_lost_s,
                 "budget_seconds": budget,
             }
             post_outcome = classify_episode_outcome(
@@ -2363,6 +2425,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "throttle_excess_seconds": gw_telem["throttle_excess_seconds"],
                 "throttle_compensated_seconds": gw_telem["throttle_compensated_seconds"],
                 "throttle_cap_saturated": gw_telem["throttle_cap_saturated"],
+                "local_queue_timeouts": gw_telem["local_queue_timeouts"],
+                "local_queue_timeout_seconds": gw_telem["local_queue_timeout_seconds"],
                 "budget_hints_emitted": gw_telem["budget_hints_emitted"],
                 "zero_eval_checkpoints_emitted": gw_telem["zero_eval_checkpoints_emitted"],
                 "token_budget_hints_emitted": gw_telem["token_budget_hints_emitted"],
@@ -2379,6 +2443,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     if "baseline_stream_tps" in gw_telem
                     else {}
                 ),
+                **(
+                    {"recent_stream_tps": gw_telem["recent_stream_tps"]}
+                    if "recent_stream_tps" in gw_telem
+                    else {}
+                ),
+                **({"stderr_tail": sess_stderr_tail} if sess_stderr_tail else {}),
                 **({"output_tokens": gw_telem["output_tokens"]} if "output_tokens" in gw_telem else {}),
                 **(
                     {"streaming_tokens_per_sec": gw_telem["streaming_tokens_per_sec"]}
@@ -2445,6 +2515,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "scored_start": False,
                     "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
                     "provider_starved": provider_starved_flag,
+                    "stderr_tail": sess_stderr_tail,
                     "model_tool_device_used": infra_dev,
                     "model_tool_devices_used": infra_devs,
                     **infra_mtool,
@@ -2532,6 +2603,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "scored_start": scored_start_flag,
                 "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
                 "provider_starved": provider_starved_flag,
+                "stderr_tail": sess_stderr_tail,
                 "model_tool_device_used": ep_dev_used,
                 "model_tool_devices_used": ep_devs_used,
                 **ep_mtool,
@@ -2554,10 +2626,19 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 }
                 err_accepted = _accepted_submissions_count(tools)
                 err_mtool = _episode_model_tool_telemetry(tools=tools, report=scored_report)
+                err_stderr_tail = str(getattr(err_session, "stderr_tail", "") or "")
+                if not err_stderr_tail and status == "error":
+                    err_stderr_tail = _read_stderr_tail(
+                        trajectory / "agent_stderr.txt",
+                        root=root,
+                        trajectory=trajectory,
+                        redact_tokens=(gateway.token,),
+                    )
                 record = {
                     **base_telem,
                     "status": status,
                     "error": f"{type(error).__name__}: {error}"[:2000],
+                    "stderr_tail": err_stderr_tail,
                     "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
                     "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
                     "submissions": len(tools.submissions),
@@ -2573,6 +2654,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                         "termination_reason": str(base_telem.get("termination_reason") or status),
                         "ratchet_upgrade_outcome": "skipped",
                         "accepted_submissions": err_accepted,
+                        **({"stderr_tail": err_stderr_tail} if err_stderr_tail else {}),
                         **err_telem,
                         **err_mtool,
                     },

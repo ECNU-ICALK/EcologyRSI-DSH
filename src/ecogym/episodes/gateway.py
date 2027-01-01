@@ -85,6 +85,8 @@ STREAM_TIMEOUT = 180.0  # idle silence between chunks once the upstream response
 CALL_TIMEOUT = 300.0
 STREAM_CALL_TIMEOUT = 1200.0
 MIN_STREAM_BYTES_PER_SEC = 16.0
+MIN_TRICKLE_SEMANTIC_EVENTS = 6  # semantic delta frames in trickle window proving live slow token flow
+MIN_TRICKLE_SEMANTIC_CHARS = 16  # semantic payload chars in trickle window proving live slow token flow
 SLOW_CALL_THRESHOLD_SECONDS = 90.0  # answered non-search LLM HTTP call wait classified as slow
 SLOW_TTFB_THRESHOLD_SECONDS = 60.0  # first-byte wait classified as slow even if body finishes quickly
 SLOW_CALL_BASELINE_SECONDS = 60.0  # normal reasoning call baseline subtracted for excess slow-wait accounting
@@ -135,6 +137,8 @@ WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final
 SSE_KEEPALIVE_INTERVAL = 30.0  # emit SSE comment keepalive during long upstream pauses to prevent client idle drops
 # > STREAM_TIMEOUT (180s) & < CALL_TIMEOUT (300s) so stalled upstream slots free before local queue timeout
 LOCAL_QUEUE_MAX_WAIT = 210.0
+# bounded upper ceiling when active calls on the upstream are sustained slow streams (e.g. 60-120s/call)
+LOCAL_QUEUE_SLOW_CALL_MAX_WAIT = 420.0
 DNS_RETRY_SLEEP = 0.25
 IDLE_CONNECTION_TTL = 55.0  # reuse keep-alive sockets safely below common 60 s upstream idle timeouts
 MAX_IDLE_PER_UPSTREAM = 8
@@ -652,6 +656,7 @@ class _UpstreamLimiter:
         self._slow_wait_events: collections.deque[tuple[float, float]] = collections.deque()
         self._slow_wait_window_seconds = UPSTREAM_SLOW_WAIT_WINDOW_SECONDS
         self._fast_call_streak = 0
+        self._recent_call_durations: collections.deque[float] = collections.deque(maxlen=24)
         self._aimd_429 = AimdConcurrencyController(
             max_concurrency=self.max_inflight,
             min_concurrency=self.rate_limit_min_inflight,
@@ -740,6 +745,28 @@ class _UpstreamLimiter:
         with self._lock:
             self._prune_slow_wait_locked(ts)
             return float(sum(val for _t, val in self._slow_wait_events))
+
+    def record_call_duration(self, duration_seconds: float) -> None:
+        """Record observed active upstream duration of an answered call for queue-wait sizing."""
+
+        val = float(duration_seconds)
+        if not math.isfinite(val) or val <= 0.0:
+            return
+        with self._lock:
+            self._recent_call_durations.append(val)
+
+    def recent_call_duration_p75(self) -> float | None:
+        """P75 active call duration once >=4 answered calls have been observed on this upstream."""
+
+        with self._lock:
+            if len(self._recent_call_durations) < 4:
+                return None
+            vals = list(self._recent_call_durations)
+        return _percentile(vals, 0.75)
+
+    def queued_waiters_count(self) -> int:
+        with self._lock:
+            return len(self._waiters)
 
     def _wake_head(self) -> None:
         if self._waiters:
@@ -946,17 +973,35 @@ _LIMITERS_LOCK = threading.Lock()
 _UPSTREAM_LIMITERS: dict[tuple[str, str, int, str], _UpstreamLimiter] = {}
 
 
-def _effective_queue_wait_timeout(gateway: Gateway) -> float:
+def _effective_queue_wait_timeout(
+    gateway: Gateway,
+    *,
+    limiter: _UpstreamLimiter | None = None,
+) -> float:
     """Resolve local limiter queue wait timeout so stalled upstream slots free before local queue timeout.
 
     Never clamps against ``gateway.call_timeout`` (the queue wait does not count against ``call_timeout``).
+    On sustained slow-streaming endpoints where active calls take >=45s, scales wait cleanly with
+    observed active call duration up to ``LOCAL_QUEUE_SLOW_CALL_MAX_WAIT`` to prevent synthetic local
+    queue 429 storms while keeping fast endpoints and small test timeouts unchanged.
     """
 
     if gateway.queue_wait_timeout is not None:
         return float(gateway.queue_wait_timeout)
     base_timeout = max(float(gateway.upstream_timeout), float(gateway.stream_timeout))
     margin = min(30.0, 0.2 * base_timeout)
-    return min(LOCAL_QUEUE_MAX_WAIT, base_timeout + margin)
+    base_wait = min(LOCAL_QUEUE_MAX_WAIT, base_timeout + margin)
+    if limiter is not None and base_timeout >= 30.0:
+        p75_dur = limiter.recent_call_duration_p75()
+        if p75_dur is not None and p75_dur >= 45.0:
+            eff_lim = max(1, limiter.effective_limit)
+            queue_depth = limiter.queued_waiters_count() + 1
+            waves = max(1, math.ceil(queue_depth / eff_lim))
+            scaled = p75_dur * min(waves + 0.5, 4.0)
+            stream_cap = float(getattr(gateway, "stream_call_timeout", STREAM_CALL_TIMEOUT) or STREAM_CALL_TIMEOUT)
+            cap = min(LOCAL_QUEUE_SLOW_CALL_MAX_WAIT, max(base_wait, 0.5 * stream_cap))
+            return max(base_wait, min(cap, scaled))
+    return base_wait
 
 
 def _limiter_for(pool_key: tuple[str, str, int, str]) -> _UpstreamLimiter:
@@ -1067,6 +1112,7 @@ class _ThroughputTracker:
         self._min_samples = max(1, int(min_samples))
         self._seen = 0
         self._high_water_tps: float | None = None
+        self._ewma_tps: float | None = None
         self._rng = random.Random(0x5EED_795)
         self._lock = threading.Lock()
 
@@ -1077,18 +1123,28 @@ class _ThroughputTracker:
         with self._lock:
             self._seen += 1
             self._recent.append(val)
+            self._ewma_tps = val if self._ewma_tps is None else (0.10 * val + 0.90 * self._ewma_tps)
             if len(self._reservoir) < self._reservoir_max:
                 self._reservoir.append(val)
             else:
                 slot = self._rng.randrange(self._seen)
                 if slot < self._reservoir_max:
                     self._reservoir[slot] = val
-            if len(self._recent) >= self._min_samples:
-                p75_recent = _percentile(list(self._recent), 0.75)
-                if p75_recent is not None and (
-                    self._high_water_tps is None or float(p75_recent) > self._high_water_tps
-                ):
-                    self._high_water_tps = float(p75_recent)
+            # Require a steady-state confirmation window (>=12 samples) and cap P75 by 1.35*P50
+            # so a brief early startup burst cannot permanently freeze high_water_tps above sustained speed.
+            confirm_min = max(self._min_samples, 12)
+            if len(self._recent) >= confirm_min:
+                recent_vals = list(self._recent)
+                p75_recent = _percentile(recent_vals, 0.75)
+                p50_recent = _percentile(recent_vals, 0.50)
+                if p75_recent is not None:
+                    confirmed = (
+                        min(float(p75_recent), float(p50_recent) * 1.35)
+                        if p50_recent is not None
+                        else float(p75_recent)
+                    )
+                    if self._high_water_tps is None or confirmed > self._high_water_tps:
+                        self._high_water_tps = confirmed
 
     @property
     def count(self) -> int:
@@ -1099,6 +1155,20 @@ class _ThroughputTracker:
     def high_water_tps(self) -> float | None:
         with self._lock:
             return self._high_water_tps
+
+    @property
+    def ewma_tps(self) -> float | None:
+        with self._lock:
+            return self._ewma_tps
+
+    def recent_tps(self, quantile: float = 0.50) -> float | None:
+        """Recency-aware streaming tok/s over the sliding window (default median)."""
+
+        with self._lock:
+            if len(self._recent) < self._min_samples:
+                return None
+            vals = list(self._recent)
+        return _percentile(vals, quantile)
 
     def reference_tps(self) -> float | None:
         override = _env_baseline_stream_tps()
@@ -1161,6 +1231,84 @@ class _SseProgressTracker:
     def __init__(self) -> None:
         self._buf = ""
         self._pending_data_counted = 0
+        self.semantic_events = 0
+        self.semantic_chars = 0
+        self.last_chunk_semantic_events = 0
+        self.last_chunk_semantic_chars = 0
+
+    @staticmethod
+    def _semantic_delta_of(payload: str) -> tuple[int, int]:
+        """Return ``(events, chars)`` of real semantic streaming deltas in an SSE ``data:`` payload.
+
+        Counts non-empty ``content``, ``reasoning_content``/``reasoning``/``reasoning_text``,
+        ``tool_calls``, ``function_call``, and Anthropic text/thinking/tool deltas; returns ``(0, 0)``
+        for keepalive pings, empty ``delta: {}``, role-only deltas, ``usage``-only frames, and ``[DONE]``.
+        """
+
+        if not payload or payload == "[DONE]":
+            return 0, 0
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            return 0, 0
+        if not isinstance(event, dict) or event.get("type") in ("ping", "keepalive"):
+            return 0, 0
+        chars = 0
+        choices = event.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                if isinstance(delta, dict):
+                    for key in ("content", *REASONING_FIELDS):
+                        val = delta.get(key)
+                        if isinstance(val, str) and val:
+                            chars += len(val)
+                    tcalls = delta.get("tool_calls")
+                    if isinstance(tcalls, list):
+                        for tc in tcalls:
+                            if not isinstance(tc, dict):
+                                continue
+                            fn = tc.get("function")
+                            if isinstance(fn, dict):
+                                for fkey in ("name", "arguments"):
+                                    fval = fn.get(fkey)
+                                    if isinstance(fval, str) and fval:
+                                        chars += len(fval)
+                            elif tc:
+                                chars += 1
+                    fnc = delta.get("function_call")
+                    if isinstance(fnc, dict):
+                        for fkey in ("name", "arguments"):
+                            fval = fnc.get(fkey)
+                            if isinstance(fval, str) and fval:
+                                chars += len(fval)
+                msg = choice.get("message")
+                if isinstance(msg, dict):
+                    for key in ("content", *REASONING_FIELDS):
+                        val = msg.get(key)
+                        if isinstance(val, str) and val:
+                            chars += len(val)
+                    if msg.get("tool_calls"):
+                        chars += max(1, len(msg["tool_calls"]) if isinstance(msg["tool_calls"], list) else 1)
+            return (1, chars) if chars > 0 else (0, 0)
+        # Anthropic / Responses structured deltas
+        anth_delta = event.get("delta")
+        if isinstance(anth_delta, dict):
+            for key in ("text", "thinking", "partial_json", "content"):
+                val = anth_delta.get(key)
+                if isinstance(val, str) and val:
+                    chars += len(val)
+        cblock = event.get("content_block")
+        if isinstance(cblock, dict):
+            if cblock.get("type") in ("tool_use", "server_tool_use"):
+                chars += max(1, len(str(cblock.get("name") or "")))
+            for key in ("text", "thinking"):
+                val = cblock.get(key)
+                if isinstance(val, str) and val:
+                    chars += len(val)
+        return (1, chars) if chars > 0 else (0, 0)
 
     @staticmethod
     def _data_line_is_substantive(payload: str) -> bool:
@@ -1212,6 +1360,8 @@ class _SseProgressTracker:
         text = chunk.decode("utf-8", "replace")
         self._buf += text
         added = 0
+        chunk_sem_events = 0
+        chunk_sem_chars = 0
         if "\n" in self._buf:
             lines = self._buf.split("\n")
             self._buf = lines.pop()
@@ -1229,6 +1379,9 @@ class _SseProgressTracker:
                             added += max(0, line_len - self._pending_data_counted)
                         else:
                             added += line_len
+                        sev, sch = self._semantic_delta_of(payload)
+                        chunk_sem_events += sev
+                        chunk_sem_chars += sch
                 elif not stripped.startswith(("event:", "id:", "retry:")):
                     added += len(line.encode("utf-8", "replace")) + 1
                 if idx == 0:
@@ -1240,6 +1393,10 @@ class _SseProgressTracker:
             if rem_bytes > self._pending_data_counted:
                 added += rem_bytes - self._pending_data_counted
                 self._pending_data_counted = rem_bytes
+        self.last_chunk_semantic_events = chunk_sem_events
+        self.last_chunk_semantic_chars = chunk_sem_chars
+        self.semantic_events += chunk_sem_events
+        self.semantic_chars += chunk_sem_chars
         return added
 
 
@@ -3368,6 +3525,8 @@ class Gateway:
         self.calls = 0
         self.answered = 0  # upstream replied 200 with a body
         self.failed = 0  # upstream error status, no response, or an empty 200 (a provider in trouble)
+        self.local_queue_timeouts = 0  # local upstream limiter queue timeouts (segregated from upstream failures)
+        self.last_local_queue_error = ""
         self.quota_exhausted = False  # True once an upstream billing/quota 429/402 was observed
         self.quota_exhausted_calls = 0
         self.quota_exhausted_error = ""
@@ -3437,6 +3596,8 @@ class Gateway:
         self._cutoff_stalled_spans: list[tuple[float, float]] = []
         # bounded awake intervals [start, end] spent waiting behind the local upstream concurrency limiter
         self._queued_spans: list[tuple[float, float]] = []
+        # bounded awake intervals [start, end] attributable specifically to local queue_timeout contention
+        self._local_queue_timeout_spans: list[tuple[float, float]] = []
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._log_stream: Any = None
@@ -3696,6 +3857,37 @@ class Gateway:
         ref = tracker.reference_tps()
         return round(ref, 2) if ref is not None else None
 
+    @property
+    def recent_stream_tps(self) -> float | None:
+        """Recency-aware median streaming tok/s on the active (pool_key, model) tracker."""
+
+        with self._lock:
+            key = self._last_throughput_key
+        candidates: list[tuple[tuple[str, str, int, str], str]] = []
+        if key is not None:
+            candidates.append(key)
+            canon_k = _canonical_throughput_model(key[1])
+            if canon_k and canon_k != key[1]:
+                candidates.append((key[0], canon_k))
+        else:
+            raw_hint = str(self.model_ref or "").strip().lower()
+            canon_hint = _canonical_throughput_model(raw_hint)
+            pool = self._default_pool_key()
+            if canon_hint:
+                candidates.append((pool, canon_hint))
+            if raw_hint and raw_hint != canon_hint:
+                candidates.append((pool, raw_hint))
+        tracker = None
+        with _THROUGHPUT_LOCK:
+            for cand in candidates:
+                tracker = _THROUGHPUT_TRACKERS.get(cand)
+                if tracker is not None:
+                    break
+        if tracker is None:
+            return None
+        recent = tracker.recent_tps()
+        return round(recent, 2) if recent is not None else None
+
     def _resolve_health_hook(self) -> Any | None:
         gate = getattr(self, "service_gate", None)
         if gate is not None:
@@ -3838,6 +4030,30 @@ class Gateway:
                 except TypeError:
                     confirm_fn(error)
 
+    def _report_outage_success(self) -> None:
+        hook = self._resolve_health_hook()
+        if hook is None:
+            return
+        rec_fn = getattr(hook, "record_success", None)
+        if callable(rec_fn):
+            with contextlib.suppress(Exception):
+                rec_fn()
+
+    def local_queue_timeout_seconds(self, until: float | None = None) -> float:
+        """Merged awake seconds attributable strictly to local limiter ``queue_timeout`` contention."""
+
+        with self._lock:
+            spans = list(getattr(self, "_local_queue_timeout_spans", ()))
+        if not spans:
+            return 0.0
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
+        for start, stop in spans:
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        return _merge_interval_seconds(intervals) if intervals else 0.0
+
     def outage_pause_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
         """Merged awake seconds this gateway spent cleanly paused while an outage gate was open."""
 
@@ -3875,7 +4091,9 @@ class Gateway:
         throttle_comp = self.throttle_compensated_seconds(now, include_ongoing=False)
         throttle_saturated = self.throttle_cap_saturated(now, include_ongoing=False)
         outage_paused = self.outage_pause_seconds(now, include_ongoing=False)
+        local_q_timeout_s = self.local_queue_timeout_seconds()
         ref_tps = self.baseline_stream_tps
+        recent_tps = self.recent_stream_tps
         with self._lock:
             rolling_fails = self._prune_rolling_hard_failures_locked(now)
             excess_slow = max(0.0, float(self.excess_slow_wait_seconds))
@@ -3888,6 +4106,8 @@ class Gateway:
                 "llm_calls": int(self.calls),
                 "answered_calls": int(self.answered),
                 "failed_calls": int(self.failed),
+                "local_queue_timeouts": int(self.local_queue_timeouts),
+                "local_queue_timeout_seconds": round(float(local_q_timeout_s), 1),
                 "quota_exhausted": bool(self.quota_exhausted),
                 "quota_exhausted_calls": int(self.quota_exhausted_calls),
                 "quota_exhausted_error": str(self.quota_exhausted_error or ""),
@@ -3921,6 +4141,7 @@ class Gateway:
                 "ttfb_excess_seconds": round(float(self.ttfb_excess_seconds), 1),
                 "stream_pause_seconds": round(float(self.stream_pause_seconds), 1),
                 "baseline_stream_tps": ref_tps,
+                **({"recent_stream_tps": recent_tps} if recent_tps is not None else {}),
                 "throttle_excess_seconds": round(throttle_excess, 1),
                 "throttle_compensated_seconds": round(float(throttle_comp), 1),
                 "throttle_cap_saturated": bool(throttle_saturated),
@@ -4395,6 +4616,8 @@ class Gateway:
         began = clock.now() if started is None else started
         slow_wait_for_limiter: tuple[tuple[str, str, int, str], float] | None = None
         fast_call_for_limiter: tuple[str, str, int, str] | None = None
+        duration_for_limiter: tuple[tuple[str, str, int, str], float] | None = None
+        report_health_success = False
         with self._lock:
             if self._sealed:  # the session's record and log are final: a straggler changes neither
                 self.late += 1
@@ -4485,6 +4708,12 @@ class Gateway:
                 )
                 if valid_reply:
                     self.answered += 1
+                    report_health_success = True
+                    if call_wait > 0.0:
+                        duration_for_limiter = (
+                            pool_key if pool_key is not None else self._default_pool_key(),
+                            call_wait,
+                        )
                     call_out_tokens = output_tokens_of(entry.get("usage"))
                     self.output_tokens += call_out_tokens
                     self._consecutive_hard_failures = 0
@@ -4632,15 +4861,17 @@ class Gateway:
                     # Isolated subagent SSE repetition abort: never pollutes main-agent failed/failing/stalled_seconds.
                     pass
                 elif entry.get("queue_timeout"):
-                    # Local limiter queue wait hit max_wait before deadline: retryable 429; count wait as queued_spans
-                    # so compensation and _provider_starved account for it without falsely flipping ``failing``.
-                    self.failed += 1
+                    # Local limiter queue contention hit max_wait before deadline: retryable synthetic 429.
+                    # Strictly segregated from upstream failed_calls / last_failure / outage counters while
+                    # still tracking queued_spans (for deadline relief) and _local_queue_timeout_spans.
+                    self.local_queue_timeouts += 1
                     waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
                     stop = ended if ended is not None else (began + waited)
                     if stop > began:
                         self._queued_spans.append((began, stop))
+                        self._local_queue_timeout_spans.append((began, stop))
                     detail = entry.get("error") or "local upstream queue busy"
-                    self.last_failure = f"429: {str(detail).strip()[:400]}"
+                    self.last_local_queue_error = f"429: {str(detail).strip()[:400]}"
                 elif entry.get("aborted_in_queue"):
                     # Session ended while this call waited behind the upstream concurrency limiter: count the exact
                     # bounded wait it actually spent as a teardown cutoff (lost, never compensated).
@@ -4725,6 +4956,13 @@ class Gateway:
             entry["metered_total"] = self.metered
         if not self.stall_aborted and self.failing:
             self._check_uncompensated_stall_abort(ended if ended is not None else clock.now())
+        if report_health_success:
+            self._report_outage_success()
+        if duration_for_limiter is not None:
+            with _LIMITERS_LOCK:
+                dur_lim = _UPSTREAM_LIMITERS.get(duration_for_limiter[0])
+            if dur_lim is not None:
+                dur_lim.record_call_duration(duration_for_limiter[1])
         if slow_wait_for_limiter is not None:
             with _LIMITERS_LOCK:
                 existing_lim = _UPSTREAM_LIMITERS.get(slow_wait_for_limiter[0])
@@ -5136,7 +5374,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     return True
                 return _client_disconnected(self.connection)
 
-            queue_max_wait = _effective_queue_wait_timeout(gateway)
+            queue_max_wait = _effective_queue_wait_timeout(gateway, limiter=limiter)
             max_retries = max(0, int(getattr(gateway, "upstream_retry_max_attempts", 0) or 0))
             retry_attempt = 0
             retry_statuses_seen: list[int] = []
@@ -5549,6 +5787,11 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 stream_bytes = 0
                 recent_window: collections.deque[tuple[float, int]] = collections.deque()
                 recent_bytes = 0
+                recent_semantic_window: collections.deque[tuple[float, int, int]] = collections.deque()
+                recent_semantic_events = 0
+                recent_semantic_chars = 0
+                last_semantic_at: float | None = None
+                last_pause_resume_at: float | None = None
                 trickle_window_seconds = 60.0
                 sent_tail = b""
                 skip_stream_read = False
@@ -5699,16 +5942,28 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             chunk_gap = now_mono - last_chunk_at
                             if chunk_gap > STREAM_PAUSE_THRESHOLD_SECONDS:
                                 stream_pause_total += chunk_gap - STREAM_PAUSE_THRESHOLD_SECONDS
+                                last_pause_resume_at = now_mono
                         stream_bytes += added_bytes
                         last_chunk_at = now_mono
                         if is_active_sse:
                             recent_window.append((now_mono, added_bytes))
                             recent_bytes += added_bytes
+                            if sse_progress is not None and sse_progress.last_chunk_semantic_events > 0:
+                                sem_ev = sse_progress.last_chunk_semantic_events
+                                sem_ch = sse_progress.last_chunk_semantic_chars
+                                last_semantic_at = now_mono
+                                recent_semantic_window.append((now_mono, sem_ev, sem_ch))
+                                recent_semantic_events += sem_ev
+                                recent_semantic_chars += sem_ch
                     if is_active_sse:
                         cutoff = now_mono - trickle_window_seconds
                         while recent_window and recent_window[0][0] < cutoff:
                             _ts, old_b = recent_window.popleft()
                             recent_bytes -= old_b
+                        while recent_semantic_window and recent_semantic_window[0][0] < cutoff:
+                            _sts, old_ev, old_ch = recent_semantic_window.popleft()
+                            recent_semantic_events -= old_ev
+                            recent_semantic_chars -= old_ch
                     if len(captured) < CAPTURE_LIMIT:
                         captured.extend(chunk[: CAPTURE_LIMIT - len(captured)])
                     if breaker is not None:
@@ -5786,18 +6041,40 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         if not is_active_sse:
                             raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
                         stream_elapsed = (now_mono - first_chunk_at) if first_chunk_at is not None else elapsed
-                        if stream_elapsed >= 10.0 and (stream_bytes / stream_elapsed) < MIN_STREAM_BYTES_PER_SEC:
+                        overall_bps = (stream_bytes / stream_elapsed) if stream_elapsed > 0.0 else 0.0
+                        recent_bps = recent_bytes / trickle_window_seconds
+                        live_semantic_flow = bool(
+                            last_semantic_at is not None
+                            and (now_mono - last_semantic_at) < 30.0
+                            and recent_semantic_events >= MIN_TRICKLE_SEMANTIC_EVENTS
+                            and recent_semantic_chars >= MIN_TRICKLE_SEMANTIC_CHARS
+                        )
+                        just_resumed_after_pause = bool(
+                            last_pause_resume_at is not None
+                            and (now_mono - last_pause_resume_at) < trickle_window_seconds
+                            and overall_bps >= MIN_STREAM_BYTES_PER_SEC
+                            and last_semantic_at is not None
+                            and (now_mono - last_semantic_at) < 30.0
+                        )
+                        if (
+                            stream_elapsed >= 10.0
+                            and overall_bps < MIN_STREAM_BYTES_PER_SEC
+                            and not live_semantic_flow
+                        ):
                             raise _StreamAbortedError(
                                 f"slow trickle stream ({stream_bytes}B in {stream_elapsed:.0f}s "
-                                f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s)"
+                                f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s, "
+                                f"semantic_events={sse_progress.semantic_events if sse_progress else 0})"
                             )
                         if (
                             stream_elapsed >= trickle_window_seconds
-                            and (recent_bytes / trickle_window_seconds) < MIN_STREAM_BYTES_PER_SEC
+                            and recent_bps < MIN_STREAM_BYTES_PER_SEC
+                            and not live_semantic_flow
+                            and not just_resumed_after_pause
                         ):
                             raise _StreamAbortedError(
                                 f"slow trickle stream ({recent_bytes}B in last {trickle_window_seconds:.0f}s "
-                                f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s)"
+                                f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s, semantic_events={recent_semantic_events})"
                             )
                     writing_downstream = True
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
@@ -5904,9 +6181,10 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "COMBINED_
            "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MAX_REMAINING_SHARE",
            "EARLY_PACING_MIN_CALLS", "HARD_STALL_COMPENSATION_MAX_SECONDS",
-           "LOCAL_QUEUE_MAX_WAIT", "MAX_CONSECUTIVE_STREAM_IDLE_TIMEOUTS",
+           "LOCAL_QUEUE_MAX_WAIT", "LOCAL_QUEUE_SLOW_CALL_MAX_WAIT", "MAX_CONSECUTIVE_STREAM_IDLE_TIMEOUTS",
            "MAX_SSE_DEGENERATE_RECOVERY_RETRIES",
-           "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
+           "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "MIN_TRICKLE_SEMANTIC_CHARS",
+           "MIN_TRICKLE_SEMANTIC_EVENTS", "OUTAGE_REPORT_COOLDOWN_SECONDS",
            "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
            "OVERLOAD_STATUSES", "POST_EVAL_SHELL_ABORT_TURNS", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
            "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
