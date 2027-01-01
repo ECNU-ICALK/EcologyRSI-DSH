@@ -130,13 +130,16 @@ _RELEASE_BANNER_SUMMARY = (
     "`ECOGYM_ACQUIRED_MODELS_DIR`，自愈旧版 0 字节回退存根），新增 `ecogym_train_sdk.find_acquired_model_dir` "
     "路径解析与自定义训练器灾难性极低分预警；"
     "短面板序列模型新增尺度不变严重 OOD 过拟合安全门控（`severe_ood_overfit_marginal_gain` 及 `pre_uq_sign_inversion` "
-    "前后端 `policy_contract`/`broker`/`evolver` 全链对齐）、内置序列训练器 OOD 自动在线适应评估以及隐藏集负增益家族转向引导；"
+    "前后端 `policy_contract`/`broker`/`evolver` 全链对齐）、内置序列训练器 OOD 自动在线适应评估以及"
+    "隐藏集负增益家族转向引导；"
     "进化与门控侧保护非在任 `beam_parent` 派生不覆盖积累的 `memory/lessons.md` 并拦截无故清空经验库、"
     "豁免核心因果不变性标签（`control_monotonicity` 等）被错误 `REFUTE` 为 `overfit_trap`、"
     "按 `model_tools.json` 多模型槽位缩放重复 IPC 提醒阈值、在 `_HOOK_RUNNER` 彻底隔离用户 `audit()` 的 `stdout` 输出、"
     "修复扁平变体误将 `modules/*/contract_test.py` 判为临时脚本、"
-    "统一 `evolver`/`gates`/`suite`/`loop` 的 `pareto_modularize` 跨层谓词（支持 `new_module_lines >= 100` 且精简 `>= 50` 行）并规范化 `scikit-learn` 别名、"
-    "收敛 `antipatch` `ast.For` 标签元组误报与 `>=95%/err_corr>=0.99` 极端克隆旁路，并在 `triage.md` 高亮正增益在任 VOI 探针修复。"
+    "统一 `evolver`/`gates`/`suite`/`loop` 的 `pareto_modularize` 跨层谓词"
+    "（支持 `new_module_lines >= 100` 且精简 `>= 50` 行）并规范化 `scikit-learn` 别名、"
+    "收敛 `antipatch` `ast.For` 标签元组误报与 `>=95%/err_corr>=0.99` 极端克隆旁路，"
+    "并在 `triage.md` 高亮正增益在任 VOI 探针修复。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -164,7 +167,8 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         ),
         evo_label_template=(
             "Colab CPU · {rel} ({sha}) 温室控制单域 Mode A 纯Harness自进化 "
-            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
+            "(并发{{ECOGYM_CONCURRENCY}} · 8训2留出 · 去官僚门控+无棘轮探针+SE校准内循环+"
+            "24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -179,7 +183,8 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         ),
         evo_label_template=(
             "Colab GPU · {rel} ({sha}) 温室控制单域 Mode B 自主建模自进化 "
-            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
+            "(并发{{ECOGYM_CONCURRENCY}} · 8训2留出 · Chronos预训练激活+保号融合+SE校准内循环+"
+            "24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -194,7 +199,8 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         ),
         evo_label_template=(
             "Colab CPU · {rel} ({sha}) NEON湖泊生态 Mode A 纯Harness自进化 "
-            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+完整气象+24h目标预算+自动续跑留出验证（可配置）)"
+            "(并发{{ECOGYM_CONCURRENCY}} · 8训2留出 · 去官僚门控+无棘轮探针+完整气象+"
+            "24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -209,7 +215,8 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         ),
         evo_label_template=(
             "Colab GPU · {rel} ({sha}) NEON湖泊生态 Mode B 自主建模自进化 "
-            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+完整气象+24h目标预算+自动续跑留出验证（可配置）)"
+            "(并发{{ECOGYM_CONCURRENCY}} · 8训2留出 · Chronos预训练激活+保号融合+完整气象+"
+            "24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -224,7 +231,8 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         ),
         evo_label_template=(
             "Colab CPU · {rel} ({sha}) 微宇宙控制世界模型@2 Mode A 纯Harness自进化 "
-            "(并发12 · 4训2留出物理孔隔离 · 去官僚门控+无棘轮探针+SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
+            "(并发{{ECOGYM_CONCURRENCY}} · 4训2留出物理孔隔离 · 去官僚门控+无棘轮探针+"
+            "SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -239,7 +247,7 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         ),
         evo_label_template=(
             "Colab GPU · {rel} ({sha}) 微宇宙控制世界模型@2 Mode B 自主建模自进化 "
-            "(并发8 · 4训2留出物理孔隔离 · Chronos预训练激活+保号融合+"
+            "(并发{{ECOGYM_CONCURRENCY}} · 4训2留出物理孔隔离 · Chronos预训练激活+保号融合+"
             "SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
@@ -470,7 +478,7 @@ def _specialize_variant_notebook(
     c4 = nb["cells"][4]
     c4_text = _cell_source_text(c4)
     evo_label = variant.evo_label_template.format(rel=release_upper, sha=git_sha)
-    target_entry = f'    ("{variant.suite_id}", "{evo_label}"),'
+    target_entry = f'    ("{variant.suite_id}", f"{evo_label}"),'
     new_c4, n_evos = TARGET_EVOS_RE.subn(rf"\g<1>{target_entry}\g<3>", c4_text, count=1)
     if n_evos != 1:
         raise ValueError(f"Failed to replace TARGET_EVOS in Cell 4 for {variant.slug}")
@@ -731,6 +739,34 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
         errors.append(
             f"{nb_path}:cell4: keepalive loop must check _needs_holdout_recovery with bounded retries/backoff"
         )
+    # V45 WS-3 lifecycle contracts: VM-aware 23h cap, keepalive service_down auto-resume, tunnel HTTP probe,
+    # startup HTTP error reporting + guaranteed INIT_SYNC, rollover deferral handling, and hardware-clamped labels.
+    for vm_var in ("ECOGYM_VM_BORN_TS", "ECOGYM_VM_HARD_CAP_HOURS", "ECOGYM_MIN_ROLLOVER_VM_HOURS"):
+        if vm_var not in c1_src or vm_var not in c3_src or vm_var not in c4_src:
+            errors.append(f"{nb_path}:cell1/3/4: missing VM lifecycle env contract {vm_var}")
+    if "_clamp_vm_deadline" not in c4_src or '"vm_born_ts"' not in c4_src or '"vm_hard_cap_hours"' not in c4_src:
+        errors.append(
+            f"{nb_path}:cell4: missing VM-aware deadline clamping (_clamp_vm_deadline / vm_born_ts / vm_hard_cap_hours)"
+        )
+    if (
+        "_needs_service_down_resume" not in c4_src
+        or "ECOGYM_SERVICE_DOWN_WAIT_HOURS" not in c4_src
+        or "/api/models/check" not in c4_src
+        or "KEEPALIVE_AUTO_RESUME" not in c4_src
+    ):
+        errors.append(
+            f"{nb_path}:cell4: missing LC-2 bounded keepalive auto-resume for service_down/quota_exhausted runs"
+        )
+    if "ROLLOVER_DEFERRED" not in c4_src or "insufficient_vm_lifetime" not in c4_src:
+        errors.append(f"{nb_path}:cell4: missing LC-3 rollover deferral handling (ROLLOVER_DEFERRED)")
+    if "_probe_tunnel_http_liveness" not in c3_src:
+        errors.append(f"{nb_path}:cell3: missing LC-6d live HTTP liveness probe in _ensure_web_and_tunnel")
+    if "_format_http_error" not in c4_src or "STARTUP_ERROR" not in c4_src:
+        errors.append(f"{nb_path}:cell4: missing LC-6d structured startup HTTP error handling + INIT_SYNC")
+    if "_eff_c1" not in c1_src or "mode_b_gpu_c8 " in c1_src:
+        errors.append(f"{nb_path}:cell1: .mount_check must record hardware-clamped effective concurrency (_eff_c1)")
+    if "_format_effective_evo_label" not in c4_src or "{ECOGYM_CONCURRENCY}" not in c4_src:
+        errors.append(f"{nb_path}:cell4: TARGET_EVOS label must reflect hardware-clamped ECOGYM_CONCURRENCY")
     for meta_key in ('"src_sha256"', '"git_commit"', '"gpu_name"', '"vram_gb"', '"cuda_sm"'):
         if meta_key not in c3_src:
             errors.append(f"{nb_path}:cell3: meta.json must record {meta_key} provenance")
@@ -797,9 +833,14 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
                 f"{nb_path}:cell4: Mode B must set model_pretrained_enabled=True, "
                 f"got {base_cfg.get('model_pretrained_enabled')!r}"
             )
-        if "ECOGYM_COLAB_L4_SAFE_CAP_HOURS" not in c4_src or "ECOGYM_COLAB_MAX_HOURS > 11.0" not in c4_src:
+        if (
+            "ECOGYM_COLAB_L4_SAFE_CAP_HOURS" not in c4_src
+            or "ECOGYM_COLAB_GPU_SAFE_CAP_HOURS" not in c4_src
+            or "ECOGYM_COLAB_MAX_HOURS > 11.0" not in c4_src
+        ):
             errors.append(
-                f"{nb_path}:cell4: Mode B must expose opt-in ECOGYM_COLAB_L4_SAFE_CAP_HOURS (default 0) "
+                f"{nb_path}:cell4: Mode B must expose opt-in ECOGYM_COLAB_GPU_SAFE_CAP_HOURS "
+                "(and legacy ECOGYM_COLAB_L4_SAFE_CAP_HOURS) for both L4 and T4 GPUs, "
                 "and print a clear Drive-sync + rollover note when ECOGYM_COLAB_MAX_HOURS > 11.0"
             )
         if "ECOGYM_COLAB_MAX_HOURS = 11.0" in c4_src:
@@ -808,11 +849,13 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
             )
         if "_recommend_mode_b_concurrency" not in c4_src or "legacy_fp16" not in c3_src or "legacy_fp16" not in c4_src:
             errors.append(
-                f"{nb_path}:cell3/4: Mode B must mirror hardware-aware CPU/RAM/GPU concurrency sizing (legacy_fp16 <= 4)"
+                f"{nb_path}:cell3/4: Mode B must mirror hardware-aware CPU/RAM/GPU concurrency sizing "
+                "(legacy_fp16 <= 4)"
             )
         if "/api/models/tools/release-idle" not in c4_src:
             errors.append(
-                f"{nb_path}:cell4: Mode B must release idle GPU worker models via /api/models/tools/release-idle on finish"
+                f"{nb_path}:cell4: Mode B must release idle GPU worker models via "
+                "/api/models/tools/release-idle on finish"
             )
     else:
         if base_cfg.get("model_pretrained_enabled") is not False:

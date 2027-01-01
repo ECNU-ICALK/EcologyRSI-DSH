@@ -83,6 +83,129 @@ def _calendar(times: Sequence[np.ndarray], task: TaskSpec) -> dict[str, int]:
     }
 
 
+def _evaluate_development_split(
+    ts: list[int],
+    fit_end: int,
+    train_end: int,
+    feedback_start: int,
+    task: TaskSpec,
+    block_rank: list[int] | None = None,
+) -> tuple[dict[str, tuple[int, int]] | None, dict[str, int] | None, str | None]:
+    """Validate one ``fit_end`` candidate strictly inside ``[0, train_end)``."""
+
+    protocol = task.protocol
+    a, b = 0, fit_end
+    cut = a + (b - a) * protocol.calibration_percent // 100
+    if not a < cut < b:
+        return None, None, "calibration range is too short to split"
+    uq_start = max(cut, bisect_left(ts, ts[cut - 1] + protocol.embargo))
+    if uq_start >= b:
+        return None, None, "calibration_uq is empty after the embargo"
+    selection_start = max(b, feedback_start, bisect_left(ts, ts[b - 1] + protocol.embargo))
+    if selection_start >= train_end:
+        return None, None, "model_selection is empty after the embargo"
+
+    reach = task.history_steps + task.max_horizon
+    fit_block_lo = min(cut, a + reach)
+    if block_rank is not None:
+        fit_blocks = (block_rank[cut - 1] - block_rank[fit_block_lo] + 1) if fit_block_lo < cut else 0
+        uq_blocks = (block_rank[b - 1] - block_rank[uq_start] + 1) if uq_start < b else 0
+    else:
+        block = task.block_steps
+        fit_blocks = len({ts[index] // block for index in range(fit_block_lo, cut)})
+        uq_blocks = len({ts[index] // block for index in range(uq_start, b)})
+
+    evidence = {
+        "fit_origins": max(0, (cut - a) - reach + 1),
+        "fit_blocks": fit_blocks,
+        "uq_rows": b - uq_start,
+        "uq_blocks": uq_blocks,
+    }
+    if evidence["fit_origins"] < protocol.min_fit_origins or evidence["fit_blocks"] < protocol.min_fit_blocks:
+        return None, evidence, f"calibration_fit evidence is insufficient: {evidence}"
+    if evidence["uq_rows"] < protocol.min_uq_rows or evidence["uq_blocks"] < protocol.min_uq_blocks:
+        return None, evidence, f"calibration_uq evidence is insufficient: {evidence}"
+
+    ranges = {
+        "calibration_fit": (a, cut),
+        "calibration_uq": (uq_start, b),
+        "model_selection": (selection_start, train_end),
+    }
+    return ranges, evidence, None
+
+
+def _select_local_fit_end(
+    ts: list[int],
+    global_fit_end: int,
+    train_end: int,
+    task: TaskSpec,
+) -> tuple[dict[str, tuple[int, int]], dict[str, int]] | None:
+    """Find an episode-local ``fit_end`` strictly inside ``(global_fit_end, train_end)`` for staggered or
+    early-sparse episodes while keeping ``calendar['train']``, ``validation``, and ``final_test`` locked.
+
+    Every candidate preserves ``embargo``, ``feedback_gap``, calibration evidence minimums, and a viable
+    non-empty ``model_selection`` slice strictly before ``train_end``.
+    """
+
+    lo = max(1, global_fit_end + 1)
+    hi = train_end - 1
+    if lo > hi:
+        return None
+
+    protocol = task.protocol
+    block = task.block_steps
+    reach = task.history_steps + task.max_horizon
+    min_sel_rows = max(reach, protocol.min_uq_rows)
+    min_sel_blocks = protocol.min_uq_blocks
+
+    # ``ts`` is strictly increasing, so ``ts[i] // block`` is monotonically non-decreasing:
+    # unique block counts on any contiguous slice [i, j) take O(1) via prefix ranks.
+    block_rank = [0] * train_end
+    for idx in range(1, train_end):
+        block_rank[idx] = block_rank[idx - 1] + (1 if (ts[idx] // block) != (ts[idx - 1] // block) else 0)
+
+    def _try_candidate(b: int) -> tuple[dict[str, tuple[int, int]] | None, dict[str, int] | None, str]:
+        local_fit_time = ts[b - 1] + 1
+        local_feedback_start = min(bisect_left(ts, local_fit_time + protocol.feedback_gap), train_end)
+        dev_ranges, ev, err = _evaluate_development_split(
+            ts, b, train_end, local_feedback_start, task, block_rank=block_rank
+        )
+        if dev_ranges is None or ev is None:
+            if err == "model_selection is empty after the embargo":
+                return None, None, "selection_short"
+            return None, None, "calibration_short"
+        sel_start, sel_end = dev_ranges["model_selection"]
+        sel_rows = sel_end - sel_start
+        sel_blocks = (block_rank[sel_end - 1] - block_rank[sel_start] + 1) if sel_start < sel_end else 0
+        if sel_rows < min_sel_rows or sel_blocks < min_sel_blocks:
+            return None, None, "selection_short"
+        return dev_ranges, ev, "ok"
+
+    fit_share = max(0.0, min(1.0, 1.0 - protocol.feedback_fraction))
+    prop_b = max(lo, min(hi, round(train_end * fit_share)))
+
+    dev_ranges, ev, status = _try_candidate(prop_b)
+    if status == "ok" and dev_ranges is not None and ev is not None:
+        return dev_ranges, ev
+
+    if status == "calibration_short":
+        for cand_b in range(prop_b + 1, hi + 1):
+            if train_end - cand_b < min_sel_rows:
+                break
+            c_ranges, c_ev, c_status = _try_candidate(cand_b)
+            if c_status == "ok" and c_ranges is not None and c_ev is not None:
+                return c_ranges, c_ev
+    else:
+        for cand_b in range(prop_b - 1, lo - 1, -1):
+            cand_cut = (cand_b * protocol.calibration_percent) // 100
+            if (cand_cut - reach + 1) < protocol.min_fit_origins:
+                break
+            c_ranges, c_ev, c_status = _try_candidate(cand_b)
+            if c_status == "ok" and c_ranges is not None and c_ev is not None:
+                return c_ranges, c_ev
+    return None
+
+
 def _episode_ranges(
     ts: list[int], calendar: dict[str, int], task: TaskSpec
 ) -> tuple[dict[str, tuple[int, int]], dict[str, int]]:
@@ -92,40 +215,27 @@ def _episode_ranges(
     n = len(ts)
     train_end = bisect_left(ts, calendar["train"])
     development_end = bisect_left(ts, calendar["development"])
-    fit_end = max(0, min(bisect_left(ts, calendar["fit"]), train_end))
-    feedback = (min(bisect_left(ts, calendar["fit"] + protocol.feedback_gap), train_end), train_end)
+    global_fit_end = max(0, min(bisect_left(ts, calendar["fit"]), train_end))
+    global_feedback_start = min(bisect_left(ts, calendar["fit"] + protocol.feedback_gap), train_end)
     development = (min(bisect_left(ts, calendar["train"] + protocol.embargo), development_end), development_end)
     final = (min(bisect_left(ts, calendar["development"] + protocol.embargo), n), n)
-    a, b = 0, fit_end
-    cut = a + (b - a) * protocol.calibration_percent // 100
-    if not a < cut < b:
-        raise ProtocolError("calibration range is too short to split")
-    uq_start = max(cut, bisect_left(ts, ts[cut - 1] + protocol.embargo))
-    if uq_start >= b:
-        raise ProtocolError("calibration_uq is empty after the embargo")
-    selection_start = max(b, feedback[0], bisect_left(ts, ts[b - 1] + protocol.embargo))
-    if selection_start >= feedback[1]:
-        raise ProtocolError("model_selection is empty after the embargo")
-    ranges = {
-        "calibration_fit": (a, cut),
-        "calibration_uq": (uq_start, b),
-        "model_selection": (selection_start, feedback[1]),
-        "validation": development,
-        "final_test": final,
-    }
-    block = task.block_steps
-    reach = task.history_steps + task.max_horizon
-    evidence = {
-        "fit_origins": max(0, (cut - a) - reach + 1),
-        "fit_blocks": len({ts[index] // block for index in range(min(cut, a + reach), cut)}),
-        "uq_rows": b - uq_start,
-        "uq_blocks": len({ts[index] // block for index in range(uq_start, b)}),
-    }
-    if evidence["fit_origins"] < protocol.min_fit_origins or evidence["fit_blocks"] < protocol.min_fit_blocks:
-        raise ProtocolError(f"calibration_fit evidence is insufficient: {evidence}")
-    if evidence["uq_rows"] < protocol.min_uq_rows or evidence["uq_blocks"] < protocol.min_uq_blocks:
-        raise ProtocolError(f"calibration_uq evidence is insufficient: {evidence}")
-    return ranges, evidence
+
+    dev_ranges, evidence, err = _evaluate_development_split(
+        ts, global_fit_end, train_end, global_feedback_start, task
+    )
+    if dev_ranges is not None and evidence is not None:
+        return {**dev_ranges, "validation": development, "final_test": final}, evidence
+
+    fit_share = max(0.0, min(1.0, 1.0 - protocol.feedback_fraction))
+    staggered_start = n > 0 and ts[0] > calendar["start"]
+    sparse_early_coverage = train_end > 0 and global_fit_end < int(train_end * fit_share * 0.9)
+    if train_end > global_fit_end and (staggered_start or sparse_early_coverage):
+        rescued = _select_local_fit_end(ts, global_fit_end, train_end, task)
+        if rescued is not None:
+            local_ranges, local_evidence = rescued
+            return {**local_ranges, "validation": development, "final_test": final}, local_evidence
+
+    raise ProtocolError(err or "calibration evidence is insufficient")
 
 
 def _recompute_calibration_evidence(
