@@ -64,6 +64,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import UTC, datetime
@@ -2388,7 +2389,11 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 entry = best_scored_entry if best_scored_entry is not None else _quota_aborted_entry(task.id, rep_idx)
                 break
             except ServiceDown as sd_error:
-                _trip_quota(str(sd_error))
+                is_sd_quota = bool(getattr(sd_error, "quota_exhausted", False)) or is_quota_exhausted_error(
+                    None, str(sd_error)
+                )
+                if is_sd_quota:
+                    _trip_quota(str(sd_error))
                 sd_entry = {
                     "episode": getattr(sd_error, "episode", None),
                     "task": task.id,
@@ -2400,7 +2405,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                     "predictions_digest": None,
                     "judge_protocol": None,
                     "reused": False,
-                    "quota_exhausted": True,
+                    **({"quota_exhausted": True} if is_sd_quota else {}),
                     **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
                 }
                 entry = best_scored_entry if best_scored_entry is not None else sd_entry
@@ -2475,7 +2480,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                         future.cancel()
                     try:
                         label, task_id, rep_idx, entry = future.result()
-                    except Cancelled:
+                    except (Cancelled, FutureCancelledError):
                         if user_cancel.is_set():
                             raise
                         label, _harness, task, rep_idx, _key = job

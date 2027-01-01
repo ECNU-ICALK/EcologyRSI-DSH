@@ -288,15 +288,6 @@ _PERMANENT_QUOTA_CODES = frozenset({
     "overdue_payment",
     "payment_required",
 })
-_TRANSIENT_RATE_LIMIT_CODES = frozenset({
-    "rate_limit_exceeded",
-    "rate_limited",
-    "too_many_requests",
-    "throttled",
-    "concurrency_limit_exceeded",
-    "rpm_limit",
-    "tpm_limit",
-})
 _PERMANENT_QUOTA_PHRASES = (
     "not enough ink-point balance",
     "ink-point balance",
@@ -385,11 +376,7 @@ def is_quota_exhausted_error(status: int | None = None, body_or_error: str | Non
     if codes & _PERMANENT_QUOTA_CODES:
         return True
     combined_msg = " ".join(msg_parts)
-    if any(phrase in combined_msg for phrase in _PERMANENT_QUOTA_PHRASES):
-        return True
-    if codes and codes <= _TRANSIENT_RATE_LIMIT_CODES:
-        return False
-    return False
+    return any(phrase in combined_msg for phrase in _PERMANENT_QUOTA_PHRASES)
 
 
 def _refused(code: int, detail: str) -> bool:

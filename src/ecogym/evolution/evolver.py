@@ -3057,9 +3057,6 @@ def _effective_template_digest(
     specs = _reachable_predictor_modules(template, specs)
     if not specs:
         return base_dig
-    specs = _reachable_predictor_modules(template, specs)
-    if not specs:
-        return base_dig
     sha = hashlib.sha256(b"ecogym.template-with-modules/1\n")
     sha.update(base_dig.encode("ascii"))
     for spec in sorted(specs, key=lambda s: s.id):

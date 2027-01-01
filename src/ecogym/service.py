@@ -101,6 +101,30 @@ def _parse_optional_env_float(name: str) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def _extract_vm_lifetime_overrides(body: Mapping[str, Any] | None) -> dict[str, float]:
+    """Extract validated explicit VM-lifetime override fields supplied in a request body."""
+
+    if not isinstance(body, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    if body.get("vm_born_ts") not in (None, ""):
+        born = _float(body["vm_born_ts"])
+        if born <= 0.0:
+            raise ValueError("vm_born_ts must be a positive Unix timestamp")
+        out["vm_born_ts"] = born
+    if body.get("vm_hard_cap_hours") not in (None, ""):
+        cap_h = _float(body["vm_hard_cap_hours"])
+        if cap_h < 0.0:
+            raise ValueError("vm_hard_cap_hours must be non-negative")
+        out["vm_hard_cap_hours"] = cap_h
+    if body.get("min_rollover_vm_hours") not in (None, ""):
+        min_h = _float(body["min_rollover_vm_hours"])
+        if min_h < 0.0:
+            raise ValueError("min_rollover_vm_hours must be non-negative")
+        out["min_rollover_vm_hours"] = min_h
+    return out
+
+
 def _resolve_vm_lifetime(
     body: Mapping[str, Any] | None = None,
     *,
@@ -982,6 +1006,7 @@ class Service:
         self._rollover_threads: set[threading.Thread] = set()  # in-flight post-finish rollover hooks
         self._rolling_over: dict[str, threading.Thread] = {}  # run_id -> active rollover handoff thread
         self._rollover_deferred: dict[str, dict[str, Any]] = {}  # run_id -> same-VM deferral metadata
+        self._vm_lifetime_overrides: dict[str, dict[str, float]] = {}  # run_id -> explicit request VM cap overrides
         self._model_checks: dict[str, tuple[float, dict[str, Any]]] = {}
         self._model_tool_checks: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._closing = threading.Event()  # set by close: background loops end
@@ -1267,9 +1292,10 @@ class Service:
             return None
         with self._state_lock:
             recorded = dict(self._rollover_deferred[run_id]) if run_id in self._rollover_deferred else None
+            vm_override = dict(self._vm_lifetime_overrides.get(run_id) or {})
         if recorded is not None:
             return recorded
-        vm_safe_deadline, _vm_born, min_vm_hours = _resolve_vm_lifetime()
+        vm_safe_deadline, _vm_born, min_vm_hours = _resolve_vm_lifetime(vm_override or None)
         if vm_safe_deadline is None:
             return None
         vm_remaining_s = vm_safe_deadline - time.time()
@@ -1516,6 +1542,7 @@ class Service:
             self._starting.add(start_token)
         try:
             try:
+                vm_override = _extract_vm_lifetime_overrides(body)
                 vm_safe_deadline, _vm_born, _min_vm_hours = _resolve_vm_lifetime(body)
                 values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
                           if body.get(key) not in (None, "")}
@@ -1609,6 +1636,9 @@ class Service:
                 if hasattr(evolution, "_hardware_concurrency_report"):
                     evolution._hardware_concurrency_report = dict(hw_conc_rec)
                 run_id = evolution.start(label=str(body.get("label", ""))[:200])
+                if vm_override:
+                    with self._state_lock:
+                        self._vm_lifetime_overrides[run_id] = dict(vm_override)
             except (KeyError, TypeError, ValueError, OSError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
             closing = False
@@ -1695,6 +1725,7 @@ class Service:
         holdout_verify_reserve_seconds: float | None = None
         auto_verify_on_finish: bool | None = None
         try:
+            vm_override = _extract_vm_lifetime_overrides(body)
             vm_safe_deadline, _vm_born, _min_vm_hours = _resolve_vm_lifetime(body)
             if body.get("concurrency") not in (None, ""):
                 concurrency = _int(body["concurrency"])
@@ -1732,6 +1763,11 @@ class Service:
             auto_verify_on_finish=auto_verify_on_finish,
             vm_safe_deadline=vm_safe_deadline,
         )
+        if vm_override:
+            with self._state_lock:
+                existing_ov = dict(self._vm_lifetime_overrides.get(run_id) or {})
+                existing_ov.update(vm_override)
+                self._vm_lifetime_overrides[run_id] = existing_ov
         applied = {
             key: value
             for key, value in (
@@ -2199,10 +2235,21 @@ class Service:
             )
             if int(plan["rollover_index"]) > eff_max_rollovers:
                 return None
+            with self._state_lock:
+                run_vm_ov = dict(self._vm_lifetime_overrides.get(run_id) or {})
+            eff_vm_born_ts = vm_born_ts if vm_born_ts is not None else run_vm_ov.get("vm_born_ts")
+            eff_vm_hard_cap_hours = (
+                vm_hard_cap_hours if vm_hard_cap_hours is not None else run_vm_ov.get("vm_hard_cap_hours")
+            )
+            eff_min_rollover_vm_hours = (
+                min_rollover_vm_hours
+                if min_rollover_vm_hours is not None
+                else run_vm_ov.get("min_rollover_vm_hours")
+            )
             vm_safe_deadline, _vm_born, eff_min_vm_hours = _resolve_vm_lifetime(
-                vm_born_ts=vm_born_ts,
-                vm_hard_cap_hours=vm_hard_cap_hours,
-                min_rollover_vm_hours=min_rollover_vm_hours,
+                vm_born_ts=eff_vm_born_ts,
+                vm_hard_cap_hours=eff_vm_hard_cap_hours,
+                min_rollover_vm_hours=eff_min_rollover_vm_hours,
             )
             if vm_safe_deadline is not None:
                 vm_remaining_s = vm_safe_deadline - time.time()
@@ -2348,6 +2395,12 @@ class Service:
                     hw_conc_rec.get("reason") or f"{orig_conc}->{child_body['concurrency']}",
                 )
 
+            if eff_vm_born_ts is not None:
+                child_body["vm_born_ts"] = eff_vm_born_ts
+            if eff_vm_hard_cap_hours is not None:
+                child_body["vm_hard_cap_hours"] = eff_vm_hard_cap_hours
+            if eff_min_rollover_vm_hours is not None:
+                child_body["min_rollover_vm_hours"] = eff_min_rollover_vm_hours
             started = self.start_evolution(child_body)
             child_run_id = str(started["run_id"])
             with self._state_lock:

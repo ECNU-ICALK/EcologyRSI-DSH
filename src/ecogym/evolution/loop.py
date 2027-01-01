@@ -4287,6 +4287,7 @@ def _detect_mass_provider_starvation(
     *,
     required_replicates: int,
     incumbent_pool: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    skip_candidate_tasks: Collection[tuple[str, str]] = (),
 ) -> tuple[bool, bool, str]:
     """Detect mid-round mass ``provider_starved`` / ``quota_exhausted`` failures that would poison comparisons.
 
@@ -4322,6 +4323,7 @@ def _detect_mass_provider_starvation(
                 has_missing_or_blocked = True
                 break
     else:
+        skip_set = {(str(cn), str(tid)) for cn, tid in skip_candidate_tasks}
         for cand in candidates:
             cname = str(cand.get("name") or "")
             if any(e.get("status") == "pruned" and e.get("candidate") == cname for e in entries):
@@ -4329,6 +4331,8 @@ def _detect_mass_provider_starvation(
             miss_n = 0
             under_n = 0
             for task in tasks:
+                if (cname, task.id) in skip_set:
+                    continue
                 own_ok = [
                     e for e in entries
                     if e.get("role") == "candidate" and e.get("candidate") == cname
@@ -11340,6 +11344,7 @@ class Evolution:
                 self.tasks,
                 [] if generation == 0 else eval_candidates_for_agent,
                 required_replicates=1 if fast_tracked else self.config.repeats,
+                skip_candidate_tasks=set(zvp_map) if zvp_map else (),
             )
             if starved_hit:
                 starve_gate = self._gate(self.config.model or incumbent.agent.model)
@@ -11357,6 +11362,7 @@ class Evolution:
                         self.tasks,
                         [] if generation == 0 else eval_candidates_for_agent,
                         required_replicates=1 if fast_tracked else self.config.repeats,
+                        skip_candidate_tasks=set(zvp_map) if zvp_map else (),
                     )
                 if starved_hit:
                     raise ServiceDown(

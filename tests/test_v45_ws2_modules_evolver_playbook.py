@@ -1124,6 +1124,28 @@ class TestWS2GraniteTsfmPreDownloadAbiPrecheck(unittest.TestCase):
             self.assertEqual(len(seen_cmds_2), 1)
             self.assertTrue(any("granite-tsfm>=0.3" in arg for arg in seen_cmds_2[0]), seen_cmds_2[0])
 
+    def test_p1_runner_and_contract_tests_isolate_malformed_sibling_module(self) -> None:
+        from ecogym.episodes.module_runner import run_module_contract_tests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h_root = _write_minimal_harness(Path(tmp) / "h_iso_run")
+            good_dir = _write_valid_module(h_root, "good_sibling")
+            # Remove good_sibling's contract_test.py so run_module_contract_tests must report BOTH
+            # the bad sibling manifest load error AND good_sibling's missing contract_test.py!
+            (good_dir / "contract_test.py").unlink(missing_ok=True)
+            (h_root / "modules" / "empty_broken_sibling").mkdir(parents=True, exist_ok=True)
+
+            # 1) runner.py isolated load path preserves good_sibling despite empty_broken_sibling
+            loaded_specs, errs = load_modules_isolated_from_dir(h_root / "modules")
+            self.assertEqual([s.id for s in loaded_specs], ["good_sibling"])
+            self.assertTrue(any("empty_broken_sibling" in e for e in errs), errs)
+
+            # 2) run_module_contract_tests reports BOTH broken manifest and valid sibling contract failure
+            fake_runtime = SimpleNamespace(python=Path(sys.executable))
+            failures = run_module_contract_tests(h_root, fake_runtime)
+            self.assertTrue(any("empty_broken_sibling" in f for f in failures), failures)
+            self.assertTrue(any("good_sibling" in f and "contract_test.py" in f for f in failures), failures)
+
 
 if __name__ == "__main__":
     unittest.main()

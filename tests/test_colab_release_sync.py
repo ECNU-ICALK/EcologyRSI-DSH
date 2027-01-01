@@ -500,6 +500,12 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
             folded = fold(evs)
             self.assertEqual(folded["rounds"][0]["wall_seconds"], 1825.5)
             self.assertTrue(folded["quota_exhausted"])
+            from ecogym.evolution.fold import summary as fold_summary
+
+            summ = fold_summary(folded)
+            self.assertEqual(summ.get("stop_reason"), "service_down")
+            self.assertEqual(summ.get("model"), "ink/m1")
+            self.assertEqual(summ.get("evolver_model"), "ink/m1")
 
             svc = Service(ledger_p)
             self.assertTrue(svc._view_is_quota_exhausted(folded))
@@ -649,15 +655,28 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
             ok_q, _ = ns["_probe_run_models_ready"]("s1", {"quota_exhausted": True, "model": "ink/m1"})
             self.assertFalse(ok_q)
 
-            # _needs_service_down_resume handles deadline_relay_checkpoint and skips rolling_over
+            # _needs_service_down_resume handles deadline_relay_checkpoint, ServiceDown, and rolling_over
             self.assertTrue(
                 ns["_needs_service_down_resume"]({"status": "stopped", "stop_reason": "deadline_relay_checkpoint"})
+            )
+            self.assertTrue(
+                ns["_needs_service_down_resume"]({"status": "failed", "error": "ServiceDown: 502 Bad Gateway"})
+            )
+            self.assertTrue(
+                ns["_is_quota_or_outage_error"]({"status": "failed", "error": "ServiceDown: 502 Bad Gateway"})
             )
             self.assertFalse(
                 ns["_needs_service_down_resume"](
                     {"status": "failed", "stop_reason": "service_down", "rolling_over": True}
                 )
             )
+
+        # 5) Mode B Cell 3 mirrors ECOGYM_COLAB_GPU_SAFE_CAP_HOURS / ECOGYM_COLAB_L4_SAFE_CAP_HOURS clamp
+        nb_b_obj = json.loads((REPO_ROOT / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
+        nb_b_c3 = "".join(nb_b_obj["cells"][3]["source"])
+        self.assertIn("ECOGYM_COLAB_GPU_SAFE_CAP_HOURS", nb_b_c3)
+        self.assertIn("ECOGYM_COLAB_L4_SAFE_CAP_HOURS", nb_b_c3)
+        self.assertIn("_vm_hard_cap_hours_str = str(_gpu_safe_cap_c3)", nb_b_c3)
 
     def test_live_repo_colab_templates_and_dist_release_pass_check(self) -> None:
         # Always validates live colab/ templates (AST, NEON overlay, V45 contracts, SHA parity vs deterministic src/)

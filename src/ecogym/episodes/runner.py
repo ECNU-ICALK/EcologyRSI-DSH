@@ -58,7 +58,11 @@ from typing import Any
 from .. import __version__
 from ..evaluation.harness import Bench
 from ..harness import EFFORTS, resolve
-from ..harness.modules import RUNTIME_MODULES_PACKAGE, scan_predictor_module_usage
+from ..harness.modules import (
+    RUNTIME_MODULES_PACKAGE,
+    load_modules_isolated_from_dir,
+    scan_predictor_module_usage,
+)
 from ..kernel import clock
 from ..kernel.canonical import digest
 from ..kernel.ledger import Ledger
@@ -1942,8 +1946,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         else None
     )
     harness_modules: tuple[Any, ...] = ()
-    with contextlib.suppress(ValueError, OSError):
-        harness_modules = getattr(harness, "modules", ()) or ()
+    if harness_modules_dir is not None:
+        harness_modules, _ = load_modules_isolated_from_dir(harness_modules_dir)
+    else:
+        with contextlib.suppress(ValueError, OSError):
+            harness_modules = getattr(harness, "modules", ()) or ()
     http_cancel = threading.Event()
     if cancel is not None and cancel.is_set():
         http_cancel.set()

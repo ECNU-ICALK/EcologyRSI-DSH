@@ -1506,6 +1506,202 @@ class TestLC6AndLC8StaleObservabilityUnblockAndRace(unittest.TestCase):
             finally:
                 svc.close(timeout=2.0)
 
+    def test_p0_verify_holdout_cancelled_queued_futures_and_non_quota_servicedown(self) -> None:
+        h0 = synthetic_task(id="syn.fc0@1", dataset="dh")
+        h1 = synthetic_task(id="syn.fc1@1", dataset="dh")
+        b0 = synthetic_bench(task=h0, frame=synthetic_frame(days=90, seed=41))
+        b1 = synthetic_bench(task=h1, frame=synthetic_frame(days=90, seed=42))
+        benches_map = {h0.id: b0, h1.id: b1}
+        suite = SimpleNamespace(
+            id="syn.ho_fc@1",
+            digest="sdig_fc",
+            train=(),
+            holdout=(h0.id, h1.id),
+            tasks=lambda kind="train": [h0, h1] if kind == "holdout" else [],
+            gates=SuiteGates(min_delta=0.005, confidence=0.95),
+        )
+        cfg = EvolveConfig(suite=suite.id, generations=1, minutes=5.0, repeats=3, retries=1, concurrency=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp = root / "ledger.sqlite3"
+            with Ledger(lp) as db:
+                db.append("evo:ho_fc", "evolve_started", {
+                    "seed": {"digest": "d_seed"},
+                    "suite": {"id": suite.id, "digest": suite.digest, "train": [], "holdout": [h0.id, h1.id]},
+                    "config": cfg.to_dict(),
+                })
+                db.append("evo:ho_fc", "evolve_finished", {"final": "d_fin"})
+
+            # 1) Multi-worker concurrency=2 with 12 jobs: first job succeeds, second trips quota,
+            #    remaining queued futures get future.cancel() == True (raising FutureCancelledError).
+            #    verify_holdout must catch FutureCancelledError cleanly & record holdout_verified!
+            first_done = threading.Event()
+            lock = threading.Lock()
+            started_n = 0
+
+            def _fake_ep_cancel(ep_cfg, ledger_path, *, bench=None, cancel=None, **_kw):
+                nonlocal started_n
+                with lock:
+                    started_n += 1
+                    idx = started_n
+                if idx == 1:
+                    ev = _make_eval(bench, 0.33)
+                    npz = root / "fc_ok.npz"
+                    save_predictions(npz, bench, ev)
+                    p_dig = file_digest(npz)
+                    first_done.set()
+                    return {
+                        "episode": "ep:fc_ok",
+                        "status": "finished",
+                        "score": 0.33,
+                        "predictions": str(npz),
+                        "scored": {
+                            "status": "ok",
+                            "score": 0.33,
+                            "predictions_digest": p_dig,
+                            "judge_protocol": JUDGE_PROTOCOL,
+                        },
+                    }
+                first_done.wait(timeout=5.0)
+                time.sleep(0.05)
+                return {
+                    "episode": f"ep:fc_q_{idx}",
+                    "status": "infra_failed",
+                    "score": None,
+                    "predictions": None,
+                    "quota_exhausted": True,
+                    "upstream_error": "429: Not enough Ink-Point balance (quota_exceeded)",
+                    "scored": {},
+                }
+
+            with (
+                patch.object(verify_mod, "suite_spec", return_value=suite),
+                patch.object(verify_mod, "holdout_leakage", return_value=[]),
+                patch.object(verify_mod, "_open", side_effect=lambda tid, bm: bm.setdefault(tid, benches_map[tid])),
+                patch.object(verify_mod, "run_episode", side_effect=_fake_ep_cancel),
+            ):
+                body = verify_mod.verify_holdout(lp, "evo:ho_fc", concurrency=2)
+
+            self.assertFalse(body["complete"])
+            self.assertTrue(body.get("quota_exhausted"))
+            self.assertEqual(body.get("aborted_reason"), "quota_exhausted")
+            self.assertLess(started_n, 12)
+            with Ledger(lp) as db:
+                hv_evs = db.events("evo:ho_fc", "holdout_verified")
+            self.assertEqual(len(hv_evs), 1)
+            self.assertTrue(hv_evs[0].body.get("quota_exhausted"))
+
+            # 2) Non-quota ServiceDown(quota_exhausted=False) must NOT stamp quota_exhausted=True
+            lp2 = root / "ledger2.sqlite3"
+            cfg2 = EvolveConfig(suite=suite.id, generations=1, minutes=5.0, repeats=1, retries=1, concurrency=1)
+            with Ledger(lp2) as db:
+                db.append("evo:ho_nq", "evolve_started", {
+                    "seed": {"digest": "d_seed"},
+                    "suite": {"id": suite.id, "digest": suite.digest, "train": [], "holdout": [h0.id, h1.id]},
+                    "config": cfg2.to_dict(),
+                })
+                db.append("evo:ho_nq", "evolve_finished", {"final": "d_fin"})
+
+            def _fake_ep_non_quota(ep_cfg, ledger_path, *, bench=None, cancel=None, **_kw):
+                raise ServiceDown("502 Bad Gateway upstream outage", outage=True, quota_exhausted=False)
+
+            with (
+                patch.object(verify_mod, "suite_spec", return_value=suite),
+                patch.object(verify_mod, "holdout_leakage", return_value=[]),
+                patch.object(verify_mod, "_open", side_effect=lambda tid, bm: bm.setdefault(tid, benches_map[tid])),
+                patch.object(verify_mod, "run_episode", side_effect=_fake_ep_non_quota),
+            ):
+                body2 = verify_mod.verify_holdout(lp2, "evo:ho_nq", concurrency=1)
+
+            self.assertFalse(body2["complete"])
+            self.assertFalse(bool(body2.get("quota_exhausted")))
+            self.assertNotEqual(body2.get("aborted_reason"), "quota_exhausted")
+
+    def test_p1_service_retains_vm_lifetime_overrides_on_background_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "ledger.sqlite3"
+            now = time.time()
+            # Host serve env has 23.0h cap, while request body passed GPU safe cap 11.0h on a 10h-old VM
+            vm_born = now - 10.0 * 3600.0
+            with patch.dict(
+                os.environ,
+                {
+                    "ECOGYM_VM_BORN_TS": f"{vm_born:.3f}",
+                    "ECOGYM_VM_HARD_CAP_HOURS": "23.0",
+                    "ECOGYM_MIN_ROLLOVER_VM_HOURS": "4.0",
+                },
+                clear=False,
+            ):
+                svc = Service(lp)
+                try:
+                    _seed_finished_rollover_run(lp, "evo:gpu_cap", holdout_verified=True)
+                    # Record explicit request-body override (as start_evolution / resume_evolution do)
+                    with svc._state_lock:
+                        svc._vm_lifetime_overrides["evo:gpu_cap"] = {
+                            "vm_born_ts": vm_born,
+                            "vm_hard_cap_hours": 11.0,
+                            "min_rollover_vm_hours": 4.0,
+                        }
+                    # Internal background _maybe_trigger_rollover(run_id) with NO kwargs must honor 11.0h cap
+                    # (1.0h left < 4.0h -> defer cleanly instead of using env's 23.0h = 13.0h left!)
+                    res = svc._maybe_trigger_rollover("evo:gpu_cap")
+                    self.assertIsNotNone(res)
+                    self.assertFalse(res["triggered"])
+                    self.assertTrue(res["deferred"])
+                    self.assertEqual(res["reason"], "insufficient_vm_lifetime")
+                    self.assertLess(float(res["vm_remaining_hours"]), 1.5)
+                    items = {i["run_id"]: i for i in svc.evolutions()}
+                    self.assertTrue(items["evo:gpu_cap"]["rollover_deferred"])
+                finally:
+                    svc.close(timeout=2.0)
+
+    def test_p1_detect_mass_provider_starvation_excludes_zvp_skip_candidate_tasks(self) -> None:
+        from ecogym.evolution.loop import _detect_mass_provider_starvation
+
+        tasks = [synthetic_task(id="syn:t0", dataset="d0"), synthetic_task(id="syn:t1", dataset="d0")]
+        # Candidate c1 ran cleanly on t0 and was intentionally ZVP-skipped on t1 (no episode for t1).
+        # Even if an unrelated candidate or stale retry had provider_starved entries, skipping (c1, t1)
+        # must NOT treat t1 as missing!
+        entries = [
+            {
+                "role": "incumbent", "task": "syn:t0", "status": "finished", "score": 0.25,
+                "predictions": "p0.npz", "score_status": "ok",
+            },
+            {
+                "role": "incumbent", "task": "syn:t1", "status": "finished", "score": 0.25,
+                "predictions": "p1.npz", "score_status": "ok",
+            },
+            {
+                "role": "candidate", "candidate": "c1", "task": "syn:t0", "status": "finished", "score": 0.28,
+                "predictions": "c1_0.npz", "score_status": "ok",
+            },
+            # Two extra provider_starved entries on a pruned candidate should not trigger when c1's non-ZVP tasks ok
+            {"role": "candidate", "candidate": "c2", "task": "syn:t0", "status": "pruned"},
+            {
+                "role": "candidate",
+                "candidate": "c2",
+                "task": "syn:t1",
+                "status": "infra_failed",
+                "provider_starved": True,
+                "upstream_error": "503 Service Unavailable",
+            },
+            {
+                "role": "candidate",
+                "candidate": "c2",
+                "task": "syn:t1",
+                "status": "infra_failed",
+                "provider_starved": True,
+                "upstream_error": "503 Service Unavailable",
+            },
+        ]
+        cands = [{"name": "c1"}, {"name": "c2"}]
+        hit_no_skip, _, _ = _detect_mass_provider_starvation(entries, tasks, cands, required_replicates=1)
+        self.assertTrue(hit_no_skip)
+        hit_with_skip, _, _ = _detect_mass_provider_starvation(
+            entries, tasks, cands, required_replicates=1, skip_candidate_tasks={("c1", "syn:t1")}
+        )
+        self.assertFalse(hit_with_skip)
+
 
 if __name__ == "__main__":
     unittest.main()

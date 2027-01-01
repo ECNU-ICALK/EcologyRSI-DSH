@@ -21,7 +21,7 @@ from ..harness.modules import (
     RUNTIME_MODULES_PACKAGE,
     ModuleSpec,
     copy_module_python_tree,
-    load_modules,
+    load_modules_isolated,
     load_modules_isolated_from_dir,
     materialize_modules_from_dir_isolated,
     materialize_modules_package_isolated,
@@ -1968,17 +1968,14 @@ def run_module_contract_tests(
 ) -> list[str]:
     """Run every module's ``contract_test.py`` inside ``confine_program()``; returns failure messages."""
 
-    try:
-        specs = load_modules(harness_root)
-    except (ValueError, OSError) as exc:
-        return [f"failed to load modules manifest: {exc}"]
+    specs, load_errors = load_modules_isolated(harness_root)
+    failures: list[str] = [f"failed to load modules manifest: {err}" for err in load_errors]
     if not specs:
-        return []
+        return failures
     if runtime is None or not getattr(runtime, "python", None):
-        return ["module contract tests unavailable: no sandbox runtime"]
+        return [*failures, "module contract tests unavailable: no sandbox runtime"]
 
     eff_timeout = max(0.5, float(timeout_seconds))
-    failures: list[str] = []
     mods_root = Path(harness_root) / "modules"
     for spec in specs:
         test_file = spec.root / "contract_test.py"

@@ -1044,6 +1044,9 @@ def summary(
             else view["config"].get("max_rollovers", 8)
         ),
         "rollover_child_run_id": view.get("rollover_child_run_id"),
+        "model": view["config"].get("model"),
+        "evolver_model": view["config"].get("evolver_model"),
+        **({"stop_reason": view.get("stop_reason")} if view.get("stop_reason") else {}),
         "error": summary_error,
         **({"verify_error_type": verify_error_type} if verify_error_type else {}),
         **boot_meta,
