@@ -2927,8 +2927,12 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                 view = fold(ledger.events(run_id))
                 if stage == "final_test":
                     validation = view["verification"]["sealed"].get("validation")
+                    val_used_mixed = bool(
+                        isinstance(validation, Mapping)
+                        and (validation.get("scope") == "mixed" or validation.get("mixed_scope"))
+                    )
                     ahead, missing = sealed_plan(
-                        ledger, view, suite, "validation", prefer_episodes_on_mixed=allow_mixed_scope
+                        ledger, view, suite, "validation", prefer_episodes_on_mixed=val_used_mixed
                     )
                     if (validation is None or validation.get("complete") is False or missing
                             or gaps(ledger, validation, ahead, protocol=expected_protocol)):

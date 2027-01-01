@@ -22,8 +22,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ecogym.cli import _format_split_means_line
-from ecogym.episodes.judge import JUDGE_PROTOCOL, _format_runner_error
+from ecogym.cli import _format_split_means_line, cmd_evolve_run
+from ecogym.episodes.judge import JUDGE_PROTOCOL, Limits, _format_runner_error
 from ecogym.episodes.tools import snapshot
 from ecogym.evolution import verify
 from ecogym.evolution.evolver import (
@@ -31,6 +31,7 @@ from ecogym.evolution.evolver import (
     ProbeGateVerdict,
     _effective_template_digest,
     _format_probe_gate_failure_rates,
+    _scan_py_harness_module_refs,
     _template_monolith_check,
     _template_user_python_modules,
     template_digest,
@@ -413,7 +414,7 @@ class TestV44LiveInteractiveFixes(unittest.TestCase):
                 tag="test",
                 smoke=None,
                 runtime=None,
-                limits=None,
+                limits=Limits(),
                 forbidden=(),
                 deadline=1e18,
                 usage=lambda: {},
@@ -555,6 +556,457 @@ class TestV44LiveInteractiveFixes(unittest.TestCase):
             (scr / "modules" / "inc_mod" / "impl.py").write_text("def run(x):\n    return 1234\n", encoding="utf-8")
             dig_dyn_2 = _effective_template_digest(scr / "template")
             self.assertNotEqual(dig_dyn_1, dig_dyn_2)
+
+    def test_scan_py_harness_module_refs_catches_rebound_and_escaped_dispatch(self) -> None:
+        known = {"mod_a", "mod_b"}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) Pure constant binding remains statically resolvable.
+            static_ok = root / "static_ok.py"
+            static_ok.write_text(
+                'import harness_modules\nMOD = "mod_a"\ndef f(x):\n    return harness_modules.invoke(MOD, x)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_scan_py_harness_module_refs(static_ok, known), ({"mod_a"}, False))
+
+            # 2) Non-constant reassignment invalidates static constant assumption.
+            rebound = root / "rebound.py"
+            rebound.write_text(
+                'import harness_modules\nm = "mod_a"\nm = pick_dynamic()\nharness_modules.invoke(m, 1)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_scan_py_harness_module_refs(rebound, known), (set(), True))
+
+            # 3) Function parameter shadowed by constant assignment in another function.
+            shadowed = root / "shadowed.py"
+            shadowed.write_text(
+                'import harness_modules\ndef other():\n    m = "mod_a"\n'
+                'def call(m, x):\n    return harness_modules.invoke(m, x)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_scan_py_harness_module_refs(shadowed, known), (set(), True))
+
+            # 4) Escaped attribute dispatch reference (`fn = harness_modules.invoke`).
+            attr_esc = root / "attr_esc.py"
+            attr_esc.write_text(
+                'import harness_modules\nfn = harness_modules.invoke\nfn("mod_b", 1)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_scan_py_harness_module_refs(attr_esc, known), (set(), True))
+
+            # 5) Escaped direct imported dispatch (`from harness_modules import invoke; fn = invoke`).
+            direct_esc = root / "direct_esc.py"
+            direct_esc.write_text(
+                'from harness_modules import invoke as inv\nfn = inv\nfn("mod_b", 1)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_scan_py_harness_module_refs(direct_esc, known), (set(), True))
+
+    def test_verify_sealed_final_test_respects_recorded_validation_scope_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            ledger_path = home / "ledger.sqlite3"
+
+            def _mk_harness(name: str, val: float) -> tuple[Harness, str]:
+                hdir = root / f"src-{name}"
+                (hdir / "template").mkdir(parents=True)
+                (hdir / "memory").mkdir(parents=True)
+                (hdir / "template" / "predictor.py").write_text(
+                    "class Predictor:\n"
+                    "    def __init__(self, s): self.s = s\n"
+                    "    def fit(self, h): pass\n"
+                    f"    def forecast(self, h): return "
+                    f"{{t: [{val}]*len(self.s['horizons']) for t in self.s['targets']}}\n",
+                    encoding="utf-8",
+                )
+                (hdir / "instructions.md").write_text("Follow.\n", encoding="utf-8")
+                (hdir / "memory" / "lessons.md").write_text("# Notes\n", encoding="utf-8")
+                (hdir / "harness.toml").write_text(
+                    f'name = "{name}"\nsummary = "{name}"\n\n[agent]\nmodel = "deepseek-v4-pro"\n',
+                    encoding="utf-8",
+                )
+                stored = store(Harness.load(hdir))
+                sd = root / f"snap-{name}"
+                sd.mkdir(parents=True)
+                return stored, snapshot(stored.root / "template", sd)
+
+            with patch.dict("os.environ", {"ECOGYM_HOME": str(home)}):
+                seed_h, _ = _mk_harness("seed-ft", 0.0)
+                final_h, final_dig = _mk_harness("final-ft", 1.0)
+                cfg = EvolveConfig(suite="demo.suite", repeats=1)
+                suite = SimpleNamespace(
+                    id="demo.suite",
+                    digest="suite-demo",
+                    gates=SimpleNamespace(require_probes=False, max_diagnostic_violation_rate=None),
+                    tasks=lambda split: (
+                        [SimpleNamespace(id="train_a")]
+                        if split == "train"
+                        else [SimpleNamespace(id="hold_b")]
+                    ),
+                )
+                bench = synthetic_bench()
+                pred_file = root / "p.npz"
+                pred_file.write_bytes(b"ok")
+
+                def _seed_run(run_id: str, *, val_mixed: bool) -> None:
+                    with Ledger(ledger_path) as db:
+                        db.append(
+                            run_id,
+                            "evolve_started",
+                            {
+                                "seed": {"digest": seed_h.digest},
+                                "suite": {"digest": "suite-demo"},
+                                "config": cfg.to_dict(),
+                            },
+                        )
+                        for eid, h_dig, tid, role in (
+                            (f"ep:{run_id}:st", seed_h.digest, "train_a", "incumbent"),
+                            (f"ep:{run_id}:sh", seed_h.digest, "hold_b", verify.HOLDOUT),
+                            (f"ep:{run_id}:fh", final_h.digest, "hold_b", verify.HOLDOUT),
+                        ):
+                            db.append(
+                                eid,
+                                "episode_started",
+                                {
+                                    "task_id": tid,
+                                    "harness": {"digest": h_dig},
+                                    "model": "deepseek-v4-pro",
+                                    "minutes": cfg.minutes,
+                                    "tokens": cfg.tokens,
+                                    "local_selection": cfg.local_selection,
+                                    "context": {"role": role},
+                                },
+                            )
+                            db.append(
+                                eid,
+                                "episode_scored",
+                                {
+                                    "digest": f"{eid}-p",
+                                    "score": 0.2,
+                                    "interval": None,
+                                    "predictions": str(pred_file),
+                                    "judge_protocol": JUDGE_PROTOCOL,
+                                },
+                            )
+                            db.append(eid, "episode_finished", {"status": "finished", "trajectory": {"dir": str(root)}})
+                        db.append(run_id, "round_started", {"generation": 0, "incumbent": seed_h.digest})
+                        db.append(
+                            run_id,
+                            "episodes_finished",
+                            {
+                                "episodes": [
+                                    {
+                                        "episode": f"ep:{run_id}:st",
+                                        "task": "train_a",
+                                        "harness": seed_h.digest,
+                                        "role": "incumbent",
+                                        "status": "finished",
+                                        "score": 0.2,
+                                    }
+                                ]
+                            },
+                        )
+                        db.append(run_id, "round_finished", {"generation": 0, "incumbent": seed_h.digest})
+                        db.append(run_id, "round_started", {"generation": 1, "incumbent": seed_h.digest})
+                        db.append(
+                            run_id, "candidate_proposed", {"generation": 1, "name": "a", "digest": final_h.digest}
+                        )
+                        db.append(run_id, "round_planned", {"id": "p1", "fast_track": True})
+                        db.append(
+                            run_id,
+                            "episodes_finished",
+                            {
+                                "episodes": [
+                                    {
+                                        "episode": f"fast:{run_id}:inc",
+                                        "task": "train_a",
+                                        "harness": seed_h.digest,
+                                        "role": "incumbent",
+                                        "status": "finished",
+                                        "score": 0.0,
+                                        "fast_track": True,
+                                    },
+                                    {
+                                        "episode": f"fast:{run_id}:a",
+                                        "task": "train_a",
+                                        "harness": final_h.digest,
+                                        "role": "candidate",
+                                        "candidate": "a",
+                                        "status": "finished",
+                                        "score": 0.3,
+                                        "fast_track": True,
+                                        "program_digest": final_dig,
+                                    },
+                                ]
+                            },
+                        )
+                        db.append(
+                            run_id,
+                            "harness_adopted",
+                            {"generation": 1, "name": "a", "digest": final_h.digest, "delta": 0.3},
+                        )
+                        db.append(
+                            run_id, "round_finished", {"generation": 1, "incumbent": final_h.digest, "adopted": "a"}
+                        )
+                        db.append(run_id, "evolve_finished", {"final": final_h.digest})
+                        db.append(
+                            run_id,
+                            "holdout_verified",
+                            {
+                                "complete": True,
+                                "versions": {
+                                    "seed": {
+                                        "digest": seed_h.digest,
+                                        "episodes": {
+                                            "hold_b": {"episode": f"ep:{run_id}:sh", "status": "finished", "score": 0.2}
+                                        },
+                                    },
+                                    "final": {
+                                        "digest": final_h.digest,
+                                        "episodes": {
+                                            "hold_b": {"episode": f"ep:{run_id}:fh", "status": "finished", "score": 0.3}
+                                        },
+                                    },
+                                },
+                            },
+                        )
+                        view = verify.fold(db.events(run_id))
+                        with (
+                            patch.object(verify, "_key_bench", return_value=bench),
+                            patch.object(verify, "suite_spec", return_value=suite),
+                        ):
+                            val_looks, _ = verify.sealed_plan(
+                                db, view, suite, "validation", prefer_episodes_on_mixed=val_mixed
+                            )
+                        ver_tasks: dict[str, dict[str, dict]] = {"seed": {}, "final": {}}
+                        for lk in val_looks:
+                            ver_tasks[lk.label][lk.task] = {
+                                "mode": lk.mode,
+                                "plan": lk.plan(),
+                                "conditions": lk.conditions,
+                                "judge_protocol": JUDGE_PROTOCOL,
+                                "predictions": str(pred_file),
+                                "programs": [{"episode": e, "predictions": str(pred_file)} for e in lk.episodes],
+                                "score": 0.2,
+                            }
+                        db.append(
+                            run_id,
+                            "sealed_verified",
+                            {
+                                "stage": "validation",
+                                "suite": "suite-demo",
+                                "scope": "mixed" if val_mixed else "hybrid_paired",
+                                **({"mixed_scope": True} if val_mixed else {}),
+                                "complete": True,
+                                "missing": [],
+                                "judge_protocol": JUDGE_PROTOCOL,
+                                "versions": {
+                                    "seed": {"digest": seed_h.digest, "tasks": ver_tasks["seed"]},
+                                    "final": {"digest": final_h.digest, "tasks": ver_tasks["final"]},
+                                },
+                            },
+                        )
+
+                # Case A: validation was hybrid_paired, final_test invoked with allow_mixed_scope=True ->
+                # MUST NOT raise PermissionError about incomplete validation.
+                _seed_run("evo:ft-case-a", val_mixed=False)
+                with (
+                    patch.object(verify, "_key_bench", return_value=bench),
+                    patch.object(verify, "suite_spec", return_value=suite),
+                    patch.object(
+                        verify,
+                        "_seal_locked",
+                        return_value=(
+                            {
+                                "seed": {
+                                    "train_a": {"score": 0.0, "mode": verify.TEMPLATE_DIRECT},
+                                    "hold_b": {"score": 0.2, "mode": "episodes"},
+                                },
+                                "final": {
+                                    "train_a": {"score": 0.3, "mode": verify.TEMPLATE_DIRECT},
+                                    "hold_b": {"score": 0.3, "mode": "episodes"},
+                                },
+                            },
+                            {},
+                            [{"version": "seed", "task": "train_a", "reason": "stub"}],
+                        ),
+                    ),
+                ):
+                    body_a = verify.verify_sealed(ledger_path, "evo:ft-case-a", "final_test", allow_mixed_scope=True)
+                    self.assertEqual(body_a["stage"], "final_test")
+                    self.assertEqual(body_a["scope"], "hybrid_paired")
+
+                # Case B: validation was mixed, final_test invoked WITHOUT allow_mixed_scope ->
+                # MUST raise clear ValueError about mixed scope rather than misleading PermissionError.
+                _seed_run("evo:ft-case-b", val_mixed=True)
+                with (
+                    patch.object(verify, "_key_bench", return_value=bench),
+                    patch.object(verify, "suite_spec", return_value=suite),
+                ):
+                    with self.assertRaises(ValueError) as ctx_b:
+                        verify.verify_sealed(ledger_path, "evo:ft-case-b", "final_test", allow_mixed_scope=False)
+                    self.assertIn("mixed sealed verification scope", str(ctx_b.exception))
+
+    def test_clonal_precheck_in_screen_templates_and_check_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inc_dir = root / "inc"
+            (inc_dir / "template").mkdir(parents=True)
+            (inc_dir / "memory").mkdir(parents=True)
+            (inc_dir / "template" / "predictor.py").write_text(
+                "class Predictor:\n    def __init__(self, s): pass\n    def fit(self, h): pass\n"
+                "    def forecast(self, h): return {}\n",
+                encoding="utf-8",
+            )
+            (inc_dir / "instructions.md").write_text("Follow rules.\n", encoding="utf-8")
+            (inc_dir / "memory" / "lessons.md").write_text("# Notes\n", encoding="utf-8")
+            (inc_dir / "harness.toml").write_text(
+                'name = "inc"\nsummary = "inc"\n\n[agent]\nmodel = "deepseek-v4-pro"\n',
+                encoding="utf-8",
+            )
+            inc = Harness.load(inc_dir)
+            ev_root = root / "ev"
+            for cand in ("a", "b"):
+                (ev_root / "work" / "candidates" / cand).mkdir(parents=True)
+            (ev_root / "work" / "proposals").mkdir(parents=True)
+            (ev_root / "work" / "variants" / "v_clone").mkdir(parents=True)
+            (ev_root / "work" / "variants" / "v_clone" / "predictor.py").write_text(
+                "class Predictor:\n    def __init__(self, s): pass\n    def fit(self, h): pass\n"
+                "    def forecast(self, h): return {'y': [1.0]}\n",
+                encoding="utf-8",
+            )
+            bench = synthetic_bench()
+            tools = EvolverTools(
+                root=ev_root,
+                incumbent=inc,
+                names=("a", "b"),
+                tag="test",
+                smoke=lambda *_a, **_k: {
+                    bench.task.id: {"status": "ok", "score": 0.30, "coverage": 1.0, "errors": [], "seconds": 0.1}
+                },
+                runtime=None,
+                limits=Limits(),
+                forbidden=(),
+                deadline=1e18,
+                usage=lambda: {},
+                event=lambda *_a, **_k: None,
+                generation=2,
+            )
+            # 1) check_candidate near-clonal warning honors score_gap (< 0.005 warns, >= 0.005 suppressed)
+            tools.checks["a"] = {"ok": True, "status": "proposed"}
+            tools._checked_template_digests["a"] = "dig-a"
+            tools._checked_template_means["a"] = 0.3000
+            tools._checked_template_digests["b"] = "dig-b"
+            fake_inspect_res = {
+                "name": "b",
+                "ok": True,
+                "status": "proposed",
+                "summary": "cand b",
+                "proposal": "prop",
+                "changes": [{"path": "template/predictor.py", "status": "modified", "added": 2, "removed": 1}],
+                "problems": [],
+                "warnings": [],
+                "template_only": True,
+            }
+            with (
+                patch.object(
+                    tools,
+                    "_inspect",
+                    return_value=(dict(fake_inspect_res), None, 0, "prop", None, None, None, None),
+                ),
+                patch.object(tools, "_exact_sibling_twin_problem", return_value=None),
+                patch.object(tools, "_clonal_sibling_problem", return_value=None),
+                patch.object(tools, "_all_benches", return_value=[bench]),
+                patch.object(tools, "_get_cached_evals", return_value={bench.task.id: object()}),
+                patch.object(tools, "_has_substantive_non_template_diff_between", return_value=False),
+                patch("ecogym.evolution.evolver.multi_task_error_correlation", return_value=0.997),
+                patch("ecogym.evolution.evolver.prediction_rms_distance", return_value=0.015),
+            ):
+                tools._checked_template_means["b"] = 0.3010  # |Δ|=0.001 < 0.005 -> warn
+                out_close = tools._check_candidate_locked("b")
+                self.assertTrue(any("跨候选近似克隆预警" in w for w in out_close.get("warnings", [])), out_close)
+
+                tools._checked_template_means["b"] = 0.3250  # |Δ|=0.025 >= 0.005 -> no false clonal alarm
+                out_far = tools._check_candidate_locked("b")
+                self.assertFalse(any("跨候选近似克隆预警" in w for w in out_far.get("warnings", [])), out_far)
+
+            # 2) screen_templates detects clonal risk of a single screened variant against checked candidate `a`
+            smoke_ret = {
+                bench.task.id: {"status": "ok", "score": 0.10, "coverage": 1.0, "errors": [], "seconds": 0.1}
+            }
+            var_judge_ret = {
+                bench.task.id: {"status": "ok", "score": 0.3005, "coverage": 1.0, "errors": [], "seconds": 0.1}
+            }
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=smoke_ret),
+                patch.object(tools, "_judge_template", return_value=var_judge_ret),
+                patch.object(tools, "_all_benches", return_value=[bench]),
+                patch.object(tools, "_get_cached_evals", return_value={bench.task.id: object()}),
+                patch("ecogym.evolution.evolver.calibration_pre_stage", return_value=None),
+                patch("ecogym.evolution.evolver.multi_task_error_correlation", return_value=0.9995),
+                patch("ecogym.evolution.evolver.prediction_rms_distance", return_value=0.004),
+            ):
+                scr_out = tools.screen_templates(["v_clone"])
+            self.assertEqual(len(scr_out["variants"]), 1)
+            self.assertIn("clonal_peer_warning", scr_out["variants"][0], scr_out)
+            self.assertIn("candidate:a", str(scr_out.get("high_corr_pairs")), scr_out)
+            self.assertIn("预测克隆硬拦截预警", scr_out.get("note", ""), scr_out)
+
+    def test_cli_resume_clamps_concurrency_on_low_cpu_host(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger_path = root / "ledger.sqlite3"
+            cfg = EvolveConfig(suite="demo.suite", concurrency=8, repeats=1)
+            with Ledger(ledger_path) as db:
+                db.append(
+                    "evo:resume-clamp",
+                    "evolve_started",
+                    {"seed": {"digest": "s"}, "suite": {"digest": "d"}, "config": cfg.to_dict()},
+                )
+            args = SimpleNamespace(
+                resume="evo:resume-clamp",
+                ledger=ledger_path,
+                concurrency=12,
+                model=None,
+                evolver_model=None,
+                deadline_unix=None,
+                holdout_verify_reserve_seconds=None,
+                auto_verify_on_finish=None,
+                json=True,
+                force=False,
+                label=None,
+                suite=None,
+            )
+            captured: dict[str, object] = {}
+
+            class _FakeEvolution:
+                def __init__(self, config, *_a, **_k):
+                    captured["concurrency"] = config.concurrency
+                    self.tasks = []
+                    self.suite = SimpleNamespace(gates=SimpleNamespace(test="", confidence=0.95))
+
+                def run(self, *_a, **_k):
+                    return {"status": "finished", "final": "s", "seed": "s"}
+
+            def _fake_claim(*_a, **kw):
+                captured["claim_overrides"] = kw
+
+            with (
+                patch("ecogym.evolution.Evolution", _FakeEvolution),
+                patch(
+                    "ecogym.evolution.loop.detect_runtime_hardware",
+                    return_value={"cpu_count": 2, "ram_gb": 6.0, "device": "cpu"},
+                ),
+                patch("ecogym.evolution.loop._preflight_model_tools", return_value=None),
+                patch("ecogym.evolution.loop.claim_resume", side_effect=_fake_claim),
+            ):
+                rc = cmd_evolve_run(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["concurrency"], 2)
+            self.assertEqual(captured["claim_overrides"]["concurrency"], 2)
 
 
 if __name__ == "__main__":

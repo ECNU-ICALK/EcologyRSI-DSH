@@ -3003,7 +3003,7 @@ def _execute_scenarios_on_session(
         if rep.get("op") != "reset_ok":
             scen_status = "fit_failed" if rep.get("op") == "error" else "crashed"
             if rep.get("op") == "error":
-                scen_errors.append(str(rep.get("message")))
+                scen_errors.append(_format_runner_error(rep, include_trace_tail=True))
             return False
         return True
 
@@ -3044,7 +3044,7 @@ def _execute_scenarios_on_session(
                 scen_status = "timeout"
                 return
             if rep.get("op") == "error":
-                scen_errors.append(str(rep.get("message")))
+                scen_errors.append(_format_runner_error(rep, include_trace_tail=True))
                 if pos in ask_map:
                     scen_err_counts[g_idx] += 1
                 if len(scen_errors) > max_err:
@@ -3092,7 +3092,7 @@ def _execute_scenarios_on_session(
                         elif chk_reply.get("op") == "timeout":
                             scen_status = "timeout"
                         elif chk_reply.get("op") == "error":
-                            scen_errors.append(str(chk_reply.get("message")))
+                            scen_errors.append(_format_runner_error(chk_reply, include_trace_tail=True))
                             use_sparse = False
                         else:
                             got_mat = _extract_reply_matrix(chk_reply, targets, horizons)
@@ -3153,7 +3153,7 @@ def _execute_scenarios_on_session(
                         scen_status = "timeout"
                         break
                     if rep.get("op") == "error":
-                        scen_errors.append(str(rep.get("message")))
+                        scen_errors.append(_format_runner_error(rep, include_trace_tail=True))
                         scen_err_counts[g_idx] += 1
                         if len(scen_errors) > max_err:
                             scen_status = "too_many_errors"
@@ -3209,7 +3209,7 @@ def _execute_scenarios_on_session(
                             deepcopy_failed = True
                             break
                         if rep.get("op") == "error":
-                            scen_errors.append(str(rep.get("message")))
+                            scen_errors.append(_format_runner_error(rep, include_trace_tail=True))
                             scen_err_counts[g_idx] += 1
                             if len(scen_errors) > max_err:
                                 scen_status = "too_many_errors"
@@ -3241,7 +3241,7 @@ def _execute_scenarios_on_session(
                             scen_status = "timeout"
                             break
                         if adv_rep.get("op") == "error":
-                            scen_errors.append(str(adv_rep.get("message")))
+                            scen_errors.append(_format_runner_error(adv_rep, include_trace_tail=True))
                             if len(scen_errors) > max_err:
                                 scen_status = "too_many_errors"
                                 break
@@ -3535,7 +3535,7 @@ def _run_in(
                     session.status = "timeout"
                     break
                 if reply.get("op") == "error":
-                    errors.append(str(reply.get("message")))
+                    errors.append(_format_runner_error(reply, include_trace_tail=True))
                     if len(errors) > limits.max_error_share * stream.time.size:
                         session.status = "too_many_errors"
                         break

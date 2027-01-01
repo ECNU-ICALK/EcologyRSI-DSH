@@ -880,15 +880,34 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     resume_overrides: dict[str, Any] = {}
     resume_model_overrides: list[str] = []
     if args.resume:
-        from .evolution.loop import RunBusy, _preflight_model_tools, claim_resume
+        from .evolution.loop import (
+            RunBusy,
+            _preflight_model_tools,
+            claim_resume,
+            detect_runtime_hardware,
+            recommend_hardware_concurrency,
+        )
         from .kernel.ledger import LedgerConflict
 
         with Ledger(args.ledger) as ledger:
             run_id = _match(ledger, args.resume, "evolve_started", "evo:")
             cfg_dict = dict(fold(ledger.events(run_id))["config"])
-        if args.concurrency is not None:
-            cfg_dict["concurrency"] = args.concurrency
-            resume_overrides["concurrency"] = args.concurrency
+        req_resume_conc = (
+            int(args.concurrency)
+            if args.concurrency is not None
+            else int(cfg_dict.get("concurrency") or 3)
+        )
+        hw_rec_res = recommend_hardware_concurrency(
+            req_resume_conc,
+            detect_runtime_hardware(cfg_dict.get("model_device")),
+            model_tools_enabled=bool(cfg_dict.get("model_tools_enabled")),
+        )
+        eff_resume_conc = int(hw_rec_res.get("recommended_concurrency") or req_resume_conc)
+        if hw_rec_res.get("clamped") and not args.json:
+            print(f"concurrency: {hw_rec_res.get('reason')}", flush=True)
+        if args.concurrency is not None or eff_resume_conc != int(cfg_dict.get("concurrency") or req_resume_conc):
+            cfg_dict["concurrency"] = eff_resume_conc
+            resume_overrides["concurrency"] = eff_resume_conc
         if args.model is not None:
             model_ref = args.model.strip()
             if not model_ref:

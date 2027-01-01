@@ -2874,7 +2874,8 @@ def _scan_py_harness_module_refs(
 
     Conservatively sets ``is_dynamic=True`` on syntax/read errors, ``importlib``/``__import__``,
     ``from harness_modules import *``, ``list_modules``, ``getattr``/escaping of the
-    ``harness_modules`` package object, or non-literal ``invoke``/``get_module`` calls.
+    ``harness_modules`` package object or ``invoke``/``get_module`` references, or non-literal /
+    rebound ``invoke``/``get_module`` arguments.
     """
 
     try:
@@ -2887,19 +2888,49 @@ def _scan_py_harness_module_refs(
     direct_dispatch: set[str] = set()
     refs: set[str] = set()
     str_bindings: dict[str, set[str]] = {}
+    non_const_names: set[str] = set()
+
+    def _mark_target_names(tgt: ast.AST) -> None:
+        for sub in ast.walk(tgt):
+            if isinstance(sub, ast.Name):
+                non_const_names.add(sub.id)
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                non_const_names.add(arg.arg)
+            if args.vararg is not None:
+                non_const_names.add(args.vararg.arg)
+            if args.kwarg is not None:
+                non_const_names.add(args.kwarg.arg)
+        elif isinstance(node, ast.Assign):
+            is_const_str = isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
             for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
+                if is_const_str and isinstance(tgt, ast.Name):
                     str_bindings.setdefault(tgt.id, set()).add(node.value.value.strip())
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            str_bindings.setdefault(node.target.id, set()).add(node.value.value.strip())
+                else:
+                    _mark_target_names(tgt)
+        elif isinstance(node, ast.AnnAssign):
+            is_const_str = isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+            if is_const_str and isinstance(node.target, ast.Name):
+                str_bindings.setdefault(node.target.id, set()).add(node.value.value.strip())
+            else:
+                _mark_target_names(node.target)
+        elif isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor, ast.comprehension)):
+            _mark_target_names(node.target)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _mark_target_names(item.optional_vars)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                non_const_names.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                str_bindings.setdefault(node.target.id, set()).add(node.value.value.strip())
+            else:
+                non_const_names.add(node.target.id)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "importlib" or alias.name.startswith("importlib."):
@@ -2926,17 +2957,11 @@ def _scan_py_harness_module_refs(
                 if len(parts) >= 2 and parts[1] in known_ids:
                     refs.add(parts[1])
 
-    # Track Name nodes that are purely the `.value` of an `ast.Attribute` on a package alias.
-    attr_value_name_ids: set[int] = set()
+    # Track direct dispatch call targets so escaped references (e.g. `fn = harness_modules.invoke`
+    # or `fn = invoke`) are conservatively treated as dynamic.
+    dispatch_call_func_ids: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id in pkg_aliases:
-                attr_value_name_ids.add(id(node.value))
-                if node.attr == "list_modules":
-                    return set(), True
-                if node.attr in known_ids:
-                    refs.add(node.attr)
-        elif isinstance(node, ast.Call):
+        if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "__import__":
                 return set(), True
             is_dispatch = (
@@ -2946,6 +2971,7 @@ def _scan_py_harness_module_refs(
                 and node.func.attr in ("invoke", "get_module")
             ) or (isinstance(node.func, ast.Name) and node.func.id in direct_dispatch)
             if is_dispatch:
+                dispatch_call_func_ids.add(id(node.func))
                 arg_nodes = [*node.args[:1], *(kw.value for kw in node.keywords if kw.arg == "module_id")]
                 if not arg_nodes:
                     return set(), True
@@ -2954,18 +2980,38 @@ def _scan_py_harness_module_refs(
                         val = arg_node.value.strip()
                         if val in known_ids:
                             refs.add(val)
-                    elif isinstance(arg_node, ast.Name) and arg_node.id in str_bindings:
+                    elif (
+                        isinstance(arg_node, ast.Name)
+                        and arg_node.id in str_bindings
+                        and arg_node.id not in non_const_names
+                    ):
                         for val in str_bindings[arg_node.id]:
                             if val in known_ids:
                                 refs.add(val)
                     else:
                         return set(), True
 
-    if pkg_aliases:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and node.id in pkg_aliases and id(node) not in attr_value_name_ids:
-                # Package object passed as a value (e.g. getattr(harness_modules, ...), helper(harness_modules))
+    # Track Name nodes that are purely the `.value` of an `ast.Attribute` on a package alias.
+    attr_value_name_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in pkg_aliases:
+            attr_value_name_ids.add(id(node.value))
+            if node.attr == "list_modules":
                 return set(), True
+            if node.attr in ("invoke", "get_module") and id(node) not in dispatch_call_func_ids:
+                return set(), True
+            if node.attr in known_ids:
+                refs.add(node.attr)
+
+    if pkg_aliases or direct_dispatch:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                if node.id in pkg_aliases and id(node) not in attr_value_name_ids:
+                    # Package object passed as a value (e.g. getattr(harness_modules, ...), helper(harness_modules))
+                    return set(), True
+                if node.id in direct_dispatch and id(node) not in dispatch_call_func_ids:
+                    # Direct dispatch function escaped as a value (e.g. `fn = invoke; fn(dyn)`)
+                    return set(), True
 
     return refs, False
 
@@ -19382,8 +19428,19 @@ class EvolverTools:
             elif ok_peers:
                 with self._lock:
                     my_dig_nc = self._checked_template_digests.get(name) or self._template_digests.get(name)
+                    my_mean_nc = (
+                        self._checked_template_means.get(name)
+                        if name in self._checked_template_means
+                        else self._template_means.get(name)
+                    )
                     peer_digs_nc = [
-                        (other, self._checked_template_digests.get(other) or self._template_digests.get(other))
+                        (
+                            other,
+                            self._checked_template_digests.get(other) or self._template_digests.get(other),
+                            self._checked_template_means.get(other)
+                            if other in self._checked_template_means
+                            else self._template_means.get(other),
+                        )
                         for other in ok_peers
                         if other != name
                     ]
@@ -19391,7 +19448,7 @@ class EvolverTools:
                     all_b_nc = self._all_benches()
                     my_ev_nc = self._get_cached_evals(LOCAL_STAGE, my_dig_nc, all_b_nc)
                     if my_ev_nc:
-                        for other_nc, other_dig_nc in peer_digs_nc:
+                        for other_nc, other_dig_nc, other_mean_nc in peer_digs_nc:
                             if not other_dig_nc or self._has_substantive_non_template_diff_between(name, other_nc):
                                 continue
                             other_ev_nc = self._get_cached_evals(LOCAL_STAGE, other_dig_nc, all_b_nc)
@@ -19399,18 +19456,26 @@ class EvolverTools:
                                 continue
                             ec_nc = multi_task_error_correlation(my_ev_nc, other_ev_nc)
                             rms_nc = prediction_rms_distance(my_ev_nc, other_ev_nc)
+                            gap_nc = (
+                                abs(float(my_mean_nc) - float(other_mean_nc))
+                                if (my_mean_nc is not None and other_mean_nc is not None)
+                                else None
+                            )
                             if (
                                 ec_nc is not None
                                 and ec_nc >= 0.995
                                 and (rms_nc is None or rms_nc <= 0.025)
+                                and (gap_nc is None or gap_nc < 0.005)
                             ):
                                 rms_txt_nc = f"、pred_rms_dist={rms_nc:.4f}" if rms_nc is not None else ""
+                                gap_txt_nc = f"、|Δ|={gap_nc:.4f}" if gap_nc is not None else ""
                                 shown["warnings"] = [
                                     *shown.get("warnings", []),
                                     f"⚠ 跨候选近似克隆预警：候选 {name} 与已检兄弟 {other_nc} 预测高度接近"
-                                    f"（err_corr={ec_nc:.4f}{rms_txt_nc}；"
-                                    f"硬拦截线 err_corr≥{CLONAL_SIBLING_ERR_CORR:.3f} 且 "
-                                    f"pred_rms_dist≤{CLONAL_SIBLING_MAX_RMS_DIST:.2f}）；"
+                                    f"（err_corr={ec_nc:.4f}{rms_txt_nc}{gap_txt_nc}；"
+                                    f"硬拦截线 err_corr≥{CLONAL_SIBLING_ERR_CORR:.3f}、"
+                                    f"pred_rms_dist≤{CLONAL_SIBLING_MAX_RMS_DIST:.2f} 且 "
+                                    f"|Δ|<{CLONAL_SIBLING_SCORE_GAP:.3f}）；"
                                     "建议增强模型族或特征正交性。",
                                 ]
         if shown.get("ok") and _is_pure_memory_lessons_only_edit(
@@ -20243,8 +20308,23 @@ class EvolverTools:
             if item.get("status") == "ok" and tpl_digests.get(str(item.get("name") or ""))
         ]
         results_by_name = {str(item.get("name") or ""): item for item in results if item.get("status") == "ok"}
+        with self._lock:
+            _checks_map = getattr(self, "checks", {}) or {}
+            _chk_digs = getattr(self, "_checked_template_digests", {}) or {}
+            _tpl_digs = getattr(self, "_template_digests", {}) or {}
+            _chk_means = getattr(self, "_checked_template_means", {}) or {}
+            _tpl_means = getattr(self, "_template_means", {}) or {}
+            checked_peers_scr = [
+                (
+                    cname,
+                    _chk_digs.get(cname) or _tpl_digs.get(cname),
+                    _chk_means.get(cname) if cname in _chk_means else _tpl_means.get(cname),
+                )
+                for cname in (getattr(self, "names", ()) or ())
+                if _checks_map.get(cname, {}).get("ok") and (_chk_digs.get(cname) or _tpl_digs.get(cname))
+            ]
         high_corr_pairs: list[dict[str, Any]] = []
-        if len(ok_digests) >= 2:
+        if ok_digests and (len(ok_digests) >= 2 or checked_peers_scr):
             evals_by_name = {
                 vname: self._get_cached_evals(LOCAL_STAGE, vdig, active_benches)
                 for vname, vdig in ok_digests
@@ -20298,6 +20378,60 @@ class EvolverTools:
                                         "若同时提交为同代兄弟候选将被 check_candidate/collect 硬拦截为 duplicate，"
                                         "请保留较优者并将另一候选改为实质异构模型族或特征方向。"
                                     )
+            if checked_peers_scr:
+                peer_evals_scr = {
+                    cname: self._get_cached_evals(LOCAL_STAGE, cdig, active_benches)
+                    for cname, cdig, _cmean in checked_peers_scr
+                    if cdig
+                }
+                for na, da in ok_digests:
+                    ea = evals_by_name.get(na)
+                    if not ea:
+                        continue
+                    ma = finite_float(results_by_name.get(na, {}).get("mean"))
+                    for cname, cdig, cmean in checked_peers_scr:
+                        if not cdig:
+                            continue
+                        ec_ev = peer_evals_scr.get(cname)
+                        if not ec_ev:
+                            continue
+                        pair_ec = 1.0 if da == cdig else multi_task_error_correlation(ea, ec_ev)
+                        pair_rms = 0.0 if da == cdig else prediction_rms_distance(ea, ec_ev)
+                        mc = finite_float(cmean)
+                        score_gap = abs(ma - mc) if (ma is not None and mc is not None) else None
+                        clonal_risk = bool(
+                            da == cdig
+                            or (
+                                pair_ec is not None
+                                and pair_ec >= CLONAL_SIBLING_ERR_CORR
+                                and (pair_rms is None or pair_rms <= CLONAL_SIBLING_MAX_RMS_DIST)
+                                and (score_gap is None or score_gap < CLONAL_SIBLING_SCORE_GAP)
+                            )
+                        )
+                        if clonal_risk and pair_ec is not None:
+                            peer_label = f"candidate:{cname}"
+                            high_corr_pairs.append({
+                                "pair": [na, peer_label],
+                                "err_corr": round(float(pair_ec), 4),
+                                **({"pred_rms_dist": round(float(pair_rms), 4)} if pair_rms is not None else {}),
+                                **({"score_gap": round(float(score_gap), 4)} if score_gap is not None else {}),
+                                "clonal_reject_risk": True,
+                            })
+                            rms_str = (
+                                f"、pred_rms_dist={pair_rms:.4f} ≤ {CLONAL_SIBLING_MAX_RMS_DIST:.2f}"
+                                if pair_rms is not None
+                                else ""
+                            )
+                            it_c = results_by_name.get(na)
+                            if it_c is not None and "clonal_peer_warning" not in it_c:
+                                it_c["clonal_peer_warning"] = (
+                                    f"⚠ 预测克隆硬拦截预警：变体 `{na}` 与已检候选 `{cname}` "
+                                    "在本地检验期上几乎预测等价"
+                                    f"（err_corr={pair_ec:.4f} ≥ {CLONAL_SIBLING_ERR_CORR:.3f}{rms_str}）；"
+                                    f"若将 `{na}` 提交到与 `{cname}` 并存的另一兄弟候选槽位"
+                                    "将被 check_candidate/collect 硬拦截为 duplicate，"
+                                    "请改用实质异构模型族或特征方向。"
+                                )
             high_corr_pairs.sort(key=lambda item: (0 if item.get("clonal_reject_risk") else 1, -item["err_corr"]))
             high_corr_pairs = high_corr_pairs[:6]
         # V29 [P2-1]: Detect silent no-op screen thrashing when distinct template_digest variants produce
