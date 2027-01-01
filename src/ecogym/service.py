@@ -1239,8 +1239,9 @@ class Service:
             or is_quota_exhausted_error(None, str(waiting.get("error") or waiting.get("probe") or ""))
         ):
             return True
-        if view.get("status") in ("failed", "stopped") and is_quota_exhausted_error(
-            None, str(view.get("error") or "")
+        if view.get("status") in ("failed", "stopped") and (
+            bool(view.get("quota_exhausted"))
+            or is_quota_exhausted_error(None, str(view.get("error") or ""))
         ):
             return True
         ver = view.get("verification") if isinstance(view.get("verification"), Mapping) else {}
@@ -1926,8 +1927,18 @@ class Service:
             item: dict[str, Any] = {"run_id": view["run_id"], "why": why, "at": datetime.now(UTC).isoformat()}
             if why == "service_down":
                 target_harness = view.get("incumbent") or view["seed"]["digest"]
-                silent = [ref for ref in run_models(EvolveConfig.from_dict(view["config"]), target_harness)
-                          if providers.answers(ref)[0] != "ok"]
+                use_quota_probe = self._view_is_quota_exhausted(view)
+                silent = []
+                for ref in run_models(EvolveConfig.from_dict(view["config"]), target_harness):
+                    if use_quota_probe:
+                        try:
+                            ans_state = providers.answers(ref, quota_probe=True)[0]
+                        except TypeError:
+                            ans_state = providers.answers(ref)[0]
+                    else:
+                        ans_state = providers.answers(ref)[0]
+                    if ans_state != "ok":
+                        silent.append(ref)
                 if silent:
                     item.update(resumed=False, waiting_for=silent)
             if "resumed" not in item and dry:

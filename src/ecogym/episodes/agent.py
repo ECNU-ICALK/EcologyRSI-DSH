@@ -142,6 +142,8 @@ class Session:
     llm_wait_seconds: float = 0.0  # total active upstream LLM HTTP wait seconds
     active_stream_seconds: float = 0.0  # qualifying active SSE streaming seconds (excluding TTFB & pauses)
     qualifying_output_tokens: int = 0  # completion tokens from qualifying streaming calls
+    quota_exhausted: bool = False  # True once upstream billing/quota 429/402 was observed on this gateway
+    quota_exhausted_error: str = ""  # diagnostic detail of permanent billing/quota exhaustion when observed
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1101,7 +1103,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       answered_calls=gateway.answered,
                       failed_calls=gateway.failed, refused_calls=gateway.refused, final_text=final_text,
                       trajectory={"dir": str(trajectory), "files": stored["files"]}, activity=stored["summary"],
-                      upstream_error=gateway.last_failure, continuations=continuations,
+                      upstream_error=gateway.last_failure or str(getattr(gateway, "quota_exhausted_error", "") or ""),
+                      continuations=continuations,
                       asleep_seconds=round(clock.asleep_since(started, awake_started) + outage_paused, 1),
                       # a session that ended while its calls kept failing (DSH gives up after a few minutes of
                       # errors) could not use the rest of its time either
@@ -1143,7 +1146,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       active_stream_seconds=round(
                           float(getattr(gateway, "active_stream_seconds", 0.0) or 0.0), 1
                       ),
-                      qualifying_output_tokens=int(getattr(gateway, "qualifying_output_tokens", 0) or 0))
+                      qualifying_output_tokens=int(getattr(gateway, "qualifying_output_tokens", 0) or 0),
+                      quota_exhausted=bool(getattr(gateway, "quota_exhausted", False)),
+                      quota_exhausted_error=str(getattr(gateway, "quota_exhausted_error", "") or ""))
     if cancelled is not None:
         cancelled.session = session
         raise cancelled

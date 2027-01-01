@@ -636,6 +636,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             current["finished_at"] = event.at
             current["incumbent_after"] = body["incumbent"]
             current["outcome"] = body.get("outcome")
+            if body.get("wall_seconds") is not None:
+                current["wall_seconds"] = body["wall_seconds"]
             if isinstance(body.get("frontier"), list):
                 current["frontier"] = list(body["frontier"])
                 view["frontier"] = list(body["frontier"])
@@ -753,6 +755,7 @@ def _going_on(view: dict[str, Any], status: str) -> None:
     if view["status"] in ("failed", "stopped"):
         view.setdefault("interruptions", []).append(view.pop("error", None))
         view.pop("stop_reason", None)
+        view.pop("quota_exhausted", None)
     view["status"] = status
 
 
@@ -772,6 +775,10 @@ def _closing(view: dict[str, Any], event: Event) -> None:
         view["status"] = "stopped" if event.body.get("stopped") else "failed"
         view["error"] = event.body.get("error")
         view["stop_reason"] = event.body.get("reason")  # user | shutdown | service_down | None (other failures)
+        if event.body.get("quota_exhausted"):
+            view["quota_exhausted"] = True
+        else:
+            view.pop("quota_exhausted", None)
         view.pop("waiting", None)
         view.pop("waiting_models", None)
     elif event.kind == "holdout_verified":

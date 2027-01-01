@@ -245,8 +245,8 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
         cls.rel = _load_module("_test_v31_build_colab_release_2", RELEASE_SCRIPT_PATH)
 
     def test_release_module_v31_defaults_and_variants(self) -> None:
-        self.assertEqual(self.rel.DEFAULT_RELEASE, "v44")
-        self.assertEqual(self.rel.DEFAULT_NOTEBOOKS_DIR_REL, "dist/v44_notebooks")
+        self.assertEqual(self.rel.DEFAULT_RELEASE, "v45")
+        self.assertEqual(self.rel.DEFAULT_NOTEBOOKS_DIR_REL, "dist/v45_notebooks")
         self.assertEqual(self.rel.V31_NOTEBOOKS_DIR_REL, "dist/v31_notebooks")
         self.assertEqual(len(self.rel.V31_VARIANTS), 6)
         slugs = [v.slug for v in self.rel.V31_VARIANTS]

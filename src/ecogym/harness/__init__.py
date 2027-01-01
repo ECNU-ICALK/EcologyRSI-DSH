@@ -43,7 +43,8 @@ from .modules import (
     RUNTIME_MODULES_PACKAGE,
     ModuleSpec,
     load_modules,
-    materialize_modules_package,
+    load_modules_isolated,
+    materialize_modules_package_isolated,
 )
 
 SUFFIXES = {".md", ".py", ".toml", ".txt", ".json", ".yaml", ".yml", ".csv"}
@@ -175,7 +176,7 @@ class Harness:
                 if not Path(dirpath).is_symlink():
                     with contextlib.suppress(OSError):
                         os.chmod(dirpath, 0o555)
-            materialize_modules_package(self.root, work / "submission" / RUNTIME_MODULES_PACKAGE)
+            materialize_modules_package_isolated(self.root, work / "submission" / RUNTIME_MODULES_PACKAGE)
 
     def describe(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -187,7 +188,7 @@ class Harness:
             "agent": dataclasses.asdict(self.agent),
         }
         with contextlib.suppress(ConfigError, ValueError, OSError):
-            mods = self.modules
+            mods, _ = load_modules_isolated(self.root)
             if mods:
                 out["modules_count"] = len(mods)
         return out

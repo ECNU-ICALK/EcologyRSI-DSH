@@ -172,21 +172,21 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / extra_rel, dst)
 
-            info1 = self.rel.build_release(troot, release_tag="v44", git_sha="deadbee")
-            self.assertEqual(info1["release"], "v44")
+            info1 = self.rel.build_release(troot, release_tag="v45", git_sha="deadbee")
+            self.assertEqual(info1["release"], "v45")
             self.assertEqual(len(info1["notebooks"]), len(self.rel.V31_VARIANTS))
-            self.assertTrue(all(p.startswith("dist/v44_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
+            self.assertTrue(all(p.startswith("dist/v45_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
             self.assertEqual(self.rel.check_release(troot, require_dist=True), [])
 
-            # Re-running build_release with default release_tag ("v44") is 100% idempotent
+            # Re-running build_release with default release_tag ("v45") is 100% idempotent
             snap_a = (troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8")
             snap_b = (troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8")
             info2 = self.rel.build_release(troot, git_sha="deadbee")
-            self.assertEqual(info2["release"], "v44")
+            self.assertEqual(info2["release"], "v45")
             self.assertEqual(info1["src_sha256"], info2["src_sha256"])
             self.assertEqual((troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8"), snap_a)
             self.assertEqual((troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"), snap_b)
-            self.assertEqual(self.rel.check_release(troot, release_tag="v44", require_dist=True), [])
+            self.assertEqual(self.rel.check_release(troot, release_tag="v45", require_dist=True), [])
 
     def test_v43_pf5_colab_contracts_hw_concurrency_idle_release_and_ws3_ws4_seam(self) -> None:
         import ast
@@ -442,9 +442,226 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
         self.assertIn("severe_ood_overfit_marginal_gain", via_ev["unsafe_reasons"])
         self.assertEqual(via_ev["unsafe_reasons"], direct["unsafe_reasons"])
 
+    def test_v45_cross_workstream_seams_quota_fold_modules_and_colab_parity(self) -> None:
+        import ast
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from ecogym.episodes.agent import Session
+        from ecogym.episodes.judge import _fresh_copy
+        from ecogym.episodes.module_runner import _stage_program_for_probe, run_audit_rule_modules
+        from ecogym.evolution.fold import fold
+        from ecogym.evolution.loop import Evolution
+        from ecogym.harness import Harness
+        from ecogym.harness.modules import MODULE_SCHEMA
+        from ecogym.kernel.ledger import Ledger
+        from ecogym.service import Service
+
+        # 1) WS-1 <-> fold.py <-> service.py seam: round_finished.wall_seconds and evolve_failed.quota_exhausted
+        with tempfile.TemporaryDirectory() as td:
+            ledger_p = Path(td) / "ledger.sqlite3"
+            with Ledger(ledger_p) as led:
+                led.append(
+                    "evo:v45seam",
+                    "evolve_started",
+                    {
+                        "suite": {"id": "greenhouse.control.climate@1", "digest": "s1", "holdout_tasks": 2},
+                        "seed": {"digest": "h0", "name": "seed"},
+                        "config": {
+                            "suite": "greenhouse.control.climate@1",
+                            "model": "ink/m1",
+                            "evolver_model": "ink/m1",
+                            "auto_resume": True,
+                            "generations": 5,
+                        },
+                    },
+                )
+                led.append(
+                    "evo:v45seam",
+                    "round_started",
+                    {"generation": 0, "incumbent": "h0", "owner": {"host": "h", "pid": 1}},
+                )
+                led.append(
+                    "evo:v45seam",
+                    "round_finished",
+                    {"generation": 0, "incumbent": "h0", "outcome": "unchanged", "wall_seconds": 1825.5},
+                )
+                led.append(
+                    "evo:v45seam",
+                    "evolve_failed",
+                    {
+                        "error": "model ink/m1 did not answer for 180 minutes",
+                        "reason": "service_down",
+                        "stopped": False,
+                        "quota_exhausted": True,
+                    },
+                )
+                evs = led.events("evo:v45seam")
+            folded = fold(evs)
+            self.assertEqual(folded["rounds"][0]["wall_seconds"], 1825.5)
+            self.assertTrue(folded["quota_exhausted"])
+
+            svc = Service(ledger_p)
+            self.assertTrue(svc._view_is_quota_exhausted(folded))
+            probe_calls: list[dict[str, object]] = []
+
+            def _fake_answers(ref: str, **kw: object) -> tuple[str, str]:
+                probe_calls.append({"ref": ref, **kw})
+                return ("down", "quota_exhausted (429)")
+
+            with patch("ecogym.episodes.providers.answers", side_effect=_fake_answers):
+                res = svc.resume_stopped(dry=True)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0].get("waiting_for"), ["ink/m1"])
+            self.assertTrue(probe_calls and probe_calls[0].get("quota_probe") is True, probe_calls)
+
+        # 2) WS-1 <-> agent.py Session quota_exhausted propagation
+        sess = Session(
+            status="infra_failed",
+            exit_code=1,
+            killed=False,
+            seconds=12.0,
+            tokens=0,
+            metered_tokens=0,
+            llm_calls=1,
+            answered_calls=0,
+            failed_calls=1,
+            refused_calls=0,
+            final_text="",
+            trajectory={},
+            activity={},
+            upstream_error="429 quota_exceeded",
+            quota_exhausted=True,
+            quota_exhausted_error="Not enough Ink-Point balance",
+        )
+        sd = sess.to_dict()
+        self.assertTrue(sd["quota_exhausted"])
+        self.assertIn("Ink-Point", sd["quota_exhausted_error"])
+
+        # 3) WS-1 <-> WS-2 seam: per-module fault isolation in loop.py, judge.py, module_runner.py, harness.stage
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            h_dir = root / "cand"
+            tpl_dir = h_dir / "template"
+            tpl_dir.mkdir(parents=True)
+            (h_dir / "harness.toml").write_text(
+                'name = "cand"\nsummary = "test"\n[agent]\nmodel = "deepseek/deepseek-chat"\n',
+                encoding="utf-8",
+            )
+            (tpl_dir / "predictor.py").write_text(
+                "from harness_modules.good_mod import helper\n\ndef predict(x):\n    return helper(x)\n",
+                encoding="utf-8",
+            )
+            good_mod = h_dir / "modules" / "good_mod"
+            good_mod.mkdir(parents=True)
+            (good_mod / "module.toml").write_text(
+                f'schema = "{MODULE_SCHEMA}"\nid = "good_mod"\nversion = 1\n'
+                'kind = "transform"\nscope = "predictor"\n'
+                'summary = "good helper"\nentrypoint = "impl:helper"\ntimeout_ms = 2000\n'
+                'requires = ["numpy"]\n\n[contract]\ninputs = "float"\noutputs = "float"\n'
+                'deterministic = true\ncausal = true\ndomain_agnostic = true\n'
+                '\n[attribution]\nroot_cause_class = "nonstationarity_drift"\n'
+                'mechanism = "adaptive_tail_shrink"\ngeneralization_scope = "all numeric tasks"\n'
+                'why_not_patch = "Reusable streaming primitive."\nevidence_refs = ["triage.md"]\n',
+                encoding="utf-8",
+            )
+            body_lines = "\n".join(f"    v += {i} * 0.001" for i in range(1, 20))
+            (good_mod / "impl.py").write_text(
+                f"def helper(x):\n    v = float(x)\n{body_lines}\n    return v\n",
+                encoding="utf-8",
+            )
+            # Broken sibling dir without module.toml
+            (h_dir / "modules" / "broken_empty_dir").mkdir(parents=True)
+
+            # loop.py _active_predictor_modules_added_stats still counts good_mod despite broken sibling
+            inc_stub = SimpleNamespace(root=root / "empty_inc")
+            (root / "empty_inc" / "template").mkdir(parents=True)
+            cand_stub = SimpleNamespace(root=h_dir)
+            mod_cnt, mod_lines = Evolution._active_predictor_modules_added_stats(inc_stub, cand_stub)
+            self.assertEqual(mod_cnt, 1)
+            self.assertGreater(mod_lines, 15)
+
+            # judge.py _fresh_copy materializes good_mod despite broken sibling
+            judge_dst = root / "judge_dst"
+            _fresh_copy(tpl_dir, judge_dst)
+            self.assertTrue((judge_dst / "harness_modules" / "good_mod" / "impl.py").is_file())
+
+            # module_runner.py _stage_program_for_probe + run_audit_rule_modules isolate broken sibling
+            probe_dst = root / "probe_dst"
+            _stage_program_for_probe(tpl_dir, probe_dst)
+            self.assertTrue((probe_dst / "harness_modules" / "good_mod" / "impl.py").is_file())
+            _, audit_errs = run_audit_rule_modules(
+                h_dir / "modules", None, summary={}, selection={}, files=()
+            )
+            self.assertTrue(any("broken_empty_dir" in e for e in audit_errs), audit_errs)
+
+            # Harness.install and Harness.describe isolate broken sibling
+            (h_dir / "instructions.md").write_text("# Instructions\n", encoding="utf-8")
+            h_obj = Harness.load(h_dir)
+            ep_dst = root / "ep_dst"
+            ep_dst.mkdir()
+            h_obj.install(ep_dst)
+            self.assertTrue((ep_dst / "work" / "submission" / "harness_modules" / "good_mod" / "impl.py").is_file())
+            self.assertEqual(h_obj.describe().get("modules_count"), 1)
+
+        # 4) WS-1 <-> WS-3 seam: Colab Cell 4 _probe_run_models_ready sends quota_probe=True, refresh=True
+        #    and _needs_service_down_resume handles deadline_relay_checkpoint and rolling_over
+        for rel_nb in (self.rel.MODE_A_TEMPLATE, self.rel.MODE_B_TEMPLATE):
+            nb = json.loads((REPO_ROOT / rel_nb).read_text(encoding="utf-8"))
+            c4 = "".join(nb["cells"][4]["source"])
+            tree = ast.parse(c4)
+            wanted = {"_is_quota_or_outage_error", "_needs_service_down_resume", "_probe_run_models_ready"}
+            ns: dict[str, object] = {
+                "os": __import__("os"),
+                "urllib": __import__("urllib.error"),
+                "DOMAIN_EVOLVE_CFGS": {},
+                "_BASE_EVOLVE_CFG": {"model": "ink/m1", "evolver_model": "ink/m1"},
+                "_format_http_error": lambda e: str(e),
+            }
+            seen_api: list[tuple[str, str, dict[str, object]]] = []
+
+            def _mock_api(
+                method: str,
+                path: str,
+                body: dict[str, object],
+                timeout: float = 30.0,
+                _out: list[tuple[str, str, dict[str, object]]] = seen_api,
+            ) -> dict[str, object]:
+                _out.append((method, path, dict(body)))
+                return {"model": body["model"], "ok": True, "status": "ok", "note": "ok", "quota_exhausted": False}
+
+            ns["_api"] = _mock_api
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                    seg = ast.get_source_segment(c4, node)
+                    assert seg is not None
+                    exec(compile(seg, f"{rel_nb}:{node.name}", "exec"), ns)
+
+            ok_p, _ = ns["_probe_run_models_ready"]("s1", {"quota_exhausted": True, "model": "ink/m1"})
+            self.assertTrue(ok_p)
+            self.assertEqual(len(seen_api), 1)
+            self.assertEqual(seen_api[0][1], "/api/models/check")
+            self.assertTrue(seen_api[0][2].get("refresh"))
+            self.assertTrue(seen_api[0][2].get("quota_probe"))
+
+            # Reject when chk reports quota_exhausted=True even if ok=True
+            ns["_api"] = lambda m, p, b, timeout=30.0: {"ok": True, "note": "ok", "quota_exhausted": True}
+            ok_q, _ = ns["_probe_run_models_ready"]("s1", {"quota_exhausted": True, "model": "ink/m1"})
+            self.assertFalse(ok_q)
+
+            # _needs_service_down_resume handles deadline_relay_checkpoint and skips rolling_over
+            self.assertTrue(
+                ns["_needs_service_down_resume"]({"status": "stopped", "stop_reason": "deadline_relay_checkpoint"})
+            )
+            self.assertFalse(
+                ns["_needs_service_down_resume"](
+                    {"status": "failed", "stop_reason": "service_down", "rolling_over": True}
+                )
+            )
+
     def test_live_repo_colab_templates_and_dist_release_pass_check(self) -> None:
-        # Always validates live colab/ templates (AST, NEON overlay, V44 contracts, SHA parity vs deterministic src/)
-        # & core purity; when dist/ artifacts exist (after --release v44), validates tarball & all 6 V44 notebooks too.
+        # Always validates live colab/ templates (AST, NEON overlay, V45 contracts, SHA parity vs deterministic src/)
+        # & core purity; when dist/ artifacts exist (after --release v45), validates tarball & all 6 V45 notebooks too.
         has_dist = (REPO_ROOT / self.rel.SRC_TARBALL_REL).is_file()
         errors = self.rel.check_release(REPO_ROOT, release_tag=self.rel.DEFAULT_RELEASE, require_dist=has_dist)
         self.assertEqual(errors, [], f"Live repo release sync errors: {errors}")

@@ -181,7 +181,7 @@ from ..harness import (
     term_problems,
 )
 from ..harness import modules as harness_modules_mod
-from ..harness.modules import load_modules_from_dir, scan_predictor_module_usage
+from ..harness.modules import load_modules_isolated_from_dir, scan_predictor_module_usage
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
 from ..kernel.ledger import Ledger, LedgerConflict, RunWriterLease, writer_lease
@@ -5326,7 +5326,7 @@ class Evolution:
 
         seen_health: set[int] = set()
         total = 0.0
-        for gate in self._gates.values():
+        for gate in (getattr(self, "_gates", None) or {}).values():
             health = getattr(gate, "_health", gate)
             hid = id(health)
             if hid in seen_health:
@@ -8898,11 +8898,13 @@ class Evolution:
         with contextlib.suppress(Exception):
             inc_mdir = inc_root / "modules"
             if inc_mdir.is_dir() and not inc_mdir.is_symlink():
-                inc_mods = {m.id for m in load_modules_from_dir(inc_mdir) if m.is_predictor_callable}
+                inc_loaded, _ = load_modules_isolated_from_dir(inc_mdir)
+                inc_mods = {m.id for m in inc_loaded if m.is_predictor_callable}
         with contextlib.suppress(Exception):
             cand_mdir = cand_root / "modules"
             if cand_mdir.is_dir() and not cand_mdir.is_symlink():
-                cand_specs = [m for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable]
+                cand_loaded, _ = load_modules_isolated_from_dir(cand_mdir)
+                cand_specs = [m for m in cand_loaded if m.is_predictor_callable]
         real_new_specs = []
         for mod_spec in sorted(cand_specs, key=lambda m: m.id):
             if mod_spec.id in inc_mods:
@@ -15030,7 +15032,7 @@ class Evolution:
             inc_mods_p = inc_root_b / "modules"
             if inc_mods_p.is_dir() and not inc_mods_p.is_symlink():
                 with contextlib.suppress(Exception):
-                    inc_mod_count_b = len(load_modules_from_dir(inc_mods_p))
+                    inc_mod_count_b = len(load_modules_isolated_from_dir(inc_mods_p)[0])
         stagnant_b, monolith_growing_b = self._carryover_rollover_lineage_signals(
             run_id,
             view,

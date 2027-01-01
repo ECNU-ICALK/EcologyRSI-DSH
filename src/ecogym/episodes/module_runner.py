@@ -22,9 +22,9 @@ from ..harness.modules import (
     ModuleSpec,
     copy_module_python_tree,
     load_modules,
-    load_modules_from_dir,
-    materialize_modules_from_dir,
-    materialize_modules_package,
+    load_modules_isolated_from_dir,
+    materialize_modules_from_dir_isolated,
+    materialize_modules_package_isolated,
 )
 from ..kernel.canonical import jsonable
 from ..kernel.fs import CopyError, copy_regular_tree
@@ -1949,7 +1949,7 @@ def _stage_module_package(
     pkg_root = stage_dir / RUNTIME_MODULES_PACKAGE
     if modules_root is not None:
         with contextlib.suppress(ValueError, OSError):
-            materialize_modules_from_dir(modules_root, pkg_root)
+            materialize_modules_from_dir_isolated(modules_root, pkg_root)
     pkg_root.mkdir(parents=True, exist_ok=True)
     if not (pkg_root / "__init__.py").is_file():
         (pkg_root / "__init__.py").write_text("", encoding="utf-8")
@@ -2153,17 +2153,16 @@ def run_audit_rule_modules(
 ) -> tuple[list[str], list[str]]:
     """Run all ``scope == 'audit_rule'`` modules inside ``confine_program()``; returns ``(warnings, errors)``."""
 
-    try:
-        specs = [s for s in load_modules_from_dir(modules_root) if s.is_audit_rule]
-    except (ValueError, OSError) as exc:
-        return [], [f"audit_rule modules load error: {exc}"]
+    all_specs, load_errors = load_modules_isolated_from_dir(modules_root)
+    specs = [s for s in all_specs if s.is_audit_rule]
     if not specs:
-        return [], []
+        return [], [f"audit_rule modules load error: {err}" for err in load_errors]
     if runtime is None or not getattr(runtime, "python", None):
-        return [], ["audit_rule modules skipped: no sandbox runtime"]
+        return [], [*(f"audit_rule modules load error: {err}" for err in load_errors),
+                    "audit_rule modules skipped: no sandbox runtime"]
 
     warnings: list[str] = []
-    errors: list[str] = []
+    errors: list[str] = [f"audit_rule modules load error: {err}" for err in load_errors]
     files_payload = dict(files) if isinstance(files, Mapping) else [str(f) for f in files]
 
     for spec in specs:
@@ -2251,13 +2250,13 @@ def _stage_program_for_probe(
     explicit_mod = Path(modules_dir) if modules_dir is not None else None
     if explicit_mod is not None and explicit_mod.is_dir() and not explicit_mod.is_symlink():
         with contextlib.suppress(ValueError, OSError):
-            materialize_modules_from_dir(explicit_mod, stage_dir / RUNTIME_MODULES_PACKAGE)
+            materialize_modules_from_dir_isolated(explicit_mod, stage_dir / RUNTIME_MODULES_PACKAGE)
     elif program_dir.name == "template" and (program_dir.parent / "modules").is_dir():
         with contextlib.suppress(ValueError, OSError):
-            materialize_modules_package(program_dir.parent, stage_dir / RUNTIME_MODULES_PACKAGE)
+            materialize_modules_package_isolated(program_dir.parent, stage_dir / RUNTIME_MODULES_PACKAGE)
     elif (program_dir / "modules").is_dir() and not (program_dir / "modules").is_symlink():
         with contextlib.suppress(ValueError, OSError):
-            materialize_modules_package(program_dir, stage_dir / RUNTIME_MODULES_PACKAGE)
+            materialize_modules_package_isolated(program_dir, stage_dir / RUNTIME_MODULES_PACKAGE)
 
 
 def _normalize_reference_schema(reference_schema: Mapping[str, object] | None) -> dict[str, Any] | None:

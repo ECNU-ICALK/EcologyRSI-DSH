@@ -53,7 +53,7 @@ from ..data.spec import (
 )
 from ..evaluation.gates import objective_interval
 from ..evaluation.harness import Bench, Evaluation, StageData
-from ..harness.modules import RUNTIME_MODULES_PACKAGE, materialize_modules_package
+from ..harness.modules import RUNTIME_MODULES_PACKAGE, materialize_modules_package_isolated
 from ..protocol.baselines import baseline_values
 from ..protocol.origins import blocks, eligible, eligible_cells
 from ..protocol.panel_cv import PanelPreSplit, select_panel_pre_split
@@ -1327,7 +1327,7 @@ def _fresh_copy(source: Path, target: Path) -> None:
         and not (target / RUNTIME_MODULES_PACKAGE).exists()
     ):
         with contextlib.suppress(ValueError, OSError):
-            materialize_modules_package(source.parent, target / RUNTIME_MODULES_PACKAGE)
+            materialize_modules_package_isolated(source.parent, target / RUNTIME_MODULES_PACKAGE)
 
 
 def _is_valid_ipc_dir(ipc_dir: Path, expected_ipc: Path | None = None) -> bool:

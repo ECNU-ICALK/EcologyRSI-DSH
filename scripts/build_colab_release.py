@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v44"
+DEFAULT_RELEASE = "v45"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -123,23 +123,22 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于第二轮 `10:12Z`（+3.34h）4 路实跑增量法医审计完成 V44 根因闭环——"
-    "Mode B 修复 `evolver.py` 幻象 `model_context.capabilities` 导致的预装 Chronos TSFM 误锁死"
-    "（`bridge_status=ecogym_models_missing_package`），并在 `acquired_registry.json` 持久化 "
-    "`sandbox_accessible`/`storage_scope` 与离线 `capability_probe`（区分宿主机 HF 缓存与 "
-    "`ECOGYM_ACQUIRED_MODELS_DIR`，自愈旧版 0 字节回退存根），新增 `ecogym_train_sdk.find_acquired_model_dir` "
-    "路径解析与自定义训练器灾难性极低分预警；"
-    "短面板序列模型新增尺度不变严重 OOD 过拟合安全门控（`severe_ood_overfit_marginal_gain` 及 `pre_uq_sign_inversion` "
-    "前后端 `policy_contract`/`broker`/`evolver` 全链对齐）、内置序列训练器 OOD 自动在线适应评估以及"
-    "隐藏集负增益家族转向引导；"
-    "进化与门控侧保护非在任 `beam_parent` 派生不覆盖积累的 `memory/lessons.md` 并拦截无故清空经验库、"
-    "豁免核心因果不变性标签（`control_monotonicity` 等）被错误 `REFUTE` 为 `overfit_trap`、"
-    "按 `model_tools.json` 多模型槽位缩放重复 IPC 提醒阈值、在 `_HOOK_RUNNER` 彻底隔离用户 `audit()` 的 `stdout` 输出、"
-    "修复扁平变体误将 `modules/*/contract_test.py` 判为临时脚本、"
-    "统一 `evolver`/`gates`/`suite`/`loop` 的 `pareto_modularize` 跨层谓词"
-    "（支持 `new_module_lines >= 100` 且精简 `>= 50` 行）并规范化 `scikit-learn` 别名、"
-    "收敛 `antipatch` `ast.For` 标签元组误报与 `>=95%/err_corr>=0.99` 极端克隆旁路，"
-    "并在 `triage.md` 高亮正增益在任 VOI 探针修复。"
+    "基于第三轮 11 路双账号跨夜全量法医审计与 V40→V44 生命周期考古完成 V45 根因闭环——"
+    "【生命周期与 24h 续跑】`gateway.py`/`providers.py`/`lifecycle.py`/`agent.py`/`verify.py`/`loop.py`/`fold.py` "
+    "解析 429/402 响应体精准区分永久计费配额枯竭（`quota_exhausted`）与瞬态限流、禁止 16-token 假活探针绕过 "
+    "180m 熔断窗、留出验证新增跨作业配额熔断保护已评分回合、中段 `deadline_relay_checkpoint` 转为干净 "
+    "`wall_clock_deadline` 收官、活跃轮次计时剔除宕机空档并修正 `c=4` 波次下界；`service.py` 与 Colab Cell 1/3/4 "
+    "全链贯通 `vm_born_ts` / `vm_hard_cap_hours=23.0`（L4/T4 均支持 `ECOGYM_COLAB_GPU_SAFE_CAP_HOURS`）与 "
+    "`min_rollover_vm_hours=4.0` 钳位及旧 VM 延后滚动（`ROLLOVER_DEFERRED`）、`service_down`/`quota_exhausted` "
+    "保活自动续跑（`/api/models/check` 显式透传 `quota_probe=True, refresh=True`）、公网隧道主动 HTTP 探活、"
+    "启动错误结构化解码+`finally: INIT_SYNC` 以及硬件降并发真实标签；"
+    "【模块故障隔离与进化器鲁棒性】`harness/modules.py`/`harness/__init__.py`/`evolver.py`/`loop.py`/`judge.py`/`tools.py`/"
+    "`module_runner.py` 全面实现单模块故障隔离（不再因单个坏目录丢弃全部有效兄弟模块）与 `harness_modules` 导入符号 "
+    "AST 静态校验 + 宽泛 `except` 告警；`experience.py`/`playbook.py` 保护通过的 `pareto_modularize` 兄弟免遭误判 "
+    "`INEFFECTIVE_NOOP`/`REFUTE`；新增冷启动单任务塌陷诊断、`submit_full` 24 样本探针预算公平缩放与运行陡降预警，"
+    "以及 `granite-tsfm>=0.3` 下载前 ABI 预检；"
+    "【零泄漏稀疏分区】`protocol/partitions.py` 在严格锁定全局 `validation`/`final_test` 日历的前提下为晚部署稀疏站点"
+    "自适应局部 `fit_end`，一次性解除 `NEON_TOOK` 对 `aquatics.neon.daily@1` 及 4 个多域套件的预检阻塞。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -752,10 +751,13 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
         "_needs_service_down_resume" not in c4_src
         or "ECOGYM_SERVICE_DOWN_WAIT_HOURS" not in c4_src
         or "/api/models/check" not in c4_src
+        or '"quota_probe"' not in c4_src
+        or '"refresh": True' not in c4_src
+        or "deadline_relay_checkpoint" not in c4_src
         or "KEEPALIVE_AUTO_RESUME" not in c4_src
     ):
         errors.append(
-            f"{nb_path}:cell4: missing LC-2 bounded keepalive auto-resume for service_down/quota_exhausted runs"
+            f"{nb_path}:cell4: missing LC-2 bounded keepalive auto-resume / quota_probe / relay-checkpoint parity"
         )
     if "ROLLOVER_DEFERRED" not in c4_src or "insufficient_vm_lifetime" not in c4_src:
         errors.append(f"{nb_path}:cell4: missing LC-3 rollover deferral handling (ROLLOVER_DEFERRED)")

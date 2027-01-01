@@ -321,22 +321,33 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                 c4 = "".join(nb["cells"][4]["source"])
                 tree = ast.parse(c4)
                 # Extract Cell 4's top-level recovery/rollover helper defs and `if AUTO_START_IF_MISSING:` block
+                # (which V45 LC-6d wraps inside `try: ... finally: INIT_SYNC`).
+                helper_names = {
+                    "_needs_holdout_recovery",
+                    "_eligible_for_rollover",
+                    "_format_effective_evo_label",
+                    "_clamp_vm_deadline",
+                    "_format_http_error",
+                    "_print_rollover_deferred_notice",
+                    "_report_rollover_outcomes",
+                }
                 helper_segs = [
                     ast.get_source_segment(c4, node)
                     for node in tree.body
-                    if isinstance(node, ast.FunctionDef)
-                    and node.name in ("_needs_holdout_recovery", "_eligible_for_rollover")
+                    if isinstance(node, ast.FunctionDef) and node.name in helper_names
                 ]
                 start_if = next(
                     node
-                    for node in tree.body
+                    for node in ast.walk(tree)
                     if isinstance(node, ast.If)
                     and isinstance(node.test, ast.Name)
                     and node.test.id == "AUTO_START_IF_MISSING"
                 )
                 start_seg = ast.get_source_segment(c4, start_if)
                 assert start_seg is not None
-                block_src = "\n\n".join([*(s for s in helper_segs if s), start_seg])
+                import textwrap
+
+                block_src = "\n\n".join([*(s for s in helper_segs if s), textwrap.dedent(start_seg)])
 
                 def _run_block(
                     latest_run: dict[str, Any],
@@ -360,14 +371,25 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                         "launched_count": 0,
                         "STAGGER_LAUNCH_SECONDS": 0,
                         "VM_BORN_FILE": Path("/tmp/unused_vm_born_ts"),
+                        "VM_BORN_TS": time.time(),
                         "EVO_START_FILE": Path("/tmp/unused_evo_start_ts"),
                         "ECOGYM_COLAB_MAX_HOURS": 24.0,
+                        "ECOGYM_VM_HARD_CAP_HOURS": 23.0,
+                        "ECOGYM_MIN_ROLLOVER_VM_HOURS": 4.0,
+                        "_VM_LIFECYCLE_FIELDS": {
+                            "vm_born_ts": time.time(),
+                            "vm_hard_cap_hours": 23.0,
+                            "min_rollover_vm_hours": 4.0,
+                        },
+                        "_deferred_rollover_runs": set(),
+                        "_startup_errors": [],
                         "ECOGYM_AUTO_ROLLOVER": False,
                         "ECOGYM_MAX_ROLLOVERS": 8,
                         "ECOGYM_CHAIN_HARNESS": "",
                         "ECOGYM_CONCURRENCY": 8,
                         "DOMAIN_EVOLVE_CFGS": {},
                         "os": os,
+                        "re": __import__("re"),
                         "time": time,
                         "json": json,
                         "urllib": urllib,
