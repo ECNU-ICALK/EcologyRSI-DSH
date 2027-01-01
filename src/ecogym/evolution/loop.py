@@ -127,6 +127,7 @@ from ..episodes.outcome import (
     episode_has_accepted_submission,
     is_provider_starved,
 )
+from ..episodes.providers import is_quota_exhausted_error
 from ..episodes.runner import STALL_SHARE, WEAK_START_THRESHOLD, EpisodeConfig, run_episode
 from ..episodes.sandbox import SandboxUnavailable, discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import (
@@ -4218,6 +4219,44 @@ def _safe_behavior(harness: Any, fallback: str) -> str:
         return fallback
 
 
+class _DeadlineWindDown(RunStopped):
+    """Internal mid-round relay checkpoint deadline signal converted to a clean ``wall_clock_deadline`` finish.
+
+    Subclasses ``RunStopped`` so direct callers/tests of ``_relay_propose`` still observe ``RunStopped``
+    with ``stop_reason == 'deadline_relay_checkpoint'``, while ``Evolution._rounds`` converts it into a
+    clean ``evolve_finished`` (``reason='wall_clock_deadline'``) preserving the last adopted incumbent
+    and allowing ``auto_verify_on_finish`` + ``auto_rollover`` to run cleanly.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        generation: int,
+        stage: int,
+        total_stages: int,
+        remaining_seconds: float,
+        next_stage_est: float,
+        reserve_seconds: float,
+    ) -> None:
+        super().__init__(message)
+        self.generation = int(generation)
+        self.stage = int(stage)
+        self.total_stages = int(total_stages)
+        self.remaining_seconds = float(remaining_seconds)
+        self.next_stage_est = float(next_stage_est)
+        self.reserve_seconds = float(reserve_seconds)
+
+
+def _gate_confirm(gate: Any, error: str, *, quota_exhausted: bool = False) -> bool:
+    """Invoke ``gate.confirm`` with ``quota_exhausted`` while remaining compatible with 1-arg test doubles."""
+
+    try:
+        return bool(gate.confirm(error, quota_exhausted=quota_exhausted))
+    except TypeError:
+        return bool(gate.confirm(error))
+
+
 def _require_replies(entries: list[dict[str, Any]]) -> None:
     """Stop the run (resumably) when no episode of a round ran, after retries: ``HostFailure`` when every attempt
     failed on this machine (``error``), else ``ServiceDown`` (no model reply: the provider is down or refusing;
@@ -4231,8 +4270,98 @@ def _require_replies(entries: list[dict[str, Any]]) -> None:
         if all(entry.get("status") == "error" for entry in entries):
             raise HostFailure("no episode of this round ran: this machine failed every attempt, not the model "
                               f"service (after retries): {reasons}")
+        is_quota = any(
+            bool(entry.get("quota_exhausted"))
+            or is_quota_exhausted_error(None, str(entry.get("upstream_error") or entry.get("error") or ""))
+            for entry in entries
+        )
         raise ServiceDown(f"no episode of this round ran (no model reply or a host error, after retries): {reasons}",
-                          outage=all(entry.get("status") == "infra_failed" for entry in entries))
+                          outage=all(entry.get("status") == "infra_failed" for entry in entries),
+                          quota_exhausted=is_quota)
+
+
+def _detect_mass_provider_starvation(
+    entries: Sequence[Mapping[str, Any]],
+    tasks: Sequence[TaskSpec],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    required_replicates: int,
+    incumbent_pool: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> tuple[bool, bool, str]:
+    """Detect mid-round mass ``provider_starved`` / ``quota_exhausted`` failures that would poison comparisons.
+
+    Returns ``(triggered, is_quota_exhausted, error_summary)``. Never triggers on routine 1-2 crashed/timeout
+    replicates without provider starvation or billing quota exhaustion.
+    """
+
+    fresh = [e for e in entries if not e.get("reused") and not e.get("fast_track")]
+    if not fresh or not tasks:
+        return False, False, ""
+    quota_entries = [
+        e for e in fresh
+        if bool(e.get("quota_exhausted"))
+        or is_quota_exhausted_error(None, str(e.get("upstream_error") or e.get("error") or ""))
+    ]
+    starved_entries = [
+        e for e in fresh
+        if bool(e.get("provider_starved"))
+        or (
+            e.get("status") == "infra_failed"
+            and bool(e.get("upstream_error") or e.get("quota_exhausted"))
+        )
+    ]
+    if not quota_entries and not starved_entries:
+        return False, False, ""
+    max_under_rep = max(1, len(tasks) // 4) if required_replicates >= 2 else 0
+    has_missing_or_blocked = False
+    if not candidates:
+        # Gen-0 baseline: check incumbent task coverage
+        for task in tasks:
+            inc_ok = [e for e in entries if e.get("role") == "incumbent" and e.get("task") == task.id and usable(e)]
+            if len(inc_ok) < 1:
+                has_missing_or_blocked = True
+                break
+    else:
+        for cand in candidates:
+            cname = str(cand.get("name") or "")
+            if any(e.get("status") == "pruned" and e.get("candidate") == cname for e in entries):
+                continue
+            miss_n = 0
+            under_n = 0
+            for task in tasks:
+                own_ok = [
+                    e for e in entries
+                    if e.get("role") == "candidate" and e.get("candidate") == cname
+                    and e.get("task") == task.id and usable(e)
+                ]
+                if incumbent_pool is not None:
+                    inc_ok = list(incumbent_pool.get(task.id, ()))
+                else:
+                    inc_ok = [
+                        e for e in entries
+                        if e.get("role") == "incumbent" and e.get("task") == task.id and usable(e)
+                    ]
+                have = min(len(own_ok), len(inc_ok))
+                if have < 1:
+                    miss_n += 1
+                elif have < required_replicates:
+                    under_n += 1
+            if miss_n > 0 or under_n > max_under_rep:
+                has_missing_or_blocked = True
+                break
+    if not has_missing_or_blocked:
+        return False, False, ""
+    is_quota = bool(quota_entries)
+    mass_starved = len(starved_entries) >= 2 and (len(starved_entries) / max(1, len(fresh))) >= 0.25
+    if not (is_quota or mass_starved):
+        return False, False, ""
+    source = quota_entries if quota_entries else starved_entries
+    counts = collections.Counter(
+        str(e.get("upstream_error") or e.get("error") or e.get("status") or "provider_starved")[:300]
+        for e in source
+    )
+    summary = "; ".join(f"{cnt}× {msg}" if cnt > 1 else msg for msg, cnt in counts.most_common(3))[:800]
+    return True, is_quota, summary
 
 
 def latest_version(ledger: Ledger, train: Sequence[str], *, method_research: str,
@@ -5154,6 +5283,58 @@ class Evolution:
             assume_two_arms=assume_two_arms,
         )
 
+    def _hydrate_round_wall_seconds(self, view: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Attach persisted active ``wall_seconds`` from ``round_finished`` ledger events onto a shallow view copy."""
+
+        rounds = view.get("rounds")
+        run_id = str(view.get("run_id") or getattr(self, "_active_run_id", "") or "").strip()
+        if (
+            not run_id
+            or not isinstance(rounds, Sequence)
+            or not rounds
+            or not isinstance(self.ledger_path, Path)
+            or not self.ledger_path.is_file()
+        ):
+            return view
+        needs_hydration = any(
+            isinstance(r, Mapping) and r.get("finished") and r.get("wall_seconds") is None
+            for r in rounds
+        )
+        if not needs_hydration:
+            return view
+        by_gen: dict[int, float] = {}
+        with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
+            for ev in ledger.events(run_id, "round_finished"):
+                ws = finite_float(ev.body.get("wall_seconds"))
+                gen_v = ev.body.get("generation")
+                if ws is not None and ws > 0.0 and isinstance(gen_v, int) and not isinstance(gen_v, bool):
+                    by_gen[int(gen_v)] = float(ws)
+        if not by_gen:
+            return view
+        hydrated_rounds = []
+        for r in rounds:
+            if isinstance(r, Mapping) and r.get("finished") and r.get("wall_seconds") is None:
+                gen_v = r.get("generation")
+                if isinstance(gen_v, int) and not isinstance(gen_v, bool) and int(gen_v) in by_gen:
+                    hydrated_rounds.append({**r, "wall_seconds": by_gen[int(gen_v)]})
+                    continue
+            hydrated_rounds.append(r)
+        return {**view, "rounds": hydrated_rounds}
+
+    def _current_outage_seconds(self) -> float:
+        """Cumulative outage wait seconds across distinct health tracks watched by this run."""
+
+        seen_health: set[int] = set()
+        total = 0.0
+        for gate in self._gates.values():
+            health = getattr(gate, "_health", gate)
+            hid = id(health)
+            if hid in seen_health:
+                continue
+            seen_health.add(hid)
+            total += float(getattr(gate, "total_outage_seconds", 0.0) or 0.0)
+        return total
+
     def _deadline_wind_down_needed(
         self,
         view: Mapping[str, Any],
@@ -5164,6 +5345,7 @@ class Evolution:
         deadline = getattr(self.config, "deadline_unix", None)
         if deadline is None:
             return None
+        view = self._hydrate_round_wall_seconds(view)
         now = time.time()
         remaining = float(deadline) - now
         reserve = self._holdout_verify_reserve_seconds(view, assume_two_arms=(generation >= 1))
@@ -5540,8 +5722,14 @@ class Evolution:
                     raise
                 except ServiceDown as error:  # the model service stayed down: resumable, by the service once it answers
                     self.cancel.set()
-                    self._log(run_id, "evolve_failed", {"error": f"ServiceDown: {error}"[:2000],
-                                                        "reason": "service_down" if error.outage else None})
+                    is_quota = bool(getattr(error, "quota_exhausted", False)) or is_quota_exhausted_error(
+                        None, str(error)
+                    )
+                    self._log(run_id, "evolve_failed", {
+                        "error": f"ServiceDown: {error}"[:2000],
+                        "reason": "service_down" if error.outage else None,
+                        **({"quota_exhausted": True} if is_quota else {}),
+                    })
                     raise
                 except BaseException as error:
                     self.cancel.set()
@@ -5638,6 +5826,51 @@ class Evolution:
                 if wind_down is not None:
                     self._deadline_wind_down = wind_down
                     return None
+                def _run_round_with_deadline_guard(
+                    cur_v: dict[str, Any],
+                    cur_s: State,
+                    *,
+                    graduated_candidate: dict[str, Any] | None = None,
+                ) -> bool:
+                    """Run one round; True if mid-round relay checkpoint triggered wall_clock_deadline."""
+
+                    try:
+                        if graduated_candidate is not None:
+                            self._round(run_id, cur_v, cur_s, graduated_candidate=graduated_candidate)
+                        else:
+                            self._round(run_id, cur_v, cur_s)
+                    except _DeadlineWindDown as wd_exc:
+                        # Convert mid-round relay deadline exit into a clean wall_clock_deadline finish
+                        # (preserving the last adopted incumbent and allowing auto_verify + auto_rollover).
+                        self.stop_reason = None
+                        cur_view = self.view(run_id)
+                        done_gens = [
+                            int(r.get("generation") or 0)
+                            for r in (cur_view.get("rounds") or ())
+                            if isinstance(r, Mapping) and r.get("finished")
+                        ]
+                        self._deadline_wind_down = {
+                            "ended_early": True,
+                            "reason": "wall_clock_deadline",
+                            "wind_down_origin": "deadline_relay_checkpoint",
+                            "checkpointed_generation": int(wd_exc.generation),
+                            "checkpointed_relay_stage": int(wd_exc.stage),
+                            "total_relay_stages": int(wd_exc.total_stages),
+                            "deadline_unix": (
+                                round(float(self.config.deadline_unix), 3)
+                                if self.config.deadline_unix is not None
+                                else None
+                            ),
+                            "remaining_seconds": round(float(wd_exc.remaining_seconds), 1),
+                            "estimated_next_stage_seconds": round(float(wd_exc.next_stage_est), 1),
+                            "holdout_verify_reserve_seconds": round(float(wd_exc.reserve_seconds), 1),
+                            "planned_generations": int(self.config.generations),
+                            "last_generation": max(done_gens) if done_gens else -1,
+                            "skipped_generation": int(wd_exc.generation),
+                        }
+                        return True
+                    return False
+
                 if state.generation == 1:
                     if self._should_run_bootstrap(view, state):
                         grad_cand = self._run_bootstrap(run_id, view, state, stop=stop)
@@ -5650,14 +5883,17 @@ class Evolution:
                             self._deadline_wind_down = wind_down_post_boot
                             return None
                         if grad_cand is not None:
-                            self._round(run_id, view, state, graduated_candidate=grad_cand)
+                            if _run_round_with_deadline_guard(view, state, graduated_candidate=grad_cand):
+                                return None
                             continue
                     else:
                         pending_grad = self._pending_graduated_candidate(view, state)
                         if pending_grad is not None:
-                            self._round(run_id, view, state, graduated_candidate=pending_grad)
+                            if _run_round_with_deadline_guard(view, state, graduated_candidate=pending_grad):
+                                return None
                             continue
-                self._round(run_id, view, state)
+                if _run_round_with_deadline_guard(view, state):
+                    return None
         finally:
             self._active_stop = prev_stop
 
@@ -10717,6 +10953,15 @@ class Evolution:
             ):
                 inc_refresh_tasks = {str(k): int(v) for k, v in plan["incumbent_refresh_tasks"].items()}
         full_incumbent_reused = bool(reused_incumbent) and not inc_refresh_tasks
+        round_seg_mono = time.monotonic()
+        round_seg_outage0 = self._current_outage_seconds()
+        prior_round_active_s = _prior_round_active_seconds(unfinished_same) if unfinished_same else 0.0
+
+        def _active_round_wall_seconds() -> float:
+            seg_elapsed = max(0.0, time.monotonic() - round_seg_mono)
+            seg_outage = max(0.0, self._current_outage_seconds() - round_seg_outage0)
+            return round(max(0.1, prior_round_active_s + max(0.0, seg_elapsed - seg_outage)), 1)
+
         self._log(run_id, "round_started", {"generation": generation, "incumbent": incumbent.digest, "owner": owner(),
                                             "expert_until": snapshot.until, "guidance": snapshot.guidance,
                                             **({"resume_plan": plan["id"],
@@ -11011,6 +11256,7 @@ class Evolution:
                 "generation": generation, "incumbent": incumbent.digest,
                 "adopted": None, "outcome": outcome,
                 "frontier": next_frontier,
+                "wall_seconds": _active_round_wall_seconds(),
             })
             if is_relay_empty:
                 self._record_round_playbook(run_id, generation)
@@ -11087,6 +11333,36 @@ class Evolution:
                 run_id, generation, jobs, snapshot, plan["id"],
                 **_filter_optional_kwargs(self._episodes, ep_opt_kwargs),
             )
+            starved_hit, starved_quota, starved_summary = _detect_mass_provider_starvation(
+                entries,
+                self.tasks,
+                [] if generation == 0 else eval_candidates_for_agent,
+                required_replicates=1 if fast_tracked else self.config.repeats,
+            )
+            if starved_hit:
+                starve_gate = self._gate(self.config.model or incumbent.agent.model)
+                if starve_gate is not None and starve_gate.limit > 0:
+                    if _gate_confirm(starve_gate, starved_summary, quota_exhausted=starved_quota):
+                        starve_gate.wait(self.cancel)
+                    # Outage recovered within outage_minutes: re-run only missing/starved slots (already-finished
+                    # usable episodes are recovered from ledger under plan["id"] automatically).
+                    entries = self._episodes(
+                        run_id, generation, jobs, snapshot, plan["id"],
+                        **_filter_optional_kwargs(self._episodes, ep_opt_kwargs),
+                    )
+                    starved_hit, starved_quota, starved_summary = _detect_mass_provider_starvation(
+                        entries,
+                        self.tasks,
+                        [] if generation == 0 else eval_candidates_for_agent,
+                        required_replicates=1 if fast_tracked else self.config.repeats,
+                    )
+                if starved_hit:
+                    raise ServiceDown(
+                        f"round {generation} aborted before partial missing_tasks comparison due to "
+                        f"{'quota exhaustion' if starved_quota else 'mass provider starvation'}: {starved_summary}",
+                        outage=True,
+                        quota_exhausted=starved_quota,
+                    )
             eff_stop = stop if stop is not None else getattr(self, "_active_stop", None)
             stale_tps_refreshed = False
             if (
@@ -11226,6 +11502,7 @@ class Evolution:
             self._log(run_id, "round_finished", {
                 "generation": 0, "incumbent": incumbent.digest, "adopted": None,
                 "outcome": "baseline", "frontier": next_frontier,
+                "wall_seconds": _active_round_wall_seconds(),
             })
             self._record_template_attribution(
                 run_id, generation, plan, jobs, entries, view,
@@ -11772,6 +12049,7 @@ class Evolution:
             "generation": generation, "incumbent": final_incumbent,
             "adopted": adopted["name"] if adopted else None, "outcome": "adopted" if adopted else "kept",
             "frontier": next_frontier,
+            "wall_seconds": _active_round_wall_seconds(),
             **round_mt_agg,
         })
         if not fast_tracked:
@@ -13696,18 +13974,23 @@ class Evolution:
                     or session.get("status") in ("timeout", "tool_loop_aborted", "infra_failed")
                 ):
                     active_settings = replace(active_settings, reasoning_effort=stepped_effort)
+                ev_up_err = str(session.get("upstream_error") or body.get("stalled") or "")
+                ev_is_quota = bool(session.get("quota_exhausted")) or is_quota_exhausted_error(None, ev_up_err)
                 if (
                     gate is not None
                     and not body.get("early_abort")
                     and not body.get("timeout_retry")
                     and not body.get("crashed_retry")
-                    and gate.confirm(session.get("upstream_error") or body.get("stalled") or "")
+                    and _gate_confirm(gate, ev_up_err, quota_exhausted=ev_is_quota)
                 ):
                     gate.wait(self.cancel)  # ServiceDown once the outage outlasts outage_minutes
                 continue
+            ev_up_err = str(session.get("upstream_error") or "")
+            ev_is_quota = bool(session.get("quota_exhausted")) or is_quota_exhausted_error(None, ev_up_err)
             raise ServiceDown(f"the evolver got no model reply: {session.get('upstream_error') or 'service failure'}"
                               if not body.get("stalled") else f"the evolver could not work: {body['stalled']} "
-                              f"({session.get('upstream_error') or 'service failure'})")
+                              f"({session.get('upstream_error') or 'service failure'})",
+                              quota_exhausted=ev_is_quota)
 
     def _salvage_clean_timed_out_candidate(
         self,
@@ -16726,9 +17009,15 @@ class Evolution:
                 )
                 if rem_s < (next_stage_est + reserve_s):
                     self.stop_reason = "deadline_relay_checkpoint"
-                    raise RunStopped(
+                    raise _DeadlineWindDown(
                         f"relay stage {stage}/{total_stages} checkpointed cleanly before deadline "
-                        f"({rem_s:.0f}s remaining < {next_stage_est + reserve_s:.0f}s needed)"
+                        f"({rem_s:.0f}s remaining < {next_stage_est + reserve_s:.0f}s needed)",
+                        generation=generation,
+                        stage=stage,
+                        total_stages=total_stages,
+                        remaining_seconds=rem_s,
+                        next_stage_est=next_stage_est,
+                        reserve_seconds=reserve_s,
                     )
 
         return self._promote_relay_finalists(
@@ -17824,8 +18113,31 @@ class Evolution:
             else:
                 entry.pop("module_telemetry", None)
             entry.pop("error", None)
+            gw_ep = result.get("gateway") if isinstance(result.get("gateway"), Mapping) else {}
+            ep_up_err = str(
+                result.get("upstream_error") or gw_ep.get("quota_exhausted_error") or ""
+            )[:500]
+            ep_is_quota = (
+                bool(result.get("quota_exhausted"))
+                or bool(gw_ep.get("quota_exhausted"))
+                or is_quota_exhausted_error(None, ep_up_err)
+            )
+            if ep_is_quota:
+                entry["quota_exhausted"] = True
+                if ep_up_err:
+                    entry["upstream_error"] = ep_up_err
+            else:
+                entry.pop("quota_exhausted", None)
             if result["status"] != "infra_failed":
-                entry.pop("upstream_error", None)
+                if not ep_is_quota:
+                    entry.pop("upstream_error", None)
+                if ep_is_quota and result["status"] in ("crashed", "timeout"):
+                    if gate is not None and outages < OUTAGE_RERUNS and _gate_confirm(
+                        gate, ep_up_err or "quota_exhausted", quota_exhausted=True
+                    ):
+                        outages += 1
+                        continue
+                    break
                 if result["status"] == "crashed":
                     if failures < self.config.retries:
                         failures += 1
@@ -17864,10 +18176,15 @@ class Evolution:
                             active_effort = stepped
                     continue
                 break
-            entry["upstream_error"] = (result.get("upstream_error") or "")[:500]
-            if gate is not None and outages < OUTAGE_RERUNS and gate.confirm(entry["upstream_error"]):
+            entry["upstream_error"] = ep_up_err
+            if gate is not None and outages < OUTAGE_RERUNS and _gate_confirm(
+                gate, entry["upstream_error"], quota_exhausted=ep_is_quota
+            ):
                 outages += 1  # the service was down: this attempt says nothing about the harness
                 continue
+            if ep_is_quota:
+                # Never hammer SERVICE_RERUNS + retries on permanent billing/quota exhaustion.
+                break
             if unstable < SERVICE_RERUNS:
                 # the service answers a test request, yet the session got no reply or spent most of its time on
                 # failed calls: an unstable provider, not the harness. Counted against ``retries`` these lost the
@@ -18218,19 +18535,136 @@ def _select_voi_probe_tasks(tasks: Sequence[TaskSpec], *, generation: int) -> li
     )
 
 
-def _round_wall_duration_seconds(round_: Mapping[str, Any]) -> float | None:
-    """Observed wall-clock seconds for one finished round from timestamps or telemetry fallback."""
+def _merged_outage_intervals(round_: Mapping[str, Any]) -> list[tuple[float, float]]:
+    """Extract merged ``(start_ts, end_ts)`` outage sleep intervals recorded on one folded round."""
 
-    raw_wall = finite_float(round_.get("wall_seconds"))
-    if raw_wall is not None and raw_wall > 0.0:
-        return float(raw_wall)
+    raw_outages = round_.get("outages")
+    if not isinstance(raw_outages, Sequence) or isinstance(raw_outages, (str, bytes)):
+        return []
+    open_by_model: dict[str, float] = {}
+    intervals: list[tuple[float, float]] = []
+    for item in raw_outages:
+        if not isinstance(item, Mapping):
+            continue
+        at_raw = item.get("at")
+        if not isinstance(at_raw, str):
+            continue
+        with contextlib.suppress(ValueError):
+            ts = datetime.fromisoformat(at_raw).timestamp()
+            kind = str(item.get("kind") or "")
+            m_key = str(item.get("model") or "")
+            if kind == "outage_started":
+                open_by_model[m_key] = ts
+            elif kind == "outage_ended":
+                start_ts = open_by_model.pop(m_key, None)
+                secs = finite_float(item.get("seconds"))
+                if start_ts is not None and ts > start_ts:
+                    intervals.append((start_ts, ts))
+                elif secs is not None and secs > 0.0:
+                    intervals.append((ts - float(secs), ts))
+    if not intervals:
+        return []
+    intervals.sort()
+    merged: list[tuple[float, float]] = [intervals[0]]
+    for st, en in intervals[1:]:
+        prev_st, prev_en = merged[-1]
+        if st <= prev_en:
+            merged[-1] = (prev_st, max(prev_en, en))
+        else:
+            merged.append((st, en))
+    return merged
+
+
+def _outage_overlap_seconds(
+    intervals: Sequence[tuple[float, float]], start_ts: float, end_ts: float
+) -> float:
+    total = 0.0
+    for st, en in intervals:
+        lo = max(start_ts, st)
+        hi = min(end_ts, en)
+        if hi > lo:
+            total += hi - lo
+    return total
+
+
+def _prior_round_active_seconds(round_: Mapping[str, Any], *, before_ts: float | None = None) -> float:
+    """Estimate active execution seconds already completed inside an interrupted round before resume."""
+
+    if not isinstance(round_, Mapping):
+        return 0.0
+    outage_intervals = _merged_outage_intervals(round_)
+    active = 0.0
+    stage_ev_ids: set[int] = set()
+    for st in round_.get("relay_stages") or ():
+        if not isinstance(st, Mapping):
+            continue
+        st_ev = st.get("evolver")
+        if isinstance(st_ev, Mapping):
+            stage_ev_ids.add(id(st_ev))
+        st_wall = finite_float(st.get("wall_seconds"))
+        st_fin_raw = st.get("finished_at")
+        st_start_raw = st.get("started_at")
+        st_fin_ts: float | None = None
+        if isinstance(st_fin_raw, str):
+            with contextlib.suppress(ValueError):
+                st_fin_ts = datetime.fromisoformat(st_fin_raw).timestamp()
+        if before_ts is not None and st_fin_ts is not None and st_fin_ts > before_ts + 1e-3:
+            continue
+        if st_wall is not None and st_wall > 0.0:
+            active += float(st_wall)
+            continue
+        if isinstance(st_start_raw, str) and st_fin_ts is not None:
+            with contextlib.suppress(ValueError):
+                st_start_ts = datetime.fromisoformat(st_start_raw).timestamp()
+                if st_fin_ts > st_start_ts:
+                    out_s = _outage_overlap_seconds(outage_intervals, st_start_ts, st_fin_ts)
+                    active += max(0.0, (st_fin_ts - st_start_ts) - out_s)
+                    continue
+        if isinstance(st_ev, Mapping) and (ev_s := finite_float(st_ev.get("seconds"))) is not None and ev_s > 0.0:
+            active += float(ev_s)
+    if active <= 0.0:
+        ev_obj = round_.get("evolver")
+        if (
+            isinstance(ev_obj, Mapping)
+            and id(ev_obj) not in stage_ev_ids
+            and (s := finite_float(ev_obj.get("seconds"))) is not None
+            and s > 0.0
+        ):
+            active += float(s)
+    return round(active, 1)
+
+
+def _round_wall_duration_seconds(round_: Mapping[str, Any]) -> float | None:
+    """Observed active wall-clock seconds for one finished round, excluding outage/crash downtime."""
+
+    for key in ("wall_seconds", "active_seconds"):
+        raw_wall = finite_float(round_.get(key))
+        if raw_wall is not None and raw_wall > 0.0:
+            return float(raw_wall)
     started_at = round_.get("started_at")
     finished_at = round_.get("finished_at")
     if isinstance(started_at, str) and isinstance(finished_at, str):
         with contextlib.suppress(ValueError):
-            delta = (datetime.fromisoformat(finished_at) - datetime.fromisoformat(started_at)).total_seconds()
-            if math.isfinite(delta) and delta > 0.0:
-                return float(delta)
+            start_ts = datetime.fromisoformat(started_at).timestamp()
+            fin_ts = datetime.fromisoformat(finished_at).timestamp()
+            raw_delta = fin_ts - start_ts
+            if math.isfinite(raw_delta) and raw_delta > 0.0:
+                outage_intervals = _merged_outage_intervals(round_)
+                total_outage = _outage_overlap_seconds(outage_intervals, start_ts, fin_ts)
+                resumed_at = round_.get("resumed_at")
+                if isinstance(resumed_at, str):
+                    with contextlib.suppress(ValueError):
+                        res_ts = datetime.fromisoformat(resumed_at).timestamp()
+                        if start_ts < res_ts <= fin_ts:
+                            post_outage = _outage_overlap_seconds(outage_intervals, res_ts, fin_ts)
+                            post_active = max(0.0, (fin_ts - res_ts) - post_outage)
+                            pre_active = _prior_round_active_seconds(round_, before_ts=res_ts)
+                            combined = min(max(0.0, raw_delta - total_outage), pre_active + post_active)
+                            if combined > 0.0:
+                                return float(combined)
+                active_delta = raw_delta - total_outage
+                if active_delta > 0.0:
+                    return float(active_delta)
     ev_secs = 0.0
     ev_obj = round_.get("evolver")
     if isinstance(ev_obj, Mapping) and (s := finite_float(ev_obj.get("seconds"))) is not None and s > 0.0:
@@ -18484,11 +18918,17 @@ def estimate_upcoming_round_seconds(
     agent_gen_durs: list[float] = []
     obs_agent_ep_durs: list[float] = []
     obs_ft_ep_durs: list[float] = []
+    obs_ev_durs: list[float] = []
     last_relay_all_fast: bool | None = None
     gen0_dur: float | None = None
     for round_ in finished_rounds(view):
         dur = _round_wall_duration_seconds(round_)
         gen = int(round_.get("generation") or 0)
+        ev_obj = round_.get("evolver")
+        if isinstance(ev_obj, Mapping):
+            ev_d = finite_float(ev_obj.get("seconds"))
+            if ev_d is not None and ev_d > 0.0:
+                obs_ev_durs.append(float(ev_d))
         for ep in round_.get("episodes") or ():
             if not isinstance(ep, Mapping) or is_same_run_reuse(ep) or is_zvp_compute_skip(ep):
                 continue
@@ -18506,6 +18946,11 @@ def estimate_upcoming_round_seconds(
             round_relay_all_fast = all(bool(st.get("fast_track")) and not bool(st.get("split_lane")) for st in valid_st)
             last_relay_all_fast = round_relay_all_fast
             for st in valid_st:
+                st_ev = st.get("evolver")
+                if isinstance(st_ev, Mapping):
+                    st_ev_d = finite_float(st_ev.get("seconds"))
+                    if st_ev_d is not None and st_ev_d > 0.0:
+                        obs_ev_durs.append(float(st_ev_d))
                 for ep in st.get("episodes") or ():
                     if not isinstance(ep, Mapping) or is_same_run_reuse(ep) or is_zvp_compute_skip(ep):
                         continue
@@ -18541,11 +18986,24 @@ def estimate_upcoming_round_seconds(
         mid = len(ordered) // 2
         return ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
 
+    def _amortized_waves(raw_waves: int) -> float:
+        # For <=2 waves (e.g. c>=8), preserve exact worst-case wave count. For deeper queues
+        # (low concurrency such as c=4 on T4 with 3-8 waves), model work-stealing pool amortization
+        # (1 tail wave at 1.0x + interior waves at 0.55x) so multi-wave timeouts do not stack 3x too high.
+        if raw_waves <= 2:
+            return float(raw_waves)
+        return 1.0 + 0.55 * float(raw_waves - 1)
+
     suite_obj = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
     suite_train = suite_obj.get("train") or ()
     eff_tasks = max(1, int(n_tasks) or len(suite_train) or 4)
     conc = max(1, int(config.concurrency))
     ev_s = float(config.evolver_minutes) * 60.0
+    eff_ev_s = (
+        min(ev_s, max(0.35 * ev_s, _median(obs_ev_durs[-6:])))
+        if len(obs_ev_durs) >= 2
+        else ev_s
+    )
 
     if fast_track_expected:
         if ft_durs:
@@ -18554,20 +19012,20 @@ def estimate_upcoming_round_seconds(
             ft_med = _median(obs_ft_ep_durs[-16:])
             ft_waves = max(1, math.ceil((eff_tasks * (max(1, int(config.candidates)) + 1)) / conc))
             ft_eval_est = min(1800.0, max(120.0, ft_waves * ft_med))
-            return round(max(300.0, min(2400.0, ev_s * 0.5) + ft_eval_est), 1)
-        return round(max(300.0, min(1800.0, ev_s * 0.5) + 180.0), 1)
+            return round(max(300.0, min(2400.0, eff_ev_s * 0.5) + ft_eval_est), 1)
+        return round(max(300.0, min(1800.0, eff_ev_s * 0.5) + 180.0), 1)
 
     reps = max(1, int(config.repeats))
     stages = max(1, int(config.stages))
     cfg_ep_s = float(config.minutes) * 60.0
     if len(obs_agent_ep_durs) >= 2:
-        med_ep_s = min(1.25 * cfg_ep_s, max(0.5 * cfg_ep_s, _median(obs_agent_ep_durs[-16:])))
+        med_ep_s = min(1.25 * cfg_ep_s, max(0.25 * cfg_ep_s, _median(obs_agent_ep_durs[-16:])))
     else:
         med_ep_s = cfg_ep_s
 
     if generation == 0:
         waves_g0 = max(1, math.ceil((eff_tasks * reps) / conc))
-        analytical_lb = waves_g0 * med_ep_s
+        analytical_lb = _amortized_waves(waves_g0) * med_ep_s
         trailing = gen0_dur if gen0_dur is not None else 0.0
         return round(max(trailing, analytical_lb), 1)
 
@@ -18593,13 +19051,13 @@ def estimate_upcoming_round_seconds(
                 config.candidates, config.relay_candidates, beam_width=config.beam_width
             )
             relay_waves = max(1, math.ceil((batch * relay_cands) / conc))
-            relay_ep_s = stages * relay_waves * med_ep_s
+            relay_ep_s = stages * _amortized_waves(relay_waves) * med_ep_s
     else:
         final_cands = max(1, int(config.candidates))
         relay_ep_s = 0.0
     outer_waves = max(1, math.ceil((eff_tasks * reps * (final_cands + inc_arm)) / conc))
-    outer_ep_s = outer_waves * med_ep_s
-    analytical_wave_lb = ev_s + relay_ep_s + outer_ep_s
+    outer_ep_s = _amortized_waves(outer_waves) * med_ep_s
+    analytical_wave_lb = eff_ev_s + relay_ep_s + outer_ep_s
 
     if stages > 1:
         if eff_stage_fast:
@@ -18614,9 +19072,14 @@ def estimate_upcoming_round_seconds(
         mode_agent_durs = agent_single_durs or agent_gen_durs
     if mode_agent_durs:
         trailing_med = _median(mode_agent_durs[-3:])
+        if len(mode_agent_durs) >= 2:
+            # With >=2 observed active rounds in this mode, trust observed durations with a bounded
+            # safety margin instead of letting an uncalibrated worst-case wave stack inflate by 2-3x.
+            capped_lb = min(analytical_wave_lb, max(trailing_med * 1.25, eff_ev_s + med_ep_s))
+            return round(max(trailing_med, capped_lb), 1)
         return round(max(trailing_med, analytical_wave_lb), 1)
     if gen0_dur is not None:
-        return round(max(gen0_dur + ev_s, analytical_wave_lb), 1)
+        return round(max(gen0_dur + eff_ev_s, analytical_wave_lb), 1)
     return round(analytical_wave_lb, 1)
 
 
