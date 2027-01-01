@@ -316,7 +316,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 #### 3. `<24h` 提前终止、24h 自动续跑与 V45 四工作流闭环总览（`WS-1..WS-4`）
 
 - **为何不到 24h 失效 & 自动续跑是否失效**：3 路活跃 V44 均死于 `2026-12-31 ~18:00–18:32Z` 共享账户 **`429 quota_exceeded`** 叠加 `LC-1`（16-token `ping` 探测误获 HTTP 200 绕过 180m `outage_started`）与 `LC-2`（Colab `--no-auto-resume` + Cell 4 保活忽视 `service_down` + 15m 退出）；`auto_rollover` 触发器本身 **2/2 有效触发**（`#860`, `#888`），但端到端 24h Colab 存在 **8 项实存缺陷（`LC-1..LC-8`）**。
-- **V45 闭环映射（合并后最终全仓单测计数与 V45 `EXPECTED_SRC_SHA` 由集成阶段封签）**：
+- **V45 闭环映射（代码提交 `c2c1be0` · `EXPECTED_SRC_SHA = 096078625948`［`09607862594852ac98945da55f44192d442fc9d7f8761c5976988fbea3fe7178`］· 全仓 `3,196` 项单测全绿）**：
   - **WS-1（`gateway`/`providers`/`lifecycle`/`verify`/`loop`/`service`）**：闭合 `LC-1`（429 JSON 体配额分流 + 真实探活禁绝 16-token 假活 + `verify_holdout` 跨作业熔断保护已锁分回合）、`B8`（饥饿暂停轮次）、`LC-3`（`vm_born_ts`/`vm_hard_cap_hours`/`min_rollover_vm_hours` 死线钳位与旧 VM 延后滚动）、`LC-4`（`deadline_relay_checkpoint` 干净转 `wall_clock_deadline`）、`LC-5`（活跃轮次 `wall_seconds` + 合理 `c=4` 波次下界）、`LC-6a/b/c` 与 `LC-8`；
   - **WS-2（`harness/modules`/`evolver`/`experience`/`playbook`/`tools`/`acquire`）**：闭合 `#64 #3`（单模块故障隔离不吞错丢弃有效兄弟模块）、`#65 B5`（`harness_modules` 导入符号 AST 校验与宽泛 `except` 告警）、`#65 B4`（通过的 `pareto_modularize` 兄弟免判 `INEFFECTIVE_NOOP`/`REFUTE`）、`#64 #4`（冷启动单任务塌陷诊断）、`#65 B6`（`submit_full` 24 样本探针超时比例缩放与陡降预警）与 `#64 #5`（`granite-tsfm` 下载前 ABI 预检）；
   - **WS-3（`protocol/partitions` + `colab/*.ipynb` + `build_colab_release.py`）**：闭合 `NEON_TOOK`（零泄漏稀疏分区一次性解锁 5 套件）、`LC-2`（Cell 4 `service_down`/`quota_exhausted` 有界保活自动 `/resume`）、`LC-3`（23h VM 死线钳位、L4/T4 通用安全上限与延后滚动提示）、`LC-6d`（公网隧道主动 HTTP 探活 + 启动 HTTP 400 解码并 `INIT_SYNC`）与 `#64 #6`（真实硬件降并发标签）；
