@@ -103,6 +103,8 @@ def effective_relay_finalists(requested: int, *, tasks: int, test: str, confiden
 
 STAGE1_FRONT_LOAD_SHARE_2 = 0.56
 STAGE1_FRONT_LOAD_SHARE_N = 0.42
+STAGE1_MODE_B_FRONT_LOAD_SHARE_2 = 0.60
+STAGE1_MODE_B_FRONT_LOAD_SHARE_N = 0.45
 
 
 def effective_relay_stages(relay_stages: int, evolver_minutes: float) -> int:
@@ -119,22 +121,33 @@ def effective_stage_minutes(
     stage: int,
     *,
     front_load: bool = False,
+    model_tools_enabled: bool = False,
 ) -> float:
     """Evolver wall-clock budget for relay ``stage`` (1-indexed), preserving total ``evolver_minutes``.
 
-    When ``front_load`` is True (Stage 1 runs discovery and/or builds Gen 1 templates from cold-start),
-    allocates a slightly larger share to Stage 1 while guaranteeing every stage keeps at least ``MIN_STAGE_MINUTES``.
+    When ``front_load`` or ``model_tools_enabled`` is True (Stage 1 runs discovery, builds cold-start
+    templates, or performs cold Mode B pretrained probing and GPU stage warmups while later stages reuse
+    warmed caches and trained artifacts), allocates a larger share to Stage 1 while guaranteeing every
+    stage keeps at least ``MIN_STAGE_MINUTES`` whenever ``evolver_minutes >= total_stages * MIN_STAGE_MINUTES``.
     """
 
     total = float(evolver_minutes)
+    if not is_finite(total) or total <= 0.0:
+        return 0.0
     stages = max(1, int(total_stages))
     if stages <= 1:
         return round(total, 1)
-    if not front_load or total <= stages * MIN_STAGE_MINUTES:
+    eff_front_load = bool(front_load or model_tools_enabled)
+    if not eff_front_load or total <= stages * MIN_STAGE_MINUTES:
         return round(total / stages, 1)
     reserve_rest = (stages - 1) * MIN_STAGE_MINUTES
     max_s1 = max(MIN_STAGE_MINUTES, total - reserve_rest)
-    target_share = STAGE1_FRONT_LOAD_SHARE_2 if stages == 2 else STAGE1_FRONT_LOAD_SHARE_N
+    if model_tools_enabled:
+        target_share = (
+            STAGE1_MODE_B_FRONT_LOAD_SHARE_2 if stages == 2 else STAGE1_MODE_B_FRONT_LOAD_SHARE_N
+        )
+    else:
+        target_share = STAGE1_FRONT_LOAD_SHARE_2 if stages == 2 else STAGE1_FRONT_LOAD_SHARE_N
     s1 = round(min(max_s1, max(MIN_STAGE_MINUTES, total * target_share)), 1)
     if int(stage) <= 1:
         return s1

@@ -3275,6 +3275,55 @@ def _harness_modules_dir_of(harness_root: Path | None) -> Path | None:
     return mod_dir if (mod_dir.is_dir() and not mod_dir.is_symlink()) else None
 
 
+def _safe_modules_digest(harness: Any) -> str | None:
+    """Deterministic SHA-256 digest of regular files under ``harness.root / 'modules'``, or ``None`` if absent/empty."""
+
+    root = getattr(harness, "root", None)
+    if not isinstance(root, Path):
+        return None
+    mod_dir = _harness_modules_dir_of(root)
+    if mod_dir is None:
+        return None
+    entries: list[tuple[str, Path]] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(mod_dir, topdown=True, followlinks=False):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".") and d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if fname.startswith(".") or fname.endswith(".pyc"):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                entries.append((fpath.relative_to(root).as_posix(), fpath))
+        if not entries:
+            return None
+        sha = hashlib.sha256(b"ecogym.harness-modules/1\n")
+        for rel, fpath in sorted(entries, key=lambda item: item[0]):
+            data = fpath.read_bytes()
+            sha.update(f"{rel}\n{len(data)}\n".encode())
+            sha.update(data)
+        return sha.hexdigest()
+    except OSError:
+        return None
+
+
+def _candidate_has_module_changes(cand: Mapping[str, Any]) -> bool:
+    """True when candidate metadata or diff entries indicate a ``modules/`` change."""
+
+    if cand.get("modules_changed"):
+        return True
+    raw_changes = cand.get("changes")
+    if isinstance(raw_changes, Sequence) and not isinstance(raw_changes, (str, bytes)):
+        for ch in raw_changes:
+            if isinstance(ch, Mapping) and str(ch.get("path") or "").strip().lstrip("./").startswith("modules/"):
+                return True
+    return False
+
+
 def _safe_template_digest(harness: Any) -> str | None:
     root = getattr(harness, "root", None)
     if not isinstance(root, Path) or not (root / "template").is_dir():
@@ -3299,8 +3348,11 @@ def _candidate_fp_keys(
     local predictions and identical non-template shell are caught as duplicates, while strategy-only
     candidates that modify ``instructions.md``/``hooks/``/``[agent]`` get a distinct shell digest and are
     never falsely blocked. In pure-template / fast-track mode, ``template_only`` and ``trivial_doc_edit``
-    candidates also dedup directly on ``template_sig`` because docs are not executed on deterministic
-    fast-track.
+    candidates also dedup across docs using ``template_sig`` scoped by the candidate's active ``modules/``
+    tree digest (``("tpl_mod", modules_digest, tpl_sig)`` when ``modules/`` is present, otherwise
+    ``("tpl_only", tpl_sig)``), so distinct ``pareto_modularize`` refactors (or a modularized refactor vs
+    an unmodularized template) are never falsely deduplicated while identical non-modularizing candidates
+    still deduplicate cleanly.
     """
 
     tpl_sig = _normalize_template_sig(cand.get("template_sig"))
@@ -3314,7 +3366,25 @@ def _candidate_fp_keys(
         template_only or trivial_doc_edit or cand.get("template_only") or cand.get("trivial_doc_edit")
     )
     if fast_track_mode and eff_tpl_only:
-        keys.add(("tpl_only", tpl_sig))
+        raw_mod_dig = cand.get("modules_digest")
+        mod_dig = (
+            raw_mod_dig.strip()
+            if isinstance(raw_mod_dig, str) and raw_mod_dig.strip()
+            else _safe_modules_digest(harness)
+        )
+        if mod_dig:
+            keys.add(("tpl_mod", mod_dig, tpl_sig))
+        elif _candidate_has_module_changes(cand):
+            fallback_id = str(
+                shell_dig
+                or cand.get("digest")
+                or cand.get("behavior")
+                or ""
+            ).strip()
+            if fallback_id:
+                keys.add(("tpl_mod_changed", fallback_id, tpl_sig))
+        else:
+            keys.add(("tpl_only", tpl_sig))
     return keys
 
 
@@ -10359,6 +10429,8 @@ class Evolution:
                             if cand.get("non_template_shell_digest")
                             else {}
                         ),
+                        **({"modules_digest": cand["modules_digest"]} if cand.get("modules_digest") else {}),
+                        **({"modules_changed": True} if _candidate_has_module_changes(cand) else {}),
                         **({"template_sig": cand["template_sig"]} if cand.get("template_sig") is not None else {}),
                     }
                     evaluated_records.append(rec)
@@ -13604,12 +13676,16 @@ class Evolution:
         retry_inherited_from_self = False
         gate, reruns, crashes = self._gate(active_settings.model), 0, 0
         while True:
+            _active_mins = finite_float(active_settings.minutes)
+            session_budget_s = round(max(0.0, (_active_mins if _active_mins is not None else 0.0) * 60.0), 1)
+            ev_stall_cap_s: float | None = None
             session_meta = {
                 **({"relay_stage": relay_stage} if relay_stage is not None else {}),
                 **({"bootstrap_step": bootstrap_step} if bootstrap_step is not None else {}),
                 **({"beam_branch": beam_branch} if beam_branch is not None else {}),
                 **({"beam_parent": beam_parent} if beam_parent else {}),
                 **({"model": active_settings.model} if active_settings.model else {}),
+                "budget_seconds": session_budget_s,
                 **(
                     {"reasoning_effort": active_settings.reasoning_effort}
                     if active_settings.reasoning_effort != settings.reasoning_effort
@@ -13715,6 +13791,8 @@ class Evolution:
                         EVOLVER_STALL_COMPENSATION_MAX_SECONDS,
                         EVOLVER_STALL_COMPENSATION_SHARE * ev_budget_s,
                     )
+                    ev_stall_cap_s = round(max(0.0, float(ev_stall_cap)), 1)
+                    session_meta["stall_compensation_cap_seconds"] = ev_stall_cap_s
                     if ev_stall_cap < cur_stall_comp:
                         if is_dataclass(active_timeouts) and not isinstance(active_timeouts, type):
                             capped_timeouts = replace(active_timeouts, stall_compensation_seconds=ev_stall_cap)
@@ -13757,9 +13835,16 @@ class Evolution:
                 stopped = getattr(error, "session", None)
                 if stopped is not None:  # what the stopped session spent stays on the record (fold.spending)
                     body = stopped.to_dict()
+                    cancel_ev_tel = self._evolver_extra_telemetry(
+                        {},
+                        body,
+                        budget_seconds=session_budget_s,
+                        stall_compensation_cap_seconds=ev_stall_cap_s,
+                    )
                     self._log(run_id, "evolver_finished", {
                         "generation": generation, **session_meta,
                         **session_telemetry_dict(stopped),
+                        **cancel_ev_tel,
                         "status": "interrupted", "candidates": [],
                         "unsettled": body.get("unsettled"),
                     })
@@ -13770,9 +13855,16 @@ class Evolution:
                 # service failure, it was reviewed again); a second time the run stops, since waiting changes
                 # nothing
                 body = error.session.to_dict()
+                crash_ev_tel = self._evolver_extra_telemetry(
+                    {},
+                    body,
+                    budget_seconds=session_budget_s,
+                    stall_compensation_cap_seconds=ev_stall_cap_s,
+                )
                 self._log(run_id, "evolver_finished", {
                     "generation": generation, **session_meta,
                     **session_telemetry_dict(error.session),
+                    **crash_ev_tel,
                     "status": "error", "candidates": [],
                     "error": f"{type(error).__name__}: {error}"[:2000], **({"rerun": True} if not crashes else {}),
                     "exit_code": body.get("exit_code"),
@@ -13917,6 +14009,17 @@ class Evolution:
                 and not (early_abort and not reruns)
                 and not timed_out_empty
             ):
+                outcome["budget_seconds"] = session_budget_s
+                if ev_stall_cap_s is not None and finite_float(outcome.get("stall_compensation_cap_seconds")) is None:
+                    outcome["stall_compensation_cap_seconds"] = ev_stall_cap_s
+                if isinstance(session, dict):
+                    if finite_float(session.get("budget_seconds")) is None:
+                        session["budget_seconds"] = session_budget_s
+                    if (
+                        ev_stall_cap_s is not None
+                        and finite_float(session.get("stall_compensation_cap_seconds")) is None
+                    ):
+                        session["stall_compensation_cap_seconds"] = ev_stall_cap_s
                 if active_settings.reasoning_effort != settings.reasoning_effort:
                     session["reasoning_effort"] = active_settings.reasoning_effort
                 if retry_inherited_from_self:
@@ -13928,10 +14031,17 @@ class Evolution:
                     ):
                         mr["discovery"] = dict(mr["inherited_discovery"])
                 return outcome
+            retry_ev_tel = self._evolver_extra_telemetry(
+                outcome,
+                session,
+                budget_seconds=session_budget_s,
+                stall_compensation_cap_seconds=ev_stall_cap_s,
+            )
             body = {
                 "generation": generation,
                 **session_meta,
                 **session_telemetry_dict(session),
+                **retry_ev_tel,
                 "final_text": str(session.get("final_text") or "")[-4000:],
                 "candidates": [],
                 **({"method_research": outcome["method_research"]} if "method_research" in outcome else {}),
@@ -14168,11 +14278,13 @@ class Evolution:
         )
         shell_dig = candidate.get("non_template_shell_digest") or _safe_shell_digest(harness_obj)
         tpl_dig = candidate.get("template_digest") or _safe_template_digest(harness_obj)
+        mod_dig = candidate.get("modules_digest") or _safe_modules_digest(harness_obj)
         tpl_sig_norm = _normalize_template_sig(candidate.get("template_sig"))
         fp_keys = _candidate_fp_keys(
             {
                 **candidate,
                 **({"non_template_shell_digest": shell_dig} if shell_dig else {}),
+                **({"modules_digest": mod_dig} if mod_dig else {}),
                 **({"trivial_doc_edit": True} if is_trivial_doc_edit else {}),
             },
             harness=harness_obj,
@@ -14220,6 +14332,8 @@ class Evolution:
             body["template_digest"] = tpl_dig
         if shell_dig:
             body["non_template_shell_digest"] = shell_dig
+        if mod_dig:
+            body["modules_digest"] = mod_dig
         if tpl_sig_norm is not None:
             body["template_sig"] = list(tpl_sig_norm)
         prop_model = proposer_model or candidate.get("proposer_model")
@@ -14229,11 +14343,81 @@ class Evolution:
         trivial_doc_edit = candidate["status"] == "proposed" and is_trivial_doc_edit
         body["template_only"] = bool(template_only)
         body["trivial_doc_edit"] = bool(trivial_doc_edit)
-        if candidate.get("modules_changed"):
+        if _candidate_has_module_changes(candidate):
             body["modules_changed"] = True
         if isinstance(candidate.get("runtime_speedup"), Mapping):
             body["runtime_speedup"] = dict(candidate["runtime_speedup"])
         return body, template_only
+
+    @staticmethod
+    def _evolver_extra_telemetry(
+        outcome: Mapping[str, Any],
+        session: Mapping[str, Any],
+        *,
+        budget_seconds: float | None = None,
+        fallback_budget_seconds: float | None = None,
+        stall_compensation_cap_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Collect numeric budget, Mode B model-tool, and GPU/stall extension telemetry for ``evolver_finished``."""
+
+        ev_tel: dict[str, Any] = {}
+        sess_act = session.get("activity") if isinstance(session.get("activity"), Mapping) else {}
+
+        resolved_budget = finite_float(budget_seconds)
+        if resolved_budget is None:
+            resolved_budget = finite_float(outcome.get("budget_seconds"))
+        if resolved_budget is None:
+            resolved_budget = finite_float(session.get("budget_seconds"))
+        if resolved_budget is None:
+            resolved_budget = finite_float(fallback_budget_seconds)
+        if resolved_budget is not None and resolved_budget >= 0.0:
+            ev_tel["budget_seconds"] = round(float(resolved_budget), 1)
+
+        cap_val = finite_float(stall_compensation_cap_seconds)
+        if cap_val is None:
+            cap_val = finite_float(outcome.get("stall_compensation_cap_seconds"))
+        if cap_val is None:
+            cap_val = finite_float(session.get("stall_compensation_cap_seconds"))
+        if cap_val is not None and cap_val >= 0.0:
+            ev_tel["stall_compensation_cap_seconds"] = round(float(cap_val), 1)
+
+        sec_val = outcome.get("model_tool_seconds")
+        if sec_val is None or sec_val == "":
+            sec_val = session.get("model_tool_seconds")
+        if sec_val is None or sec_val == "":
+            sec_val = sess_act.get("model_tool_seconds")
+        if sec_val is not None and sec_val != "":
+            ev_tel["model_tool_seconds"] = sec_val
+
+        for num_key in (
+            "gpu_tool_seconds",
+            "gpu_tool_extended_seconds",
+            "gpu_tool_compensated_seconds",
+            "screen_seconds",
+            "tool_latency_seconds",
+        ):
+            raw_v = outcome.get(num_key)
+            if raw_v is None or raw_v == "":
+                raw_v = session.get(num_key)
+            if raw_v is None or raw_v == "":
+                raw_v = sess_act.get(num_key)
+            f_v = finite_float(raw_v)
+            if f_v is not None and f_v >= 0.0:
+                ev_tel[num_key] = round(float(f_v), 2)
+
+        raw_supp = session.get("timeout_retry_suppressed_reason") or outcome.get("timeout_retry_suppressed_reason")
+        if isinstance(raw_supp, str) and raw_supp.strip():
+            ev_tel["timeout_retry_suppressed_reason"] = raw_supp.strip()
+
+        for dev_key in ("device_used", "model_tool_device_used"):
+            d_val = _normalize_device_name(outcome.get(dev_key)) or _normalize_device_name(session.get(dev_key))
+            if d_val is not None:
+                ev_tel[dev_key] = d_val
+        for devs_key in ("devices_used", "model_tool_devices_used"):
+            ds_val = _normalize_device_list(outcome.get(devs_key)) or _normalize_device_list(session.get(devs_key))
+            if ds_val is not None:
+                ev_tel[devs_key] = ds_val
+        return ev_tel
 
     def _log_evolver_finished(
         self,
@@ -14246,22 +14430,16 @@ class Evolution:
         model: str | None = None,
         beam_branch: int | None = None,
         beam_parent: str | None = None,
+        budget_seconds: float | None = None,
     ) -> None:
         session = outcome["session"]
-        ev_tel: dict[str, Any] = {}
-        sec_val = outcome.get("model_tool_seconds")
-        if sec_val is None or sec_val == "":
-            sec_val = session.get("model_tool_seconds")
-        if sec_val is not None and sec_val != "":
-            ev_tel["model_tool_seconds"] = sec_val
-        for dev_key in ("device_used", "model_tool_device_used"):
-            d_val = _normalize_device_name(outcome.get(dev_key)) or _normalize_device_name(session.get(dev_key))
-            if d_val is not None:
-                ev_tel[dev_key] = d_val
-        for devs_key in ("devices_used", "model_tool_devices_used"):
-            ds_val = _normalize_device_list(outcome.get(devs_key)) or _normalize_device_list(session.get(devs_key))
-            if ds_val is not None:
-                ev_tel[devs_key] = ds_val
+        fb_mins = finite_float(self.config.evolver_minutes)
+        ev_tel = self._evolver_extra_telemetry(
+            outcome,
+            session,
+            budget_seconds=budget_seconds,
+            fallback_budget_seconds=round(max(0.0, (fb_mins if fb_mins is not None else 0.0) * 60.0), 1),
+        )
         self._log(run_id, "evolver_finished", {
             "generation": generation,
             **({"relay_stage": relay_stage} if relay_stage is not None else {}),
@@ -16359,6 +16537,10 @@ class Evolution:
                 body["template_digest"] = tpl_dig
             if shell_dig := (item.get("non_template_shell_digest") or _safe_shell_digest(harness_obj)):
                 body["non_template_shell_digest"] = shell_dig
+            if mod_dig := (item.get("modules_digest") or _safe_modules_digest(harness_obj)):
+                body["modules_digest"] = mod_dig
+            if _candidate_has_module_changes(item):
+                body["modules_changed"] = True
             if item.get("template_sig"):
                 body["template_sig"] = list(item["template_sig"])
             if item.get("proposer_model"):
@@ -16462,7 +16644,11 @@ class Evolution:
         stage_cands = effective_relay_candidates(
             config.candidates, config.relay_candidates, beam_width=config.beam_width
         )
-        front_load_s1 = bool(total_stages >= 2 and (config.method_research != "internal" or generation == 1))
+        relay_mode_b = self._model_tools_enabled()
+        front_load_s1 = bool(
+            total_stages >= 2
+            and (config.method_research != "internal" or generation == 1 or relay_mode_b)
+        )
         stage_tokens = max(1, config.evolver_tokens // max(1, total_stages))
         task_by_id = {task.id: task for task in self.tasks}
         baseline = self._incumbent_baseline(
@@ -16594,7 +16780,11 @@ class Evolution:
                         ))
             else:
                 stage_minutes = effective_stage_minutes(
-                    config.evolver_minutes, total_stages, stage, front_load=front_load_s1
+                    config.evolver_minutes,
+                    total_stages,
+                    stage,
+                    front_load=(front_load_s1 or cold_start_naive_relay),
+                    model_tools_enabled=relay_mode_b,
                 )
                 eff_stage_cands = (
                     min(stage_cands, max(1, min(int(config.candidates), 2)))
@@ -17010,7 +17200,11 @@ class Evolution:
                 reserve_s = self._holdout_verify_reserve_seconds(self.view(run_id), assume_two_arms=True)
                 next_stage_est = (
                     effective_stage_minutes(
-                        config.evolver_minutes, total_stages, stage + 1, front_load=front_load_s1
+                        config.evolver_minutes,
+                        total_stages,
+                        stage + 1,
+                        front_load=(front_load_s1 or cold_start_naive_relay),
+                        model_tools_enabled=relay_mode_b,
                     ) * 60.0 + float(config.minutes) * 60.0
                     if stage < total_stages
                     else float(config.minutes) * 60.0

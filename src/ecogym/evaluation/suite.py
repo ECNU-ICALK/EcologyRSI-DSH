@@ -103,6 +103,10 @@ PLATEAU_TASK_TOLERANCE = 0.002  # max single-task dip tolerated when interval[0]
 PARETO_PROBE_REPAIR_MIN_LIFT = 0.10  # >= +10pp probe pass-rate lift for non-regressing pareto_probe_repair
 PARETO_PROBE_REPAIR_COMPLETE_MIN_LIFT = 0.05  # >= +5pp lift when repairing physical/control probes to 100%/100%
 PARETO_PROBE_REPAIR_NONINF_EPS = 0.002  # scale-adjusted non-inferiority CI floor for pareto_probe_repair (INV-8)
+PARETO_PROBE_REPAIR_FULL_TASK_DIP_SHARE = 0.65  # max single-task noise dip as share of min_delta on complete repair
+PARETO_PROBE_REPAIR_FULL_MEAN_DIP_SHARE = 0.50  # max single-task noise dip as share of mean_delta on complete repair
+PARETO_PROBE_REPAIR_FULL_TASK_CAP_SHARE = 0.25  # hard ceiling relative to task_cap for complete-repair task noise dip
+PARETO_PROBE_REPAIR_FULL_MIN_TASKS = 4  # require >= 4 tasks before allowing bounded single-task noise dip
 
 
 @dataclass(frozen=True, slots=True)
@@ -718,6 +722,11 @@ def evaluate_pareto_probe_repair(
     active_control_pass_rate: float | None = None,
     incumbent_active_control_pass_rate: float | None = None,
     zero_diagnostic_violations: bool = True,
+    min_task_delta: float | None = None,
+    task_cap: float | None = None,
+    positive_task_count: int | None = None,
+    task_count: int | None = None,
+    dip_below_tie_count: int | None = None,
 ) -> bool:
     """Statistically rigorous non-regressing physical/control probe-repair Pareto adoption rule.
 
@@ -729,17 +738,22 @@ def evaluate_pareto_probe_repair(
     - candidate delivers a substantial physical probe repair (``>= +10pp`` probe pass-rate lift, OR
       ``>= +5pp`` lift achieving 100%/100% complete probe & active-control pass) without regressing
       active-control pass rate (and improving active-control whenever incumbent failed active control);
-    - strictly non-negative suite score delta (``mean_delta >= 0.0``), every task strictly respects
-      ``eff_pareto_tie`` (``all_non_regressing_tie``), and Bonferroni-adjusted CI lower bound passes
-      scale-invariant non-inferiority (``ci_lo >= -eff_noninf_eps``), preserving INV-8 null FWER <= 0.05
-      and ``n_candidates`` monotonicity.
+    - strictly non-negative suite score delta (``mean_delta >= 0.0``), Bonferroni-adjusted CI lower bound
+      passes scale-invariant non-inferiority (``ci_lo >= -eff_noninf_eps``), AND either:
+      (a) every task strictly respects ``eff_pareto_tie`` (``all_non_regressing_tie``), OR
+      (b) on a complete ``100%/100%`` probe repair (``reaches_full=True`` and lift ``>= +5pp``) with strong
+          practical suite gain (``min_delta > 0`` and ``mean_delta >= min_delta``) across ``>= 4`` tasks,
+          a strict majority of tasks are strictly positive, at most ``max(1, task_count // 4)`` tasks dip
+          below ``-eff_pareto_tie``, and the worst single-task dip is strictly bounded by the scale-invariant
+          (INV-3) ceiling ``min(0.65 * min_delta, 0.50 * mean_delta, 0.25 * task_cap)``, preserving INV-8
+          null & score-inferior FWER ``<= 0.05`` and ``n_candidates`` monotonicity.
     """
 
     if not (require_probes and allow_pareto and hard_gates_passed and zero_diagnostic_violations):
         return False
     if str(score_reason or "").strip() not in ("below_practical_delta", "interval_crosses_zero"):
         return False
-    if not (math.isfinite(mean_delta) and math.isfinite(ci_lo) and mean_delta >= 0.0 and all_non_regressing_tie):
+    if not (math.isfinite(mean_delta) and math.isfinite(ci_lo) and mean_delta >= 0.0):
         return False
     if min_delta > 0.0 and (min_delta < 0.005 or min_delta >= 0.05):
         eff_noninf_eps = 0.40 * min_delta
@@ -780,7 +794,46 @@ def evaluate_pareto_probe_repair(
         probe_lift >= PARETO_PROBE_REPAIR_MIN_LIFT - 1e-9
         or (reaches_full and probe_lift >= PARETO_PROBE_REPAIR_COMPLETE_MIN_LIFT - 1e-9)
     )
-    return substantial_repair
+    if not substantial_repair:
+        return False
+    if all_non_regressing_tie:
+        return True
+    if not (
+        reaches_full
+        and probe_lift >= PARETO_PROBE_REPAIR_COMPLETE_MIN_LIFT - 1e-9
+        and math.isfinite(min_delta)
+        and min_delta > 0.0
+        and mean_delta >= min_delta - 1e-12
+    ):
+        return False
+    if (
+        task_count is None
+        or positive_task_count is None
+        or dip_below_tie_count is None
+        or min_task_delta is None
+        or isinstance(task_count, bool)
+        or isinstance(positive_task_count, bool)
+        or isinstance(dip_below_tie_count, bool)
+        or task_count < PARETO_PROBE_REPAIR_FULL_MIN_TASKS
+        or positive_task_count < 0
+        or positive_task_count > task_count
+        or positive_task_count * 2 <= task_count
+        or dip_below_tie_count < 0
+        or dip_below_tie_count > max(1, task_count // 4)
+        or dip_below_tie_count > (task_count - positive_task_count)
+        or not math.isfinite(float(min_task_delta))
+    ):
+        return False
+    eff_task_dip_tol = min(
+        PARETO_PROBE_REPAIR_FULL_TASK_DIP_SHARE * min_delta,
+        PARETO_PROBE_REPAIR_FULL_MEAN_DIP_SHARE * mean_delta,
+    )
+    if task_cap is not None and math.isfinite(float(task_cap)) and float(task_cap) > 0.0:
+        eff_task_dip_tol = min(
+            eff_task_dip_tol,
+            PARETO_PROBE_REPAIR_FULL_TASK_CAP_SHARE * float(task_cap),
+        )
+    return float(min_task_delta) >= -eff_task_dip_tol - 1e-12 * max(1.0, abs(eff_task_dip_tol))
 
 
 def adjusted_confidence(confidence: float, comparisons: int) -> float:
@@ -2230,6 +2283,17 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 for p in pairs
             )
         )
+        min_task_delta_val = (
+            min(float(verdict.delta) for verdict in verdicts)
+            if verdicts and all(math.isfinite(verdict.delta) for verdict in verdicts)
+            else None
+        )
+        dip_below_tie_cnt = sum(
+            1
+            for verdict in verdicts
+            if math.isfinite(verdict.delta)
+            and verdict.delta < -eff_pareto_tie - 1e-12 * max(1.0, abs(eff_pareto_tie))
+        )
         if evaluate_pareto_probe_repair(
             require_probes=gate_policy.require_probes,
             allow_pareto=can_pareto,
@@ -2244,6 +2308,11 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             active_control_pass_rate=gate_verdict.active_control_pass_rate,
             incumbent_active_control_pass_rate=gate_verdict.incumbent_active_control_pass_rate,
             zero_diagnostic_violations=zero_diag_violations,
+            min_task_delta=min_task_delta_val,
+            task_cap=gates.task_cap,
+            positive_task_count=better_count,
+            task_count=len(verdicts),
+            dip_below_tie_count=dip_below_tie_cnt,
         ):
             adopted, reason = True, "pareto_probe_repair"
             pareto_probe_repair_adopted = True
