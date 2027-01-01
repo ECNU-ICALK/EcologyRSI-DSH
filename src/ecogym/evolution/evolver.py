@@ -1197,6 +1197,9 @@ def _render_mode_b_contract_and_blueprint_section(
     discovery: Mapping[str, Any] | None = None,
     artifact_store: Any | None = None,
     acquired_snapshot: Mapping[str, Any] | None = None,
+    generation: int = 0,
+    mode_b: bool = False,
+    training_enabled: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Render separated Current-Contract vs Legacy artifacts, Untested Blueprints, & Unused Acquired Packages."""
 
@@ -1211,8 +1214,9 @@ def _render_mode_b_contract_and_blueprint_section(
         artifact_store=artifact_store,
         artifacts=artifacts,
     )
+    needs_zero_artifact_nudge = bool(mode_b and training_enabled and int(generation) >= 2 and not artifacts)
 
-    if not artifacts and not blueprints and not unused_acq_pkgs:
+    if not artifacts and not blueprints and not unused_acq_pkgs and not needs_zero_artifact_nudge:
         return "", []
 
     def _art_line(art: Mapping[str, Any]) -> str:
@@ -1246,6 +1250,16 @@ def _render_mode_b_contract_and_blueprint_section(
         lines.append(
             "（当前契约下尚无已训练模型制品；**严禁**以旧代 pre-`action_policy` 失败记录作为跳过 Mode B 训练的理由！）"
         )
+    if needs_zero_artifact_nudge:
+        lines += [
+            "",
+            f"> ⚡ **Mode B 零训练制品提示（第 {int(generation)} 代，当前已训练制品数 = 0）**："
+            "本运行已开启独立模型训练但迄今尚未产出任何模型制品。"
+            "请先用 1 次内置低上下文表格训练器调用 `train_standalone_model(..., action_policy=...)`"
+            "（或 `config={'auto_action_monotonicity': True}`；参见 `list_model_tools()` 中已启用的内置 tabular 训练器"
+            "）快速实测跨任务样本外增益，优先于从零编写自定义训练脚本"
+            "（注意：`short_panel_advisory` 仅警示长回看序列架构，并非禁用内置低上下文表格训练器）。",
+        ]
     lines += [
         "",
         "### 2. 历史旧契约制品（Legacy · pre-`action_policy` / V26，仅供参考，不代表当前架构失效）",
@@ -1314,6 +1328,8 @@ def _augment_model_artifacts_md(
     artifact_store: Any | None = None,
     acquired_snapshot: Mapping[str, Any] | None = None,
     mode_b: bool = False,
+    generation: int = 0,
+    training_enabled: bool = True,
 ) -> list[dict[str, Any]]:
     """Augment/write ``evidence/model_artifacts.md`` with Legacy-vs-Current, blueprints, & unused packages."""
 
@@ -1322,6 +1338,9 @@ def _augment_model_artifacts_md(
         discovery=discovery,
         artifact_store=artifact_store,
         acquired_snapshot=acquired_snapshot,
+        generation=generation,
+        mode_b=mode_b,
+        training_enabled=training_enabled,
     )
     if not section_md:
         return []
@@ -2742,6 +2761,18 @@ SHORT_PANEL_MIN_FALSIFIED_SEQUENCE_FAMILIES = 2  # falsified sequence families t
 REJECTED_TWIN_ERR_CORR = 0.9995  # cross-gen persistent rejected-twin err_corr threshold
 REJECTED_TWIN_MAX_RMS_DIST = 0.01  # cross-gen persistent rejected-twin pred_rms_dist ceiling
 REJECTED_TWIN_MAX_SCORE_GAP = 1e-4  # cross-gen persistent rejected-twin |cand_mean - rej_mean| ceiling
+REJECTED_NEAR_TWIN_ERR_CORR = 0.995  # same-run rejected near-twin err_corr threshold (blocks cosmetic scalar tweaks)
+REJECTED_NEAR_TWIN_MAX_RMS_DIST = 0.03  # same-run rejected near-twin pred_rms_dist ceiling (preserves affine shifts)
+REJECTED_NEAR_TWIN_MAX_GAIN = 0.0025  # max gain over same-run rejected candidate to count as near-twin clone
+INCUMBENT_NEAR_CLONE_ERR_CORR = 0.999  # incumbent near-clone err_corr threshold
+INCUMBENT_NEAR_CLONE_MAX_RMS_DIST = 0.015  # incumbent near-clone pred_rms_dist ceiling
+INCUMBENT_NEAR_CLONE_MAX_GAIN = 0.0025  # max local gain over incumbent to count as near-clone without repair/refactor
+BASE_SEED_SPOOF_MIN_CODE_DICE = 0.85  # non-seed template line Dice similarity flagging stale/spoofed `base: seed`
+BASE_SEED_SPOOF_MIN_LINES = 10  # minimum non-seed lines before code-Dice `base: seed` anti-spoofing applies
+BASE_SEED_SPOOF_ERR_CORR = 0.99  # prediction err_corr flagging spoofed `base: seed` tweak of incumbent/rejected
+BASE_SEED_SPOOF_MAX_RMS_DIST = 0.03  # pred_rms_dist ceiling for spoofed `base: seed` prediction-clone detection
+MODE_B_GPU_TOOL_EXTENSION_MAX_SECONDS = 900.0  # bounded Mode B GPU tool deadline allowance (not stall cap)
+MODE_B_GPU_TOOL_EXTENSION_BUDGET_SHARE = 0.35  # at most 35% of base stage budget extended for Mode B host GPU tool time
 PARADIGM_SWITCH_MAX_ERR_CORR = 0.992  # V31 advisory err_corr warning threshold on paradigm-switch/reset slots
 PARADIGM_SWITCH_BREAKTHROUGH_GAIN = 0.02  # genuine breakthrough gain exempts from pure-collinearity rejection
 HARD_DEAD_END_OVERLAP = 0.60  # intra-run dead-end edit overlap upgraded to hard rejection under stagnation
@@ -5526,10 +5557,13 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
         short_panel_advisory = (
             f"短轨迹/小窗口面板提示（全任务最高 p90_segment_len={max_p90_seg_len:.1f}、"
             f"总可用监督窗口 usable_windows={total_usable_windows}）："
-            "在此短面板/低样本量工况下，低上下文表格模型、正则残差模型或因果核模型"
-            "通常比长回看窗口深度序列架构更稳健且不易过拟合；"
-            "编写自定义脚本时可直接 `import ecogym_train_sdk` 复用宿主只读辅助原语"
-            "并先调用 `dry_run_custom_trainer` 做零配额契约自检。"
+            "本提示仅警示长回看窗口深度序列架构在短分段面板上的样本不足与过拟合风险，"
+            "切勿因此跳过全部 `train_standalone_model`；"
+            "内置低上下文表格训练器（在 `train_standalone_model` 中选用内置 tabular 训练器并配 `action_policy`）"
+            "开销小、无样板代码且直接支持已知未来控制约束，应优先于从零编写自定义训练脚本实测；"
+            "仅当内置低上下文表格训练器实测后仍有结构缺口时，再编写自定义脚本"
+            "（可直接 `import ecogym_train_sdk` 复用宿主只读辅助原语"
+            "并先调用 `dry_run_custom_trainer` 做零配额契约自检）。"
         )
     return {
         "schema": "ecogym.train-prefix-schema/1",
@@ -10515,6 +10549,163 @@ def _train_data_has_action_columns(train_data: Sequence[Mapping[str, Any]]) -> b
     return False
 
 
+def _estimate_prefix_action_policy(
+    train_data: Sequence[Mapping[str, Any]],
+    *,
+    min_samples: int = 16,
+    min_abs_tstat: float = 2.0,
+    neutral_abs_tstat: float = 1.0,
+) -> dict[str, dict[str, str]]:
+    """Strictly causal, affine-invariant prefix estimator mapping ``(target, action_col)`` to
+    ``'positive' | 'negative' | 'masked' | 'free'`` using ONLY ``calibration_fit_prefix`` data.
+
+    Pools per-task standardized ``(future_action, y_{t+h} - y_t)`` pairs strictly within contiguous
+    ``segment_id`` runs across all training tasks. Returns ``{}`` when no statistically significant
+    causal action sign (``|t_stat| >= min_abs_tstat``) is detected.
+    """
+
+    pooled_u: dict[tuple[str, str], list[np.ndarray]] = {}
+    pooled_dy: dict[tuple[str, str], list[np.ndarray]] = {}
+    all_targets: list[str] = []
+    all_actions: list[str] = []
+
+    for item in train_data:
+        if item.get("stage") != MAX_STAGE_STANDALONE:
+            continue
+        vals_raw = item.get("values")
+        fut_raw = item.get("fit_future")
+        if vals_raw is None or fut_raw is None:
+            continue
+        vals = np.asarray(vals_raw, dtype=np.float64)
+        fut = np.asarray(fut_raw, dtype=np.float64)
+        if vals.ndim != 2 or vals.shape[0] < 4 or fut.ndim not in (2, 3) or fut.shape[0] != vals.shape[0]:
+            continue
+        spec = item.get("spec") if isinstance(item.get("spec"), Mapping) else {}
+        cols = [str(c) for c in (item.get("columns") or ())]
+        if not cols:
+            cols = [
+                str(c["name"]) if isinstance(c, Mapping) and c.get("name") else str(c)
+                for c in (spec.get("columns") or ())
+            ]
+        col_idx = {c: i for i, c in enumerate(cols)}
+        fcols = [str(c) for c in (item.get("future_columns") or ())]
+        if not fcols or len(fcols) != fut.shape[-1]:
+            continue
+        f_roles = _task_future_roles(spec)
+        action_pairs = [
+            (fc, j)
+            for j, fc in enumerate(fcols)
+            if _canonical_role_bucket(f_roles.get(fc)) == "action"
+        ]
+        if not action_pairs:
+            continue
+        targets = [str(t) for t in (spec.get("targets") or ()) if str(t) in col_idx]
+        if not targets:
+            continue
+        horizons = sorted({
+            int(h)
+            for h in (spec.get("horizons") or (1,))
+            if isinstance(h, int) and not isinstance(h, bool) and int(h) > 0
+        })
+        if not horizons:
+            continue
+        for t in targets:
+            if t not in all_targets:
+                all_targets.append(t)
+        for fc, _ in action_pairs:
+            if fc not in all_actions:
+                all_actions.append(fc)
+
+        n_rows = vals.shape[0]
+        seg_raw = item.get("segment_id")
+        runs: list[tuple[int, int]] = []
+        if seg_raw is not None:
+            seg = np.asarray(seg_raw)
+            if seg.ndim == 1 and seg.shape[0] == n_rows:
+                start_i = 0
+                for idx_i in range(1, n_rows):
+                    if seg[idx_i] != seg[start_i]:
+                        runs.append((start_i, idx_i))
+                        start_i = idx_i
+                runs.append((start_i, n_rows))
+        if not runs:
+            runs = [(0, n_rows)]
+
+        for t_name in targets:
+            y_col = vals[:, col_idx[t_name]]
+            for a_name, a_idx in action_pairs:
+                u_chunks: list[np.ndarray] = []
+                dy_chunks: list[np.ndarray] = []
+                for r_start, r_end in runs:
+                    seg_len = r_end - r_start
+                    for h in horizons:
+                        if seg_len <= h:
+                            continue
+                        if fut.ndim == 3:
+                            if h - 1 >= fut.shape[1]:
+                                continue
+                            u_vec = fut[r_start : r_end - h, h - 1, a_idx]
+                        else:
+                            u_vec = fut[r_start + h : r_end, a_idx]
+                        y0_vec = y_col[r_start : r_end - h]
+                        yh_vec = y_col[r_start + h : r_end]
+                        dy_vec = yh_vec - y0_vec
+                        mask = np.isfinite(u_vec) & np.isfinite(dy_vec)
+                        if int(np.sum(mask)) >= 2:
+                            u_chunks.append(u_vec[mask])
+                            dy_chunks.append(dy_vec[mask])
+                if not u_chunks:
+                    continue
+                u_all = np.concatenate(u_chunks)
+                dy_all = np.concatenate(dy_chunks)
+                u_std = float(np.std(u_all))
+                dy_std = float(np.std(dy_all))
+                if not (math.isfinite(u_std) and math.isfinite(dy_std) and u_std > 1e-12 and dy_std > 1e-12):
+                    continue
+                pooled_u.setdefault((t_name, a_name), []).append((u_all - float(np.mean(u_all))) / u_std)
+                pooled_dy.setdefault((t_name, a_name), []).append((dy_all - float(np.mean(dy_all))) / dy_std)
+
+    tstats: dict[tuple[str, str], tuple[float, float]] = {}
+    any_significant = False
+    for key, u_list in pooled_u.items():
+        u_cat = np.concatenate(u_list)
+        dy_cat = np.concatenate(pooled_dy[key])
+        n = int(u_cat.size)
+        if n < max(4, int(min_samples)):
+            continue
+        u_c = u_cat - float(np.mean(u_cat))
+        dy_c = dy_cat - float(np.mean(dy_cat))
+        denom = float(np.sqrt(float(np.dot(u_c, u_c)) * float(np.dot(dy_c, dy_c))))
+        if not (math.isfinite(denom) and denom > 1e-12):
+            continue
+        r = max(-1.0, min(1.0, float(np.dot(u_c, dy_c)) / denom))
+        t_val = r * math.sqrt(float(n - 2) / max(1e-12, 1.0 - r * r))
+        tstats[key] = (r, t_val)
+        if abs(t_val) >= float(min_abs_tstat):
+            any_significant = True
+
+    if not any_significant:
+        return {}
+
+    policy: dict[str, dict[str, str]] = {}
+    for t_name in all_targets:
+        t_map: dict[str, str] = {}
+        for a_name in all_actions:
+            stat = tstats.get((t_name, a_name))
+            if stat is None:
+                continue
+            r_val, t_val = stat
+            if abs(t_val) >= float(min_abs_tstat):
+                t_map[a_name] = "positive" if r_val > 0.0 else "negative"
+            elif abs(t_val) < float(neutral_abs_tstat):
+                t_map[a_name] = "masked"
+            else:
+                t_map[a_name] = "free"
+        if t_map:
+            policy[t_name] = t_map
+    return policy
+
+
 def _build_convex_blend_probe_template(
     blend_dir: Path,
     incumbent_template: Path,
@@ -11980,6 +12171,8 @@ class EvolverTools:
                  stage_budget_seconds: float | None = None,
                  view: Mapping[str, Any] | None = None,
                  attribution_records: Sequence[Mapping[str, Any]] = (),
+                 gpu_tool_extension_cb: Callable[[float], None] | None = None,
+                 gpu_tool_extension_cap_seconds: float | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -12157,6 +12350,21 @@ class EvolverTools:
         self._blackbox_audit_cache: dict[tuple[str, tuple[str, ...]], tuple[list[str], list[str]]] = {}
         self._model_tool_seconds_total: float = 0.0
         self._model_devices_used: set[str] = set()
+        self._gpu_tool_seconds_total: float = 0.0
+        self._gpu_tool_extended_seconds: float = 0.0
+        self._gpu_tool_extension_cb: Callable[[float], None] | None = gpu_tool_extension_cb
+        raw_gpu_ext_cap = finite_float(gpu_tool_extension_cap_seconds)
+        if not self._model_tools_enabled():
+            self._gpu_tool_extension_cap: float = 0.0
+        elif raw_gpu_ext_cap is not None:
+            self._gpu_tool_extension_cap = max(0.0, float(raw_gpu_ext_cap))
+        elif self.stage_budget_seconds is not None and self.stage_budget_seconds > 0.0:
+            self._gpu_tool_extension_cap = min(
+                MODE_B_GPU_TOOL_EXTENSION_MAX_SECONDS,
+                MODE_B_GPU_TOOL_EXTENSION_BUDGET_SHARE * float(self.stage_budget_seconds),
+            )
+        else:
+            self._gpu_tool_extension_cap = MODE_B_GPU_TOOL_EXTENSION_MAX_SECONDS
         self._telemetry_local = threading.local()
         self._artifact_family_map: dict[str, str] = {
             str(k).strip().lower(): str(v).strip()
@@ -12830,7 +13038,14 @@ class EvolverTools:
                                         "内置训练器支持 `channel_independent=False` 走共享列交集、`exog_columns` 等）"
                                     ),
                                 },
-                                "config": {"type": "object", "description": "可选训练超参数字典"},
+                                "config": {
+                                    "type": "object",
+                                    "description": (
+                                        "可选训练超参数字典；含控制探针套件推荐传入 `action_policy`，"
+                                        "也可传 `{'auto_action_monotonicity': True}`（严格仅基于训练前缀估计"
+                                        "控制变量因果符号并自动施加单调约束）或显式 `{'action_monotonicity': ...}`"
+                                    ),
+                                },
                                 "eval_scope": {
                                     "type": "string",
                                     "enum": ["fast", "full"],
@@ -12856,11 +13071,17 @@ class EvolverTools:
                                 "control_blind": {
                                     "type": "boolean",
                                     "description": (
-                                        "可选：是否在训练与自动评测前结构性屏蔽 `arrays['future']` 中全部 "
-                                        "`role='action'` 未来列。"
+                                        "可选（慎用·仅限解耦残差混合架构）：是否在训练与自动评测前结构性清零 "
+                                        "`arrays['future']` 中全部 `role='action'` 未来控制列。"
+                                        "⚠ 强烈警示：切勿将 `control_blind=true` 当作绕过探针门控的捷径！"
+                                        "清零全部未来动作列会直接摧毁控制驱动套件上的单模型技能；"
+                                        "含控制探针套件请**优先**使用 `action_policy` 或 "
+                                        "`config={'auto_action_monotonicity': True}` "
+                                        "保留未来控制信号并施加因果单调约束。"
+                                        "仅当你在构建显式解耦的 `f_obs(hist, env) + g_ctrl(Δu)` 控制盲残差成员"
+                                        "（外部由独立控制头负责 `Δu`）时，才应显式传入 `control_blind=true`。"
                                         "显式传入 `control_blind=true`（通过顶层参数、`config` 或 `feature_schema`）"
-                                        "**始终生效且绝不被内置未来条件训练器默认逻辑覆盖**，"
-                                        "用于构建解耦 `f_obs(hist, env) + g_ctrl(Δu)` 控制盲残差成员。"
+                                        "**始终生效且绝不被内置未来条件训练器默认逻辑覆盖**。"
                                         "省略时：自定义 `.py` 脚本、内置表格训练器（`lightgbm`/`catboost`/`xgboost`/"
                                         "`tabm`/`realmlp`）"
                                         "与内置未来条件序列训练器（`dlinear_revin`/`itransformer_revin`/"
@@ -12869,10 +13090,9 @@ class EvolverTools:
                                         "仅无未来控制头的通道独立序列训练器（如 `patchtst_revin`）默认 `true`。"
                                         "设为 `true` 时单跑动作反事实探针记为 N/A，应重点依据 `blend_uq_score`、"
                                         "`blend_probe_pass_rate` 与掩码融合诊断违例率决策。"
-                                        "⚠ 警告：设为 `true` 时宿主会在 `model_def.predict()` 看到输入前清零 "
-                                        "`arrays['future']` 的 action 列；若 `model_def.py` 需要读取 `future` 控制列"
-                                        "（如机制控制项 + 控制盲残差 `g`），必须传 `control_blind=false` "
-                                        "并在模型内隔离 `g` 输入（否则 `dry_run` 触发 `control_blind_conflict` 阻断）。"
+                                        "若 `model_def.py` 需要读取 `future` 控制列（如机制控制项 + 控制盲残差 `g`），"
+                                        "必须传 `control_blind=false` 并在模型内隔离 `g` 输入"
+                                        "（否则 `dry_run` 触发 `control_blind_conflict` 阻断）。"
                                     ),
                                 },
                                 "regime_step": {
@@ -12886,11 +13106,12 @@ class EvolverTools:
                                 "action_policy": {
                                     "type": "object",
                                     "description": (
-                                        "可选：按目标声明的未来控制因果策略映射 "
+                                        "含控制探针套件**首选**：按目标声明的未来控制因果策略映射 "
                                         "`{target: {action_col: 'positive'|'negative'|'free'|'masked'}}` "
-                                        "（支持 `'*'` 通配符）。对 `'masked'` 槽位在嵌入层之前硬清零"
-                                        "（保证中性反事实雅可比 `∂ŷ/∂u ≡ 0`），"
-                                        "对 `'positive'`/`'negative'` 施加单调约束。"
+                                        "（支持 `'*'` 通配符；亦可配 `config={'auto_action_monotonicity': True}` "
+                                        "从训练前缀自动估计符号）。在保留未来控制预测能力的同时，对 `'masked'` 槽位"
+                                        "在嵌入层之前硬清零（保证中性反事实雅可比 `∂ŷ/∂u ≡ 0`），"
+                                        "对 `'positive'`/`'negative'` 施加结构单调约束。"
                                     ),
                                 },
                                 "control_mask": {
@@ -13745,6 +13966,191 @@ class EvolverTools:
         )
         return []
 
+    def _near_clone_gain_cap(self, default_cap: float) -> float:
+        suite_min_delta = finite_float(getattr(getattr(self, "suite_gates", None), "min_delta", None))
+        if suite_min_delta is not None and suite_min_delta > 0.0:
+            return min(float(default_cap), 0.5 * float(suite_min_delta))
+        return float(default_cap)
+
+    def _incumbent_is_seed(self, *, inc_mean: float | None = None) -> bool:
+        if self.incumbent is None:
+            return True
+        if self.seed_digest and self.incumbent.digest == self.seed_digest:
+            return True
+        seed_arch = self.archived.get("seed")
+        if seed_arch is not None:
+            return seed_arch.digest == self.incumbent.digest
+        return inc_mean is not None and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
+
+    def _stale_base_seed_problem(
+        self,
+        name: str,
+        *,
+        staging: Path,
+        raw_proposal: str,
+        base_label: str | None,
+        cand_evals: Mapping[str, Any] | None,
+        inc_evals: Mapping[str, Any] | None,
+        cand_mean: float | None,
+        inc_mean: float | None,
+        inc_err_corr: float | None,
+        inc_rms_dist: float | None,
+        non_template_changed: bool,
+        has_probe_repair: bool = False,
+        has_diag_repair: bool = False,
+        is_speedup: bool = False,
+        is_mod_refactor: bool = False,
+    ) -> str | None:
+        """Reject spoofed/leftover ``base: seed`` claims when the candidate is actually a cosmetic tweak
+        of the non-seed incumbent or a same-run rejected dead-end."""
+
+        if non_template_changed or is_speedup or is_mod_refactor or self.incumbent is None:
+            return None
+        hyp = parse_hypothesis(raw_proposal)
+        decl_base_tok = ""
+        if hyp.has_frontmatter and hyp.base:
+            decl_base_tok = re.split(
+                r"[\s(（,，/]+", hyp.base.strip().strip("`\"'"), maxsplit=1
+            )[0].strip().strip("`\"'").lower()
+        claims_seed = bool(
+            (base_label and str(base_label).strip().lower() == "seed") or decl_base_tok == "seed"
+        )
+        if not claims_seed:
+            return None
+        if self._incumbent_is_seed(inc_mean=inc_mean):
+            return None
+
+        # 1) Code-clone anti-spoofing (strip seed lines; check Dice overlap vs incumbent & same-run dead ends)
+        seed_arch = self.archived.get("seed")
+        seed_lines = _template_content_lines(seed_arch.root) if seed_arch is not None else set()
+        cand_lines = _template_content_lines(staging) - seed_lines
+        if len(cand_lines) >= BASE_SEED_SPOOF_MIN_LINES:
+            code_refs: list[tuple[str, Path]] = [("在任版本 incumbent", self.incumbent.root)]
+            seen_roots: set[str] = {str(self.incumbent.root)}
+            for item in self.dead_ends:
+                if not bool(item.get("same_run", "-" not in str(item.get("label") or ""))):
+                    continue
+                rej_lbl = str(item.get("label") or "").strip()
+                rej_root: Path | None = None
+                if rej_lbl and rej_lbl in self.archived:
+                    rej_root = self.archived[rej_lbl].root
+                elif item.get("digest"):
+                    with contextlib.suppress(HarnessError, OSError):
+                        rej_root = resolve(str(item["digest"])).root
+                if rej_root is not None and str(rej_root) not in seen_roots:
+                    seen_roots.add(str(rej_root))
+                    code_refs.append((f"本次运行已淘汰候选 {rej_lbl or str(item.get('digest') or '')[:8]}", rej_root))
+            for ref_desc, ref_root in code_refs:
+                ref_lines = _template_content_lines(ref_root) - seed_lines
+                if len(ref_lines) < BASE_SEED_SPOOF_MIN_LINES:
+                    continue
+                dice = (2.0 * len(cand_lines & ref_lines)) / float(len(cand_lines) + len(ref_lines))
+                if dice >= BASE_SEED_SPOOF_MIN_CODE_DICE - 1e-9:
+                    return (
+                        f"伪造/残留 `base: seed` 硬拦截：候选 {name} 声明了 `base: seed`（范式重置起点），"
+                        f"但其 `template/` 非 seed 代码与{ref_desc}高度重合（相似度 {dice:.0%} ≥ "
+                        f"{BASE_SEED_SPOOF_MIN_CODE_DICE:.0%}），实为在任/淘汰模板上的局部微调；"
+                        f"若需真正范式重置，请先执行 `reset_candidate({name!r}, 'seed')` 从零重写异构架构；"
+                        f"否则请如实修正 `proposals/{name}.md` 的 `base:` 并做出实质非克隆改动。"
+                    )
+
+        # 2) Prediction-clone anti-spoofing vs incumbent or same-run rejected dead ends
+        if has_probe_repair or has_diag_repair:
+            return None
+        max_gain = self._near_clone_gain_cap(INCUMBENT_NEAR_CLONE_MAX_GAIN)
+        if (
+            inc_err_corr is not None
+            and inc_err_corr >= BASE_SEED_SPOOF_ERR_CORR
+            and inc_rms_dist is not None
+            and inc_rms_dist <= BASE_SEED_SPOOF_MAX_RMS_DIST
+            and (cand_mean is None or inc_mean is None or (cand_mean - inc_mean) < max_gain)
+        ):
+            gain_txt = (
+                f"、本地均分差 Δ={cand_mean - inc_mean:+.4f}"
+                if (cand_mean is not None and inc_mean is not None)
+                else ""
+            )
+            return (
+                f"伪造/残留 `base: seed` 硬拦截：候选 {name} 声明了 `base: seed`（范式重置起点），"
+                f"但在本地检验期上与在任版本几乎预测等价（err_corr={inc_err_corr:.4f} ≥ "
+                f"{BASE_SEED_SPOOF_ERR_CORR:.2f}、pred_rms_dist={inc_rms_dist:.4f} ≤ "
+                f"{BASE_SEED_SPOOF_MAX_RMS_DIST:.2f}{gain_txt}）；"
+                f"请改用真正异构范式或如实修正 `proposals/{name}.md` 的 `base:`。"
+            )
+        all_benches = self._all_benches()
+        if cand_evals and all_benches:
+            for item in self.dead_ends:
+                if not bool(item.get("same_run", "-" not in str(item.get("label") or ""))):
+                    continue
+                rej_dig = str(item.get("template_digest") or "").strip()
+                if not rej_dig:
+                    continue
+                rej_evals = self._get_cached_evals(LOCAL_STAGE, rej_dig, all_benches)
+                if not rej_evals:
+                    continue
+                corr = multi_task_error_correlation(cand_evals, rej_evals)
+                if corr is None or corr < BASE_SEED_SPOOF_ERR_CORR:
+                    continue
+                rms_dist = prediction_rms_distance(cand_evals, rej_evals)
+                if rms_dist is None or rms_dist > BASE_SEED_SPOOF_MAX_RMS_DIST:
+                    continue
+                eff_rej_mean = finite_float(item.get("local_mean"))
+                if (
+                    cand_mean is not None
+                    and eff_rej_mean is not None
+                    and (cand_mean - eff_rej_mean) >= max_gain
+                ):
+                    continue
+                rej_lbl = str(item.get("label") or "历史淘汰候选")
+                return (
+                    f"伪造/残留 `base: seed` 硬拦截：候选 {name} 声明了 `base: seed`（范式重置起点），"
+                    f"但在本地检验期上与本次运行已淘汰的 {rej_lbl} 几乎预测等价"
+                    f"（err_corr={corr:.4f} ≥ {BASE_SEED_SPOOF_ERR_CORR:.2f}、"
+                    f"pred_rms_dist={rms_dist:.4f} ≤ {BASE_SEED_SPOOF_MAX_RMS_DIST:.2f}）；"
+                    "请更换真正正交的模型/特征范式后再提交。"
+                )
+        return None
+
+    def _incumbent_near_clone_problem(
+        self,
+        name: str,
+        *,
+        inc_err_corr: float | None,
+        inc_rms_dist: float | None,
+        cand_mean: float | None,
+        inc_mean: float | None,
+        non_template_changed: bool,
+        has_probe_repair: bool = False,
+        has_diag_repair: bool = False,
+        is_speedup: bool = False,
+        is_mod_refactor: bool = False,
+    ) -> str | None:
+        """Hard-block near-clonal tweaks of a non-naive incumbent that bring neither meaningful score gain
+        nor probe/diagnostic repair, modularization, verified speedup, or non-template workflow diff."""
+
+        if non_template_changed or is_speedup or is_mod_refactor or has_probe_repair or has_diag_repair:
+            return None
+        if inc_mean is None or inc_mean <= COLD_START_NAIVE_LOCAL_SCORE:
+            return None
+        if inc_err_corr is None or inc_err_corr < INCUMBENT_NEAR_CLONE_ERR_CORR:
+            return None
+        if inc_rms_dist is None or inc_rms_dist > INCUMBENT_NEAR_CLONE_MAX_RMS_DIST:
+            return None
+        if cand_mean is None:
+            return None
+        gain = cand_mean - inc_mean
+        max_gain = self._near_clone_gain_cap(INCUMBENT_NEAR_CLONE_MAX_GAIN)
+        if gain >= max_gain:
+            return None
+        return (
+            f"在任近同质克隆硬拦截：候选 {name} 在本地检验期上与在任版本几乎预测等价"
+            f"（err_corr={inc_err_corr:.4f} ≥ {INCUMBENT_NEAR_CLONE_ERR_CORR:.3f}、"
+            f"pred_rms_dist={inc_rms_dist:.4f} ≤ {INCUMBENT_NEAR_CLONE_MAX_RMS_DIST:.3f}、"
+            f"本地均分差 Δ={gain:+.4f} < {max_gain:.4f}），"
+            "且无探针/违例修复、模块化抽离、经验证的显著加速或实质非模板工作流改进；"
+            "请做出实质性特征/模型范式改动后再提交。"
+        )
+
     def _rejected_prediction_twin_problem(
         self,
         name: str,
@@ -13755,21 +14161,28 @@ class EvolverTools:
         reports: Mapping[str, Mapping[str, Any]] | None,
         task_ids: Sequence[str],
         non_template_changed: bool,
+        cand_probe_pass_rate: float | None = None,
+        cand_max_violation_rate: float | None = None,
     ) -> str | None:
         """Cross-generation persistent rejected-twin functional dedup against prior ``same_run`` dead ends.
 
         Returns ``None`` immediately when ``non_template_changed`` is True (workflow/instruction co-evolution
-        on an existing template is never blocked). Otherwise hard-blocks ONLY true functional clones of a
-        prior rejected candidate in this run:
+        on an existing template is never blocked). Otherwise hard-blocks true functional clones AND
+        cosmetic hyperparameter near-clones of a prior rejected candidate in this run:
         1. Exact ``sig == rej_sig`` (unless ``_verified_runtime_speedup`` holds); OR
         2. Near-exact functional clone via cached ``LOCAL_STAGE`` evals:
            ``err_corr >= 0.9995`` AND ``pred_rms_dist <= 0.01`` AND ``|cand_mean - rej_mean| <= 1e-4``
-           (unless ``_verified_runtime_speedup`` holds).
+           (unless ``_verified_runtime_speedup`` holds); OR
+        3. Same-run rejected near-twin tweak via cached ``LOCAL_STAGE`` evals:
+           ``err_corr >= 0.995`` AND ``pred_rms_dist <= 0.03`` AND ``(cand_mean - rej_mean) < max_gain``
+           (exempted by ``non_template_changed``, ``_verified_runtime_speedup``, or genuine probe/diagnostic
+           repair over the rejected twin).
         """
 
         if non_template_changed or not self.dead_ends:
             return None
         all_benches = self._all_benches()
+        max_near_gain = self._near_clone_gain_cap(REJECTED_NEAR_TWIN_MAX_GAIN)
         for item in self.dead_ends:
             same_run = bool(item.get("same_run", "-" not in str(item.get("label") or "")))
             if not same_run:
@@ -13806,10 +14219,10 @@ class EvolverTools:
                 if not rej_evals:
                     continue
                 corr = multi_task_error_correlation(cand_evals, rej_evals)
-                if corr is None or corr < REJECTED_TWIN_ERR_CORR:
+                if corr is None or corr < REJECTED_NEAR_TWIN_ERR_CORR:
                     continue
                 rms_dist = prediction_rms_distance(cand_evals, rej_evals)
-                if rms_dist is None or rms_dist > REJECTED_TWIN_MAX_RMS_DIST:
+                if rms_dist is None or rms_dist > REJECTED_NEAR_TWIN_MAX_RMS_DIST:
                     continue
                 eff_rej_mean = finite_float(item.get("local_mean"))
                 if eff_rej_mean is None:
@@ -13827,22 +14240,58 @@ class EvolverTools:
                         if math.isfinite(s := float(cand_evals[tid].score()))
                     ]
                     eff_cand_mean = (sum(cand_scs) / len(cand_scs)) if cand_scs else None
-                if (
-                    eff_cand_mean is None
-                    or eff_rej_mean is None
-                    or abs(eff_cand_mean - eff_rej_mean) > REJECTED_TWIN_MAX_SCORE_GAP
-                ):
+                if eff_cand_mean is None or eff_rej_mean is None:
+                    continue
+                score_diff = eff_cand_mean - eff_rej_mean
+                is_exact_near_twin = (
+                    corr >= REJECTED_TWIN_ERR_CORR
+                    and rms_dist <= REJECTED_TWIN_MAX_RMS_DIST
+                    and abs(score_diff) <= REJECTED_TWIN_MAX_SCORE_GAP
+                )
+                is_soft_near_twin = (
+                    corr >= REJECTED_NEAR_TWIN_ERR_CORR
+                    and rms_dist <= REJECTED_NEAR_TWIN_MAX_RMS_DIST
+                    and score_diff < max_near_gain
+                )
+                if not (is_exact_near_twin or is_soft_near_twin):
                     continue
                 is_speedup, *_ = _verified_runtime_speedup(reports, rej_smoke_tasks, task_ids)
                 if is_speedup:
                     continue
+                if not is_exact_near_twin:
+                    rej_pr = finite_float(item.get("probe_pass_rate"))
+                    if (
+                        cand_probe_pass_rate is not None
+                        and (
+                            (rej_pr is not None and cand_probe_pass_rate >= rej_pr + 0.01)
+                            or ("probe" in rej_reason.lower() and cand_probe_pass_rate >= (rej_pr or 0.0) + 0.01)
+                        )
+                    ):
+                        continue
+                    rej_vr = finite_float(item.get("max_violation_rate"))
+                    if (
+                        cand_max_violation_rate is not None
+                        and rej_vr is not None
+                        and rej_vr > 0.0
+                        and cand_max_violation_rate <= rej_vr - 0.005
+                    ):
+                        continue
+                if is_exact_near_twin:
+                    return (
+                        f"跨代失败近同质克隆硬拦截：候选 {name} 在本地检验期上与本次运行已淘汰的 {rej_label} "
+                        f"预测几乎完全等价（err_corr={corr:.4f} ≥ {REJECTED_TWIN_ERR_CORR:.4f}，"
+                        f"pred_rms_dist={rms_dist:.4f} ≤ {REJECTED_TWIN_MAX_RMS_DIST:.2f}，"
+                        f"|Δscore|={abs(score_diff):.5f} ≤ {REJECTED_TWIN_MAX_SCORE_GAP:.4f}；"
+                        f"{delta_txt}{rej_reason}）；"
+                        "请更换特征/模型范式（或配套非模板工作流改进/经验证的显著加速重构）后再提交。"
+                    )
                 return (
-                    f"跨代失败近同质克隆硬拦截：候选 {name} 在本地检验期上与本次运行已淘汰的 {rej_label} "
-                    f"预测几乎完全等价（err_corr={corr:.4f} ≥ {REJECTED_TWIN_ERR_CORR:.4f}，"
-                    f"pred_rms_dist={rms_dist:.4f} ≤ {REJECTED_TWIN_MAX_RMS_DIST:.2f}，"
-                    f"|Δscore|={abs(eff_cand_mean - eff_rej_mean):.5f} ≤ {REJECTED_TWIN_MAX_SCORE_GAP:.4f}；"
+                    f"跨代失败近同质克隆硬拦截：候选 {name} 在本地检验期上仅是对本次运行已淘汰候选 {rej_label} "
+                    f"的轻量微调（err_corr={corr:.4f} ≥ {REJECTED_NEAR_TWIN_ERR_CORR:.3f}，"
+                    f"pred_rms_dist={rms_dist:.4f} ≤ {REJECTED_NEAR_TWIN_MAX_RMS_DIST:.2f}，"
+                    f"相对淘汰候选增益 Δ={score_diff:+.4f} < {max_near_gain:.4f}；"
                     f"{delta_txt}{rej_reason}）；"
-                    "请更换特征/模型范式（或配套非模板工作流改进/经验证的显著加速重构）后再提交。"
+                    "请更换特征/模型范式（或实现探针/违例修复、非模板工作流改进或显著加速重构）后再提交。"
                 )
         return None
 
@@ -17792,6 +18241,148 @@ class EvolverTools:
                                 f"但在全部训练任务本地检验期上的预测与 {base_label} 完全一致，"
                                 "请检查新增分支是否生效。"
                             )
+                cand_probe_pr_rc9 = (
+                    finite_float(probe_agg.get("pass_rate"))
+                    if isinstance(probe_agg, Mapping)
+                    else None
+                )
+                cand_max_vr_rc9 = (
+                    finite_float(diag_agg.get("max_violation_rate"))
+                    if isinstance(diag_agg, Mapping)
+                    else None
+                )
+                inc_probe_map_rc9 = {
+                    tid: rep["probes"]
+                    for tid, rep in reference.items()
+                    if isinstance(rep, Mapping)
+                    and isinstance(rep.get("probes"), Mapping)
+                    and not _is_transient_probe_summary(rep.get("probes"))
+                }
+                if not inc_probe_map_rc9 and isinstance(getattr(self, "_incumbent_probes", None), Mapping):
+                    inc_probe_map_rc9 = {
+                        tid: p_obj
+                        for tid, p_obj in self._incumbent_probes.items()
+                        if isinstance(p_obj, Mapping) and not _is_transient_probe_summary(p_obj)
+                    }
+                inc_probe_agg_rc9 = _aggregate_probe_summaries(inc_probe_map_rc9) if inc_probe_map_rc9 else None
+                inc_probe_pr_rc9 = (
+                    finite_float(inc_probe_agg_rc9.get("pass_rate"))
+                    if isinstance(inc_probe_agg_rc9, Mapping)
+                    else None
+                )
+                inc_diag_agg_rc9 = _aggregate_diagnostic_summaries(
+                    {
+                        tid: rep["diagnostics"]
+                        for tid, rep in reference.items()
+                        if isinstance(rep, Mapping) and isinstance(rep.get("diagnostics"), Mapping)
+                    }
+                )
+                inc_max_vr_rc9 = (
+                    finite_float(inc_diag_agg_rc9.get("max_violation_rate"))
+                    if isinstance(inc_diag_agg_rc9, Mapping)
+                    else None
+                )
+                has_probe_repair_inc = bool(
+                    cand_probe_pr_rc9 is not None
+                    and (
+                        (inc_probe_pr_rc9 is not None and cand_probe_pr_rc9 >= inc_probe_pr_rc9 + 0.01)
+                        or (
+                            isinstance(probe_agg, Mapping)
+                            and probe_agg.get("all_probes_passed") is True
+                            and isinstance(inc_probe_agg_rc9, Mapping)
+                            and inc_probe_agg_rc9.get("all_probes_passed") is False
+                        )
+                    )
+                )
+                has_diag_repair_inc = bool(
+                    cand_max_vr_rc9 is not None
+                    and inc_max_vr_rc9 is not None
+                    and inc_max_vr_rc9 > 0.0
+                    and cand_max_vr_rc9 <= inc_max_vr_rc9 - 0.005
+                )
+                if (
+                    not blocked_sig
+                    and runtime_speedup_meta is None
+                    and pareto_modularize_meta is None
+                    and not effective_non_template_changed
+                    and inc_mean is not None
+                    and inc_mean > COLD_START_NAIVE_LOCAL_SCORE
+                    and inc_err_corr is not None
+                    and inc_err_corr >= INCUMBENT_NEAR_CLONE_ERR_CORR
+                    and inc_rms_dist is not None
+                    and inc_rms_dist <= INCUMBENT_NEAR_CLONE_MAX_RMS_DIST
+                ):
+                    near_spd, near_ratio, n_ref_t, n_cand_t, n_ref_m, n_cand_m = _verified_runtime_speedup(
+                        reports, reference, task_ids
+                    )
+                    pm_policy_nc = (
+                        GatePolicy.from_suite_gates(self.suite_gates)
+                        if self.suite_gates is not None
+                        else None
+                    )
+                    near_mod, n_pm_ref, n_pm_cand, n_pm_red, n_pm_mod, n_pm_ids = (
+                        _verified_pareto_modularize(
+                            staging,
+                            baseline,
+                            min_incumbent_lines=(
+                                pm_policy_nc.pareto_modularize_min_incumbent_lines
+                                if pm_policy_nc is not None
+                                else PREDICTOR_MODULARIZE_HINT_LINES
+                            ),
+                            min_reduction_ratio=(
+                                pm_policy_nc.pareto_modularize_min_reduction_ratio
+                                if pm_policy_nc is not None
+                                else PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO
+                            ),
+                            min_extracted_lines=(
+                                pm_policy_nc.pareto_modularize_min_extracted_lines
+                                if pm_policy_nc is not None
+                                else PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES
+                            ),
+                        )
+                        if (not near_spd and not mod_validation_problems)
+                        else (False, 0, 0, 0, 0, [])
+                    )
+                    if near_spd:
+                        runtime_speedup_meta = {
+                            "verified": True,
+                            "ratio": round(float(near_ratio), 4),
+                            "ref_total_seconds": round(float(n_ref_t), 3),
+                            "cand_total_seconds": round(float(n_cand_t), 3),
+                            "ref_max_seconds": round(float(n_ref_m), 3),
+                            "cand_max_seconds": round(float(n_cand_m), 3),
+                            "vs": "incumbent",
+                        }
+                    elif near_mod:
+                        pm_ratio_nc = float(n_pm_red) / float(n_pm_ref) if n_pm_ref > 0 else 0.0
+                        pareto_modularize_meta = {
+                            "verified": True,
+                            "ref_predictor_lines": int(n_pm_ref),
+                            "cand_predictor_lines": int(n_pm_cand),
+                            "lines_reduced": int(n_pm_red),
+                            "reduction_ratio": round(pm_ratio_nc, 4),
+                            "new_module_lines": int(n_pm_mod),
+                            "added_modules": list(n_pm_ids),
+                            "vs": "incumbent",
+                        }
+                    else:
+                        inc_nc_msg = self._incumbent_near_clone_problem(
+                            name,
+                            inc_err_corr=inc_err_corr,
+                            inc_rms_dist=inc_rms_dist,
+                            cand_mean=cand_mean,
+                            inc_mean=inc_mean,
+                            non_template_changed=effective_non_template_changed,
+                            has_probe_repair=has_probe_repair_inc,
+                            has_diag_repair=has_diag_repair_inc,
+                            is_speedup=False,
+                            is_mod_refactor=False,
+                        )
+                        if inc_nc_msg is not None:
+                            if not problems:
+                                func_duplicate = True
+                            problems.append(inc_nc_msg)
+                            blocked_sig = True
                 if not blocked_sig and pareto_modularize_meta is None:
                     rej_twin_msg = self._rejected_prediction_twin_problem(
                         name,
@@ -17801,11 +18392,34 @@ class EvolverTools:
                         reports=reports,
                         task_ids=task_ids,
                         non_template_changed=effective_non_template_changed,
+                        cand_probe_pass_rate=cand_probe_pr_rc9,
+                        cand_max_violation_rate=cand_max_vr_rc9,
                     )
                     if rej_twin_msg is not None:
                         if not problems:
                             func_duplicate = True
                         problems.append(rej_twin_msg)
+                        blocked_sig = True
+                if not blocked_sig:
+                    stale_seed_msg = self._stale_base_seed_problem(
+                        name,
+                        staging=staging,
+                        raw_proposal=raw_proposal,
+                        base_label=base_label,
+                        cand_evals=cand_evals,
+                        inc_evals=inc_evals,
+                        cand_mean=cand_mean,
+                        inc_mean=inc_mean,
+                        inc_err_corr=inc_err_corr,
+                        inc_rms_dist=inc_rms_dist,
+                        non_template_changed=effective_non_template_changed,
+                        has_probe_repair=has_probe_repair_inc,
+                        has_diag_repair=has_diag_repair_inc,
+                        is_speedup=runtime_speedup_meta is not None,
+                        is_mod_refactor=pareto_modularize_meta is not None,
+                    )
+                    if stale_seed_msg is not None:
+                        problems.append(stale_seed_msg)
                         blocked_sig = True
                 if (
                     not blocked_sig
@@ -20677,36 +21291,65 @@ class EvolverTools:
                     static_hits.append("总代码规模超限")
                 if mono_warn:
                     _add_warn(mono_warn)
-                if has_variant_modules:
-                    var_mod_probs = validate_modules(
-                        raw_var_dir,
-                        forbidden_terms=getattr(self, "forbidden", ()),
-                        target_stems=_suite_column_stems(all_suite_tasks),
-                    )
-                    for mp_m in var_mod_probs:
-                        _add_blocker(mp_m)
-                        static_hits.append("modules校验")
-                    if (
-                        not var_mod_probs
-                        and _has_usable_sandbox_runtime(getattr(self, "runtime", None))
-                        and type(self)._judge_template is EvolverTools._judge_template
-                        and "_judge_template" not in self.__dict__
-                        and judge_program is _REAL_JUDGE_PROGRAM
-                    ):
-                        for ct_p in run_module_contract_tests(raw_var_dir, self.runtime):
-                            _add_blocker(ct_p)
-                            static_hits.append("modules契约自测")
                 inc_root_imp = getattr(getattr(self, "incumbent", None), "root", None)
                 inc_mods_imp = (
                     (inc_root_imp / "modules")
                     if isinstance(inc_root_imp, Path) and (inc_root_imp / "modules").is_dir()
                     else None
                 )
-                var_imp_diag = _check_variant_or_harness_module_imports(
-                    vdir,
-                    (raw_var_dir / "modules") if has_variant_modules else None,
-                    fallback_modules_root=inc_mods_imp,
-                )
+                if has_variant_modules and inc_mods_imp is not None:
+                    with tempfile.TemporaryDirectory(prefix="ecogym-varmods-", dir=scratch_root()) as vm_tmp:
+                        vm_folder = Path(vm_tmp)
+                        vm_tpl = vm_folder / "template"
+                        self._stage_variant_modules(raw_var_dir, vdir, vm_tpl, vm_folder)
+                        var_mod_probs = validate_modules(
+                            vm_folder,
+                            forbidden_terms=getattr(self, "forbidden", ()),
+                            target_stems=_suite_column_stems(all_suite_tasks),
+                        )
+                        for mp_m in var_mod_probs:
+                            _add_blocker(mp_m)
+                            static_hits.append("modules校验")
+                        if (
+                            not var_mod_probs
+                            and _has_usable_sandbox_runtime(getattr(self, "runtime", None))
+                            and type(self)._judge_template is EvolverTools._judge_template
+                            and "_judge_template" not in self.__dict__
+                            and judge_program is _REAL_JUDGE_PROGRAM
+                        ):
+                            for ct_p in run_module_contract_tests(vm_folder, self.runtime):
+                                _add_blocker(ct_p)
+                                static_hits.append("modules契约自测")
+                        var_imp_diag = _check_variant_or_harness_module_imports(
+                            vdir,
+                            vm_folder / "modules",
+                            fallback_modules_root=None,
+                        )
+                else:
+                    if has_variant_modules:
+                        var_mod_probs = validate_modules(
+                            raw_var_dir,
+                            forbidden_terms=getattr(self, "forbidden", ()),
+                            target_stems=_suite_column_stems(all_suite_tasks),
+                        )
+                        for mp_m in var_mod_probs:
+                            _add_blocker(mp_m)
+                            static_hits.append("modules校验")
+                        if (
+                            not var_mod_probs
+                            and _has_usable_sandbox_runtime(getattr(self, "runtime", None))
+                            and type(self)._judge_template is EvolverTools._judge_template
+                            and "_judge_template" not in self.__dict__
+                            and judge_program is _REAL_JUDGE_PROGRAM
+                        ):
+                            for ct_p in run_module_contract_tests(raw_var_dir, self.runtime):
+                                _add_blocker(ct_p)
+                                static_hits.append("modules契约自测")
+                    var_imp_diag = _check_variant_or_harness_module_imports(
+                        vdir,
+                        (raw_var_dir / "modules") if has_variant_modules else None,
+                        fallback_modules_root=inc_mods_imp,
+                    )
                 if var_imp_diag["missing_symbols"]:
                     item["missing_module_symbols"] = list(var_imp_diag["missing_symbols"][:6])
                     for imp_blk in var_imp_diag["problems"]:
@@ -20716,14 +21359,27 @@ class EvolverTools:
                     item["module_broad_except_warning"] = var_imp_diag["broad_except_warnings"][0]
                     for bew in var_imp_diag["broad_except_warnings"]:
                         _add_warn(bew)
-                if var_imp_diag["module_load_errors"] and not has_variant_modules:
-                    err_prev = "；".join(var_imp_diag["module_load_errors"][:3])
-                    item["module_load_errors"] = list(var_imp_diag["module_load_errors"][:5])
-                    item["module_isolation_warning"] = (
-                        f"⚠ 模块故障隔离告警：在任 modules/ 中存在无效子目录/文件（{err_prev}），"
-                        "已隔离跳过并继续挂载其余有效模块；请修复或清理无效目录。"
-                    )
-                    _add_warn(item["module_isolation_warning"])
+                merged_mod_load_errs = list(
+                    dict.fromkeys([
+                        *(item.get("module_load_errors") or ()),
+                        *(var_imp_diag["module_load_errors"] or ()),
+                    ])
+                )
+                if merged_mod_load_errs:
+                    err_prev = "；".join(merged_mod_load_errs[:3])
+                    item["module_load_errors"] = list(merged_mod_load_errs[:5])
+                    if item.get("status") == "failed":
+                        cur_prob_m = str(item.get("problem") or "")
+                        if "module_load_errors" not in cur_prob_m:
+                            item["problem"] = (
+                                f"{cur_prob_m}；⚠ 模块加载失败（module_load_errors）：{err_prev}"
+                            ).lstrip("；")
+                    if not has_variant_modules:
+                        item["module_isolation_warning"] = (
+                            f"⚠ 模块故障隔离告警：在任 modules/ 中存在无效子目录/文件（{err_prev}），"
+                            "已隔离跳过并继续挂载其余有效模块；请修复或清理无效目录。"
+                        )
+                        _add_warn(item["module_isolation_warning"])
                 if (vdir / "predictor.py").is_file():
                     ref_schema_scr = _extract_reference_schema_for_invariance_probe(
                         all_suite_tasks, all_benches
@@ -20935,6 +21591,8 @@ class EvolverTools:
                 "module_isolation_warning",
                 "sibling_duplicate_warning",
                 "clonal_peer_warning",
+                "incumbent_near_clone_warning",
+                "rejected_twin_warning",
                 "noop_edit_warning",
                 "silent_fallback_warning",
                 "stderr_warning",
@@ -21585,7 +22243,12 @@ class EvolverTools:
         return copied_any
 
     def _stage_variant_modules(self, raw_source: Path, source: Path, template: Path, folder: Path) -> None:
-        """Inherit incumbent ``modules/`` and overlay any ``variants/<name>/modules/`` into ``folder/modules``."""
+        """Inherit incumbent ``modules/`` and merge ``variants/<name>/modules/`` file-by-file into ``folder/modules``.
+
+        Uses non-destructive recursive file overlay (matching ``_stage_variant_ecotk``) so a partial
+        variant overlay such as ``variants/<v>/modules/<id>/impl.py`` preserves inherited ``module.toml``
+        and ``contract_test.py`` unless explicitly overwritten.
+        """
 
         dest_modules = folder / "modules"
         inc_root = getattr(getattr(self, "incumbent", None), "root", None)
@@ -21599,14 +22262,44 @@ class EvolverTools:
                 shutil.rmtree(template / "modules", ignore_errors=True)
             dest_modules.mkdir(parents=True, exist_ok=True)
             for child in sorted(variant_modules.iterdir()):
-                if child.is_symlink() or child.name.startswith("."):
+                if child.is_symlink() or child.name.startswith(".") or child.name == "__pycache__":
                     continue
                 target_child = dest_modules / child.name
                 if child.is_dir():
-                    if target_child.exists():
-                        shutil.rmtree(target_child, ignore_errors=True)
-                    copy_tree(child, target_child)
+                    if target_child.is_symlink() or (target_child.exists() and not target_child.is_dir()):
+                        target_child.unlink(missing_ok=True)
+                    if not target_child.exists():
+                        copy_tree(child, target_child)
+                        continue
+                    src_root = child.resolve()
+                    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+                        base_dir = Path(dirpath)
+                        dirnames[:] = [
+                            d
+                            for d in sorted(dirnames)
+                            if not d.startswith(".")
+                            and d != "__pycache__"
+                            and not (base_dir / d).is_symlink()
+                        ]
+                        rel_dir = base_dir.relative_to(src_root)
+                        for fname in sorted(filenames):
+                            if fname.startswith("."):
+                                continue
+                            src_file = base_dir / fname
+                            if src_file.is_symlink() or not src_file.is_file():
+                                continue
+                            dst_file = target_child / rel_dir / fname
+                            if dst_file.is_symlink():
+                                dst_file.unlink(missing_ok=True)
+                            elif dst_file.is_dir():
+                                shutil.rmtree(dst_file, ignore_errors=True)
+                            dst_file.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_file, dst_file)
                 elif child.is_file():
+                    if target_child.is_symlink():
+                        target_child.unlink(missing_ok=True)
+                    elif target_child.is_dir():
+                        shutil.rmtree(target_child, ignore_errors=True)
                     shutil.copy2(child, target_child)
 
     def _attach_pre_screen(
@@ -21820,6 +22513,7 @@ class EvolverTools:
             if var_deadline is not None
             else None
         )
+        staged_imp_diag: dict[str, Any] | None = None
         try:
             try:
                 copy_tree(source, template)
@@ -21832,6 +22526,12 @@ class EvolverTools:
                         "problem": "没有 predictor.py：变体应是扁平的 template/ 目录副本（predictor.py 直接位于 "
                                    f"variants/{name}/ 根目录），例如 "
                                    f"rm -rf variants/{name} && cp -r candidates/a/template variants/{name}"}, None
+            if (folder / "modules").is_dir():
+                staged_imp_diag = _check_variant_or_harness_module_imports(
+                    template,
+                    folder / "modules",
+                    fallback_modules_root=None,
+                )
             cand_dig = _effective_template_digest(
                 template, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
             )
@@ -21934,18 +22634,34 @@ class EvolverTools:
                     res["ecotk_sync_hint"] = hint_msg
                     res["problem"] = f"{res.get('problem') or ''}；{hint_msg}".lstrip("；")
         if res.get("status") != "ok":
-            inc_root_s1 = getattr(getattr(self, "incumbent", None), "root", None)
-            inc_mods_s1 = (
-                (inc_root_s1 / "modules")
-                if isinstance(inc_root_s1, Path) and (inc_root_s1 / "modules").is_dir()
-                else None
+            if staged_imp_diag is not None:
+                s1_imp = staged_imp_diag
+            else:
+                inc_root_s1 = getattr(getattr(self, "incumbent", None), "root", None)
+                inc_mods_s1 = (
+                    (inc_root_s1 / "modules")
+                    if isinstance(inc_root_s1, Path) and (inc_root_s1 / "modules").is_dir()
+                    else None
+                )
+                has_raw_mods_s1 = (raw_source / "modules").is_dir() and not (raw_source / "modules").is_symlink()
+                s1_imp = _check_variant_or_harness_module_imports(
+                    source,
+                    (raw_source / "modules") if has_raw_mods_s1 else None,
+                    fallback_modules_root=inc_mods_s1,
+                )
+            merged_s1_errs = list(
+                dict.fromkeys([
+                    *(res.get("module_load_errors") or ()),
+                    *(s1_imp.get("module_load_errors") or ()),
+                ])
             )
-            has_raw_mods_s1 = (raw_source / "modules").is_dir() and not (raw_source / "modules").is_symlink()
-            s1_imp = _check_variant_or_harness_module_imports(
-                source,
-                (raw_source / "modules") if has_raw_mods_s1 else None,
-                fallback_modules_root=inc_mods_s1,
-            )
+            if merged_s1_errs:
+                res["module_load_errors"] = merged_s1_errs[:5]
+                cur_prob_s1 = str(res.get("problem") or "")
+                if "module_load_errors" not in cur_prob_s1:
+                    res["problem"] = (
+                        f"{cur_prob_s1}；⚠ 模块加载失败（module_load_errors）：{'；'.join(merged_s1_errs[:3])}"
+                    ).lstrip("；")
             if s1_imp["missing_symbols"]:
                 res["missing_module_symbols"] = list(s1_imp["missing_symbols"][:6])
                 first_sym_msg = s1_imp["problems"][0]
@@ -22049,6 +22765,41 @@ class EvolverTools:
                 res["se_uq"] = se_uq
             if t_uq is not None:
                 res["t_uq"] = t_uq
+            if res.get("status") == "ok":
+                scr_inc_scores = [
+                    float(r["score"])
+                    for r in reference.values()
+                    if isinstance(r, Mapping) and isinstance(r.get("score"), (int, float))
+                ]
+                scr_inc_mean = (sum(scr_inc_scores) / len(scr_inc_scores)) if scr_inc_scores else None
+                scr_cand_mean = finite_float(res.get("mean"))
+                scr_task_ids = [b.task.id for b in active]
+                scr_is_spd, *_ = _verified_runtime_speedup(reports, reference, scr_task_ids)
+                inc_nc_warn = self._incumbent_near_clone_problem(
+                    name,
+                    inc_err_corr=ec,
+                    inc_rms_dist=rms_d,
+                    cand_mean=scr_cand_mean,
+                    inc_mean=scr_inc_mean,
+                    non_template_changed=False,
+                    is_speedup=scr_is_spd,
+                )
+                if inc_nc_warn is not None:
+                    res["incumbent_near_clone_warning"] = f"⚠ 预检提示（若直接以纯模板提交将被硬拦截）：{inc_nc_warn}"
+        if res.get("status") == "ok" and cand_evals and self.dead_ends:
+            scr_task_ids = [b.task.id for b in active]
+            scr_sig = _template_signature(reports, scr_task_ids)
+            rej_warn = self._rejected_prediction_twin_problem(
+                name,
+                sig=scr_sig,
+                cand_evals=cand_evals,
+                cand_mean=finite_float(res.get("mean")),
+                reports=reports,
+                task_ids=scr_task_ids,
+                non_template_changed=False,
+            )
+            if rej_warn is not None:
+                res["rejected_twin_warning"] = f"⚠ 预检提示（若直接以纯模板提交将被硬拦截）：{rej_warn}"
         feat_warns = _report_feature_degeneracy_warnings(reports, cand_evals)
         if feat_warns:
             res["feature_warnings"] = list(dict.fromkeys(feat_warns))[:4]
@@ -22211,14 +22962,30 @@ class EvolverTools:
         stderr_combined_all, stderr_by_task_all = _collect_report_stderr_tails(
             reports, max_chars=STDERR_TAIL_MAX_CHARS
         )
+        mod_load_errs_all: list[str] = []
+        for rep in reports.values():
+            if not isinstance(rep, Mapping):
+                continue
+            for m_err in rep.get("module_load_errors") or ():
+                m_err_s = str(m_err).strip()
+                if m_err_s and m_err_s not in mod_load_errs_all:
+                    mod_load_errs_all.append(m_err_s)
         if failed:
+            prob_str = "；".join(failed[:3])
+            if mod_load_errs_all:
+                prob_str = (
+                    f"{prob_str}；⚠ 模块加载失败（module_load_errors）："
+                    f"{'；'.join(mod_load_errs_all[:3])}"
+                ).lstrip("；")
             fail_out: dict[str, Any] = {
                 "name": name,
                 "status": "failed",
-                "problem": "；".join(failed[:3]),
+                "problem": prob_str,
                 "failed_tasks": failed_task_summaries,
                 "tasks": tasks,
             }
+            if mod_load_errs_all:
+                fail_out["module_load_errors"] = mod_load_errs_all[:5]
             if stderr_combined_all:
                 fail_out["stderr_tail"] = stderr_combined_all
                 fail_out["stderr_by_task"] = stderr_by_task_all
@@ -22251,6 +23018,7 @@ class EvolverTools:
             "worse": sum(1 for delta in deltas if delta < -SCREEN_TIE),
             "worst": min(deltas) if deltas else None,
             "tasks": tasks,
+            **({"module_load_errors": mod_load_errs_all[:5]} if mod_load_errs_all else {}),
             **(
                 {"stderr_tail": stderr_combined_all, "stderr_by_task": stderr_by_task_all}
                 if stderr_combined_all
@@ -23047,31 +23815,73 @@ class EvolverTools:
             self._telemetry_local.suppress_depth = depth
 
     def _record_model_telemetry(self, *, seconds: float = 0.0, device: str = "") -> None:
-        """Accumulate Mode B model-tool wall seconds and active compute devices across the session."""
+        """Accumulate Mode B model-tool wall seconds, active compute devices, and bounded GPU deadline allowance."""
 
         sec_v = finite_float(seconds)
         dev_v = _normalize_device_used(device)
+        ext_delta = 0.0
+        ext_cb: Callable[[float], None] | None = None
+        cfg_dev = _normalize_device_used(
+            getattr(getattr(self.model_context, "config", None), "model_device", "")
+            if self.model_context is not None
+            else ""
+        )
         with self._lock:
             if sec_v is not None and sec_v > 0.0:
                 self._model_tool_seconds_total += sec_v
             if dev_v:
                 self._model_devices_used.add(dev_v)
+            is_gpu_compute = bool(
+                self._model_tools_enabled()
+                and sec_v is not None
+                and sec_v > 0.0
+                and (
+                    dev_v in ("cuda", "mps")
+                    or (
+                        not dev_v
+                        and (
+                            cfg_dev in ("cuda", "mps")
+                            or any(d in ("cuda", "mps") for d in self._model_devices_used)
+                        )
+                    )
+                )
+            )
+            if is_gpu_compute and self._gpu_tool_extension_cap > 0.0:
+                self._gpu_tool_seconds_total += sec_v
+                target_ext = min(self._gpu_tool_seconds_total, self._gpu_tool_extension_cap)
+                ext_delta = max(0.0, target_ext - self._gpu_tool_extended_seconds)
+                if ext_delta > 1e-6:
+                    self._gpu_tool_extended_seconds += ext_delta
+                    if math.isfinite(float(self.deadline)):
+                        self.deadline = float(self.deadline) + ext_delta
+                    ext_cb = self._gpu_tool_extension_cb
+        if ext_delta > 1e-6 and callable(ext_cb):
+            with contextlib.suppress(Exception):
+                ext_cb(ext_delta)
 
     def model_telemetry_summary(self) -> dict[str, Any]:
-        """Return rolled-up Mode B ``model_tool_seconds`` and ``device_used`` metadata for ``evolver_finished``."""
+        """Return rolled-up Mode B ``model_tool_seconds``, GPU tool extension, and ``device_used`` metadata."""
 
         with self._lock:
             total_sec = round(float(self._model_tool_seconds_total), 3)
             devs = sorted(self._model_devices_used)
+            gpu_sec = round(float(self._gpu_tool_seconds_total), 3)
+            gpu_ext = round(float(self._gpu_tool_extended_seconds), 3)
+            gpu_cap = round(float(self._gpu_tool_extension_cap), 3)
         primary_dev = (
             "cuda" if "cuda" in devs
             else ("mps" if "mps" in devs else ("cpu" if "cpu" in devs else ""))
         )
-        return {
+        out: dict[str, Any] = {
             "model_tool_seconds": total_sec,
             "device_used": primary_dev,
             "devices_used": devs,
         }
+        if gpu_sec > 0.0 or gpu_ext > 0.0:
+            out["gpu_tool_seconds"] = gpu_sec
+            out["gpu_tool_extended_seconds"] = gpu_ext
+            out["gpu_tool_extension_cap_seconds"] = gpu_cap
+        return out
 
     def _compute_causal_blend(
         self,
@@ -29644,16 +30454,38 @@ class EvolverTools:
             or not is_sequence
             or trainer_ref in BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS
             or cfg_dict.get("action_monotonicity") is not None
+            or bool(cfg_dict.get("auto_action_monotonicity"))
             or bool(eff_action_policy)
         ):
             eff_control_blind = False
         else:
             eff_control_blind = bool(eff_ci)
 
+        # Auto-compile strictly causal prefix action_policy for built-in tabular trainers when the caller
+        # supplies config={'auto_action_monotonicity': True} (sequence trainers support it natively in worker_main).
+        auto_action_mono = bool(cfg_dict.get("auto_action_monotonicity"))
+        if (
+            auto_action_mono
+            and is_builtin_trainer
+            and not is_sequence
+            and not eff_control_blind
+            and not eff_action_policy
+            and not eff_control_mask
+            and cfg_dict.get("action_monotonicity") is None
+            and has_action_cols
+        ):
+            inferred_auto_pol = _estimate_prefix_action_policy(train_data)
+            if inferred_auto_pol:
+                eff_action_policy = inferred_auto_pol
+                f_schema["action_policy"] = eff_action_policy
+                cfg_dict["action_policy"] = eff_action_policy
+
         # V36 fail-fast control policy guardrail: on probe-bearing suites, refuse unconstrained GPU training
-        # unless the caller supplies action_policy, control_mask, action_monotonicity, or control_blind=True.
+        # unless the caller supplies action_policy, config={'auto_action_monotonicity': True}, control_mask,
+        # explicit action_monotonicity, or (strictly for decoupled f_obs + g_ctrl hybrids) control_blind=True.
         require_probes_suite = bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
         selected_has_probes = any(bool(getattr(b.task, "probes", None)) for b in selected_benches)
+        has_auto_mono_supported = bool(auto_action_mono and is_builtin_trainer and is_sequence)
         if (
             require_probes_suite
             and selected_has_probes
@@ -29661,13 +30493,26 @@ class EvolverTools:
             and not eff_action_policy
             and not eff_control_mask
             and cfg_dict.get("action_monotonicity") is None
+            and not has_auto_mono_supported
         ):
+            auto_mono_note = (
+                " (`config={'auto_action_monotonicity': True}` found no statistically significant causal action "
+                "sign on the training prefix; supply an explicit `action_policy` instead.)"
+                if (auto_action_mono and is_builtin_trainer and not is_sequence)
+                else ""
+            )
             raise ToolError(
-                "probe-bearing suite requires an explicit control constraint on train_standalone_model: "
-                "supply `action_policy` (e.g. {'*': {'<control_col>': 'positive'|'negative'}}), "
-                "`control_mask`, `config={'action_monotonicity': ...}`, or `control_blind=True` "
-                "(for decoupled f_obs + g_ctrl residual models); "
-                "refusing unconstrained training that produces v28_no_action_policy artifacts."
+                "probe-bearing suite requires a control-preserving constraint on train_standalone_model: "
+                "PREFER `action_policy` (e.g. {'<target>': {'<control_col>': 'positive'|'negative'|'masked'}}) "
+                "or `config={'auto_action_monotonicity': True}` (data-driven causal sign estimation strictly "
+                "from the training prefix), or explicit `config={'action_monotonicity': ...}` / `control_mask` "
+                "so the model preserves known-future control skill monotonically."
+                f"{auto_mono_note} "
+                "WARNING: do NOT use `control_blind=True` as a shortcut — `control_blind=True` zeroes ALL "
+                "future action columns before fit/predict and collapses standalone skill on control-driven suites; "
+                "only pass `control_blind=True` when deliberately building a decoupled `f_obs + g_ctrl` residual "
+                "hybrid with a separate control head. "
+                "Refusing unconstrained training that produces v28_no_action_policy artifacts."
             )
 
         # V36 short-panel sequence pre-flight: auto-clamp or reject infeasible short panels before GPU training.
@@ -36885,6 +37730,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         artifact_store=(model_context.artifacts if mode_b and model_context is not None else None),
         acquired_snapshot=acq_round_snap if mode_b else None,
         mode_b=mode_b,
+        generation=generation,
+        training_enabled=mode_b_training_on,
     )
     unused_acq_sandbox_pkgs = (
         _unused_acquired_packages_for_sandbox_py(
@@ -37404,6 +38251,16 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         seed_digest
         or (((view.get("seed") or {}) if isinstance(view, Mapping) else {}).get("digest") or "")
     ).strip()
+    gw_gpu_dl_lock = threading.Lock()
+
+    def _extend_gateway_deadline_for_gpu(delta_seconds: float) -> None:
+        if not math.isfinite(delta_seconds) or delta_seconds <= 0.0:
+            return
+        with gw_gpu_dl_lock:
+            cur_gw_dl = getattr(gateway, "deadline", None)
+            if cur_gw_dl is not None and math.isfinite(float(cur_gw_dl)):
+                gateway.deadline = float(cur_gw_dl) + float(delta_seconds)
+
     tools = EvolverTools(root=root, incumbent=incumbent, names=names, tag=tag, smoke=benches[tasks[0].id],
                          others=[benches[task.id] for task in tasks[1:]], runtime=runtime, limits=limits,
                          forbidden=forbidden, deadline=deadline, usage=gateway.usage, event=events,
@@ -37446,7 +38303,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          view=view,
                          attribution_records=(
                              exp_artifacts.get("attribution_records") or exp_artifacts.get("records") or ()
-                         ))
+                         ),
+                         gpu_tool_extension_cb=_extend_gateway_deadline_for_gpu if mode_b else None)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
@@ -37459,7 +38317,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         tools,
         base_budget=base_budget,
         deadline_fn=deadline_fn,
-        fallback_deadline=lambda: deadline,
+        fallback_deadline=lambda: tools.deadline,
     )
     agent = AgentSpec(model=settings.model, reasoning_effort=settings.reasoning_effort,
                       web_search=agent_web_search,
@@ -37588,6 +38446,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     model_tel: dict[str, Any] = dict(raw_model_tel) if isinstance(raw_model_tel, Mapping) else {}
     tel_secs = finite_float(model_tel.get("model_tool_seconds")) or 0.0
+    gpu_tel_secs = finite_float(model_tel.get("gpu_tool_seconds")) or 0.0
+    gpu_tel_ext_secs = finite_float(model_tel.get("gpu_tool_extended_seconds")) or 0.0
     screen_secs = (
         finite_float(tools.screen_seconds_total())
         if callable(getattr(tools, "screen_seconds_total", None))
@@ -37604,6 +38464,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     if has_model_tel:
         act_dict = dict(session_dict.get("activity") or {})
         act_dict["model_tool_seconds"] = tel_secs
+        if gpu_tel_secs > 0.0:
+            act_dict["gpu_tool_seconds"] = gpu_tel_secs
+        if gpu_tel_ext_secs > 0.0:
+            act_dict["gpu_tool_extended_seconds"] = gpu_tel_ext_secs
         if tel_dev:
             act_dict["device_used"] = tel_dev
             act_dict["model_tool_device_used"] = tel_dev
@@ -37612,6 +38476,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             act_dict["model_tool_devices_used"] = tel_devs
         session_dict["activity"] = act_dict
         session_dict["model_tool_seconds"] = tel_secs
+        if gpu_tel_secs > 0.0:
+            session_dict["gpu_tool_seconds"] = gpu_tel_secs
+        if gpu_tel_ext_secs > 0.0:
+            session_dict["gpu_tool_extended_seconds"] = gpu_tel_ext_secs
         if tel_dev:
             session_dict["device_used"] = tel_dev
             session_dict["model_tool_device_used"] = tel_dev
@@ -37632,6 +38500,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         **(
             {
                 "model_tool_seconds": tel_secs,
+                **({"gpu_tool_seconds": gpu_tel_secs} if gpu_tel_secs > 0.0 else {}),
+                **({"gpu_tool_extended_seconds": gpu_tel_ext_secs} if gpu_tel_ext_secs > 0.0 else {}),
                 **({"device_used": tel_dev, "model_tool_device_used": tel_dev} if tel_dev else {}),
                 **({"devices_used": tel_devs, "model_tool_devices_used": tel_devs} if tel_devs else {}),
             }
