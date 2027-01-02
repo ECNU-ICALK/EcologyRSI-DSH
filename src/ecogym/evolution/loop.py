@@ -2382,11 +2382,14 @@ def _select_bootstrap_frontier(
     group_names: Sequence[str] = (),
     base_width: int = BOOTSTRAP_FRONTIER_WIDTH,
     max_saved: int = BOOTSTRAP_FRONTIER_MAX_SAVED,
+    graduation_eligible_fn: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> list[dict[str, Any]]:
-    """Retain the overall bootstrap leader plus distinct probe and per-group specialists (bounded by ``max_saved``).
+    """Retain the overall bootstrap leader plus distinct graduation-eligible, probe, and per-group specialists
+    (bounded by ``max_saved``).
 
-    Preserves complementary specialists (e.g. a high-probe / strong-group specialist alongside the top overall
-    candidate) so post-bootstrap generations can cross-breed or route across regimes instead of erasing them.
+    Preserves complementary specialists (e.g. a non-collapsed graduation-eligible candidate or a high-probe /
+    strong-group specialist alongside the top overall candidate) so task-collapsed high-mean candidates never
+    evict the sole graduatable candidate and post-bootstrap generations can cross-breed or route across regimes.
     """
 
     ranked = sorted((dict(item) for item in candidates), key=rank_fn, reverse=True)
@@ -2409,6 +2412,14 @@ def _select_bootstrap_frontier(
         selected.append(rec)
 
     _add(ranked[0], "overall")
+
+    # 0) Reserve a specialist slot for the highest-ranked graduation-eligible candidate when the
+    #    overall det_score leader does not pass graduation (e.g. single-task collapse < -0.05).
+    if graduation_eligible_fn is not None and selected and not graduation_eligible_fn(selected[0]):
+        for item in ranked[1:]:
+            if _key(item) not in seen_keys and graduation_eligible_fn(item):
+                _add(item, "graduation_eligible")
+                break
 
     # Eligible specialist pool: positive gain over seed template and clean diagnostics (preferring hard_gates_passed)
     specialist_pool = [
@@ -2801,6 +2812,7 @@ def _merge_split_lane_rankings(
     combined = [*ranked_ft, *ranked_agent]
     if not combined:
         return []
+    has_mixed_lanes = bool(ranked_ft) and bool(ranked_agent)
     eff_cap = max(1e-9, float(task_cap)) if (task_cap is not None and is_finite(task_cap)) else DEFAULT_TASK_CAP
     voi_shift = (
         max(0.0, float(incumbent_voi_offset))
@@ -2861,7 +2873,7 @@ def _merge_split_lane_rankings(
             and non_degrading
             and not prose_or_mem_only
         ):
-            adj = 0.5 * voi_shift
+            adj = voi_shift
             return (
                 (rob_shrunk + adj if rob_shrunk is not None else None),
                 (mean_shrunk + adj if mean_shrunk is not None else None),
@@ -2881,13 +2893,17 @@ def _merge_split_lane_rankings(
         if constraints_active:
             is_feas = bool(row.get("feasible", True))
             feas_dom = bool(row.get("feasibility_dominates_incumbent"))
+            # Neutralize cross-lane feasibility_dominates_incumbent asymmetry so a feasible ft_lane
+            # candidate compared against an infeasible naive template cannot lexicographically beat
+            # a feasible agent_lane winner compared against a feasible agent incumbent.
+            eff_feas_dom = False if has_mixed_lanes else feas_dom
             cat_bad = min_d is not None and (-min_d > MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * eff_cap)
             feas_healthy = is_feas and (
                 feas_dom or (has_min and not cat_bad and (mean_d is None or mean_d >= -eff_cap))
             )
             return (
                 paired > 0,
-                feas_dom,
+                eff_feas_dom,
                 feas_healthy,
                 is_feas,
                 bool(row.get("beats_incumbent")),
@@ -10785,6 +10801,19 @@ class Evolution:
                 prev_item = merged_by_beh.get(beh_key)
                 if prev_item is None or _frontier_rank(existing_item) > _frontier_rank(prev_item):
                     merged_by_beh[beh_key] = dict(existing_item)
+            def _is_boot_graduatable(item: Mapping[str, Any]) -> bool:
+                if not item.get("hard_gates_passed"):
+                    return False
+                ok_g, _ = _bootstrap_graduation_gate(
+                    item,
+                    inc_tpl_score=inc_tpl_score,
+                    inc_agent_score=inc_agent_score,
+                    group_inc_agent=group_inc_agent,
+                    max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+                    reason_prefix="frontier",
+                )
+                return bool(ok_g)
+
             frontier = _select_bootstrap_frontier(
                 list(merged_by_beh.values()),
                 rank_fn=_frontier_rank,
@@ -10792,6 +10821,7 @@ class Evolution:
                 group_names=tuple(sorted(group_inc_agent.keys())),
                 base_width=BOOTSTRAP_FRONTIER_WIDTH,
                 max_saved=BOOTSTRAP_FRONTIER_MAX_SAVED,
+                graduation_eligible_fn=_is_boot_graduatable,
             )
 
             step_best_vals = [
@@ -10814,6 +10844,22 @@ class Evolution:
 
             eff_gains = [max(g, hg) for g, hg in zip(step_gains, hard_step_gains, strict=True)]
             hard_frontier = [item for item in frontier if item.get("hard_gates_passed")]
+            hard_grad_pool: list[dict[str, Any]] = []
+            seen_hard_keys: set[str] = set()
+            for item in (
+                *hard_frontier,
+                *sorted(
+                    (rec for rec in evaluated_records if rec.get("hard_gates_passed")),
+                    key=_frontier_rank,
+                    reverse=True,
+                ),
+            ):
+                hkey = str(item.get("behavior") or item.get("digest") or item.get("label") or "")
+                if hkey and hkey in seen_hard_keys:
+                    continue
+                if hkey:
+                    seen_hard_keys.add(hkey)
+                hard_grad_pool.append(item)
             best_hard = hard_frontier[0] if hard_frontier else None
             bh_score = finite_float(best_hard.get("det_score")) if best_hard is not None else None
             plateau_grad_floor = max(inc_tpl_score + 0.05, 0.50 * inc_agent_score)
@@ -10845,7 +10891,7 @@ class Evolution:
                 *,
                 max_group_deficit: float,
                 reason_prefix: str,
-                candidates_hard: Sequence[Mapping[str, Any]] = hard_frontier,
+                candidates_hard: Sequence[Mapping[str, Any]] = hard_grad_pool,
             ) -> tuple[dict[str, Any] | None, bool, str]:
                 if not candidates_hard:
                     return None, False, "hard_gates_not_passed"
@@ -10961,7 +11007,7 @@ class Evolution:
                         ss_cand = next(
                             (
                                 dict(c)
-                                for c in hard_frontier
+                                for c in hard_grad_pool
                                 if _bootstrap_cold_start_stepping_stone_eligible(
                                     c,
                                     inc_tpl_score=inc_tpl_score,
@@ -12715,9 +12761,11 @@ class Evolution:
         horizons: dict[str, list[float]] = {}
         available: set[int] = set()
         seen_eps: set[str] = set()
+        zvp_entries: list[dict[str, Any]] = []
         failed = 0
         for entry in case:
             if is_zvp_compute_skip(entry):
+                zvp_entries.append(entry)
                 continue
             ep_id = str(entry.get("episode") or "")
             if (not usable(entry) or not entry.get("predictions_digest") or entry.get("score_stage") != SCORED_STAGE
@@ -12753,20 +12801,67 @@ class Evolution:
                                **({"predictions": str(entry["predictions"])} if entry.get("predictions") else {}),
                                "predictions_digest": entry["predictions_digest"],
                                "forecast_digest": _forecast_fingerprint(evaluation)})
+        # Pure ZVP compute-skipped task (0 real candidate episodes): attribute via the paired real
+        # incumbent episode(s) so unchanged tasks are not silently dropped from arm VOI / auto-fast-track,
+        # while keeping real candidate episodes strictly authoritative whenever any real episode ran.
+        zvp_attributed_entries: list[dict[str, Any]] = []
+        if not scores and zvp_entries:
+            seen_zvp_inc_eps: set[str] = set()
+            for entry in zvp_entries:
+                paired_inc_ep = str(
+                    entry.get("paired_incumbent_episode")
+                    or source_incumbent_episode_id(entry)
+                    or ""
+                ).strip()
+                if not paired_inc_ep:
+                    continue
+                if (
+                    not usable(entry)
+                    or not entry.get("predictions_digest")
+                    or entry.get("score_stage") != SCORED_STAGE
+                    or entry.get("judge_protocol") != self._judge_protocol()
+                ):
+                    continue
+                if paired_inc_ep in seen_zvp_inc_eps:
+                    continue
+                seen_zvp_inc_eps.add(paired_inc_ep)
+                try:
+                    evaluation = self._evaluation(entry)
+                    score = evaluation.score()
+                    covered = float(np.isfinite(evaluation.predicted).mean())
+                    by_horizon = _horizon_scores(evaluation)
+                except (OSError, ValueError, KeyError):
+                    failed += 1
+                    continue
+                if not math.isfinite(score):
+                    failed += 1
+                    continue
+                scores.append(score)
+                coverage.append(covered)
+                available.add(entry["replicate"])
+                for horizon, value in by_horizon.items():
+                    horizons.setdefault(horizon, []).append(value)
+                zvp_attributed_entries.append(entry)
         req_reps = max(1, int(expected_repeats)) if expected_repeats is not None else self.config.repeats
         complete = set(range(req_reps)).issubset(available) or len(scores) >= req_reps
         has_scores = bool(scores)
         partial = has_scores and not complete
+        scored_start_count = (
+            sum(bool(item.get("scored_start")) for item in zvp_attributed_entries)
+            if zvp_attributed_entries
+            else sum(
+                bool(item.get("scored_start"))
+                for item in case
+                if usable(item) and not is_zvp_compute_skip(item)
+            )
+        )
         return {"episode_count": len(scores), "episode_mean": sum(scores) / len(scores) if has_scores else None,
                 "episode_horizons": {key: sum(values) / len(values) for key, values in horizons.items()
                                      if has_scores and len(values) == len(scores)},
                 "episode_coverage": sum(coverage) / len(coverage) if coverage else None,
-                "scored_start_count": sum(
-                    bool(item.get("scored_start"))
-                    for item in case
-                    if usable(item) and not is_zvp_compute_skip(item)
-                ),
+                "scored_start_count": scored_start_count,
                 "episodes_unreadable": failed,
+                **({"zvp_attributed": True} if zvp_attributed_entries else {}),
                 **({"partial": True} if partial else {})}, starts
 
     def _replay_templates(self, pending: dict[str, tuple[Bench, Path]], references: dict[str, dict[str, Any]],
@@ -16677,6 +16772,116 @@ class Evolution:
                 emitted.add(dig)
         return merged_out[:limit]
 
+    def _split_lane_incumbent_voi_offset(
+        self,
+        view: Mapping[str, Any],
+        incumbent: Harness,
+        completed_stages: Sequence[Mapping[str, Any]],
+    ) -> float | None:
+        """Compute non-negative mean ``incumbent_agent - incumbent_template`` VOI offset across
+        completed relay stages for split-lane finalist reconciliation, or ``None`` when unavailable."""
+
+        inc_tpl_scores: dict[str, float] = {}
+        with contextlib.suppress(Exception):
+            inc_tpl_scores.update(self._incumbent_template_scores_by_task(view, incumbent))
+        ft_inc_by_task: dict[str, list[float]] = {}
+        ag_inc_by_task: dict[str, list[float]] = {}
+        explicit_offsets: list[float] = []
+        for st in completed_stages:
+            if not isinstance(st, Mapping):
+                continue
+            raw_off = finite_float(st.get("incumbent_voi_offset"))
+            if raw_off is not None and raw_off >= 0.0:
+                explicit_offsets.append(float(raw_off))
+            st_is_ft = bool(st.get("fast_track"))
+            ckpt = st.get("checkpoint") if isinstance(st.get("checkpoint"), Mapping) else None
+            ckpt_bl = ckpt.get("incumbent_baseline") if isinstance(ckpt, Mapping) else None
+            if isinstance(ckpt_bl, Mapping):
+                for tid, bval in ckpt_bl.items():
+                    fv = finite_float(bval)
+                    if fv is not None:
+                        ag_inc_by_task.setdefault(str(tid), []).append(fv)
+            for ep in st.get("episodes") or ():
+                if not isinstance(ep, Mapping) or ep.get("role") != "incumbent" or not usable(ep):
+                    continue
+                tid = str(ep.get("task") or "")
+                sc = finite_float(ep.get("score"))
+                if not tid or sc is None:
+                    continue
+                if ep.get("fast_track") or ep.get("scored_start") or st_is_ft:
+                    ft_inc_by_task.setdefault(tid, []).append(sc)
+                else:
+                    ag_inc_by_task.setdefault(tid, []).append(sc)
+            for row in st.get("ranking") or ():
+                if not isinstance(row, Mapping):
+                    continue
+                rlane = str(row.get("eval_lane") or "").strip().lower()
+                if rlane not in ("fast_track", "agent"):
+                    continue
+                for td in row.get("task_deltas") or ():
+                    if not isinstance(td, Mapping):
+                        continue
+                    tid = str(td.get("task") or "")
+                    iv = finite_float(td.get("incumbent"))
+                    if not tid or iv is None:
+                        continue
+                    if rlane == "fast_track":
+                        ft_inc_by_task.setdefault(tid, []).append(iv)
+                    else:
+                        ag_inc_by_task.setdefault(tid, []).append(iv)
+        for tid, vals in ft_inc_by_task.items():
+            if vals and tid not in inc_tpl_scores:
+                inc_tpl_scores[tid] = sum(vals) / len(vals)
+
+        inc_agent_scores: dict[str, float] = {
+            tid: sum(vals) / len(vals)
+            for tid, vals in ag_inc_by_task.items()
+            if vals
+        }
+        target_dig = getattr(incumbent, "digest", None)
+        if isinstance(view, Mapping) and target_dig:
+            for round_ in reversed(view.get("rounds") or ()):
+                if not isinstance(round_, Mapping) or not round_.get("finished"):
+                    continue
+                tattr = round_.get("template_attribution")
+                arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
+                if isinstance(arms, Mapping):
+                    for adata in arms.values():
+                        if not isinstance(adata, Mapping) or adata.get("harness") != target_dig:
+                            continue
+                        tmap = adata.get("tasks")
+                        if isinstance(tmap, Mapping):
+                            for tid, tdata in tmap.items():
+                                if tid in inc_agent_scores or not isinstance(tdata, Mapping):
+                                    continue
+                                ep_m = finite_float(tdata.get("episode_mean"))
+                                if ep_m is not None:
+                                    inc_agent_scores[str(tid)] = float(ep_m)
+                ep_by_t: dict[str, list[float]] = {}
+                for ep in round_.get("episodes") or ():
+                    if (
+                        not isinstance(ep, Mapping)
+                        or ep.get("fast_track")
+                        or ep.get("harness") != target_dig
+                        or not usable(ep)
+                    ):
+                        continue
+                    tid = str(ep.get("task") or "")
+                    sc = finite_float(ep.get("score"))
+                    if tid and tid not in inc_agent_scores and sc is not None:
+                        ep_by_t.setdefault(tid, []).append(sc)
+                for tid, vals in ep_by_t.items():
+                    if vals and tid not in inc_agent_scores:
+                        inc_agent_scores[tid] = sum(vals) / len(vals)
+
+        shared = sorted(set(inc_agent_scores) & set(inc_tpl_scores))
+        if shared:
+            diffs = [inc_agent_scores[tid] - inc_tpl_scores[tid] for tid in shared]
+            return round(max(0.0, sum(diffs) / len(diffs)), 6)
+        if explicit_offsets:
+            return round(max(0.0, sum(explicit_offsets) / len(explicit_offsets)), 6)
+        return None
+
     def _promote_relay_finalists(
         self,
         run_id: str,
@@ -16746,6 +16951,11 @@ class Evolution:
             fin_req_probe = None
         fin_task_groups = self._task_groups_map()
         fin_limit = self._relay_finalist_limit()
+        fin_inc_voi_offset = (
+            self._split_lane_incumbent_voi_offset(live_view, incumbent, completed_stages)
+            if fin_inc_is_naive
+            else None
+        )
         finalists_raw = select_finalists(
             completed_stages,
             limit=fin_limit,
@@ -16758,6 +16968,7 @@ class Evolution:
             incumbent_probes=fin_inc_probes or None,
             incumbent_template_probes=fin_inc_tpl_probes or None,
             incumbent_is_naive_template=fin_inc_is_naive,
+            **({"incumbent_voi_offset": fin_inc_voi_offset} if fin_inc_voi_offset is not None else {}),
         )
         finalists = self._crosscheck_unverified_s1_finalists(
             run_id,
@@ -17172,6 +17383,7 @@ class Evolution:
             stage_min_group_probe: float | None = None
             stage_inc_probes: dict[str, dict[str, Any]] = {}
             stage_task_id_set = {t.id for t in stage_tasks}
+            stage_inc_voi_offset = 0.0
 
             def _stage_lane_probe_setup(
                 lane_entries: Sequence[Mapping[str, Any]],
@@ -17296,6 +17508,16 @@ class Evolution:
                     )
                 agent_inc_probes, agent_req_probe, agent_min_group_probe = _stage_lane_probe_setup(agent_entries)
                 inc_tpl_scores = self._incumbent_template_scores_by_task(stage_live_view, incumbent)
+                for ep_ft_inc in ft_entries:
+                    if (
+                        isinstance(ep_ft_inc, Mapping)
+                        and ep_ft_inc.get("role") == "incumbent"
+                        and usable(ep_ft_inc)
+                        and (sc_ft_inc := finite_float(ep_ft_inc.get("score"))) is not None
+                    ):
+                        tid_ft_inc = str(ep_ft_inc.get("task") or "")
+                        if tid_ft_inc and tid_ft_inc not in inc_tpl_scores:
+                            inc_tpl_scores[tid_ft_inc] = float(sc_ft_inc)
                 ranked_agent = rank_stage_candidates(
                     agent_lane, agent_entries, stage_tasks,
                     incumbent_baseline=baseline,
@@ -17362,7 +17584,16 @@ class Evolution:
                         agent_min_group_probe,
                     )
                 )
-                inc_voi_diffs = [
+                stage_tids_set = {t.id for t in stage_tasks}
+                stage_voi_diffs = [
+                    float(baseline[tid]) - float(inc_tpl_scores[tid])
+                    for tid in stage_tids_set
+                    if tid in baseline
+                    and tid in inc_tpl_scores
+                    and is_finite(baseline[tid])
+                    and is_finite(inc_tpl_scores[tid])
+                ]
+                inc_voi_diffs = stage_voi_diffs or [
                     float(baseline[tid]) - float(inc_tpl_scores[tid])
                     for tid in baseline
                     if tid in inc_tpl_scores
@@ -17528,6 +17759,11 @@ class Evolution:
                         "split_lane": True,
                         "fast_track_candidates": [str(c["name"]) for c in ft_lane],
                         "agent_candidates": [str(c["name"]) for c in agent_lane],
+                        **(
+                            {"incumbent_voi_offset": round(stage_inc_voi_offset, 6)}
+                            if (stage_inc_is_naive and stage_inc_voi_offset > 0.0)
+                            else {}
+                        ),
                     }
                     if split_lane
                     else {}

@@ -2362,6 +2362,7 @@ def select_finalists(
     incumbent_template_probes: Mapping[str, Any] | None = None,
     incumbent_diagnostics: Mapping[str, Any] | None = None,
     incumbent_is_naive_template: bool = False,
+    incumbent_voi_offset: float | None = None,
     probe_target: float | None = None,
     diag_cap: float | None = None,
     include_protected_fast_track: bool = False,
@@ -2456,10 +2457,16 @@ def select_finalists(
     stage_carried_keys: set[tuple[int, str]] = set()
     parent_by_digest: dict[str, str] = {}
     timeout_digests: set[str] = set()
+    ft_inc_scores_by_task: dict[str, list[float]] = {}
+    agent_inc_scores_by_task: dict[str, list[float]] = {}
+    stage_explicit_voi_offsets: list[float] = []
     saw_ranking_infeasible = False
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
         stage_is_ft = bool(stage_rec.get("fast_track"))
+        raw_stage_voi = finite_float(stage_rec.get("incumbent_voi_offset"))
+        if raw_stage_voi is not None and raw_stage_voi >= 0.0:
+            stage_explicit_voi_offsets.append(float(raw_stage_voi))
         rec_tasks = [str(t) for t in (stage_rec.get("tasks") or ()) if t]
         if rec_tasks:
             stage_task_sets.setdefault(stage_num, set()).update(rec_tasks)
@@ -2481,6 +2488,16 @@ def select_finalists(
                 ep_tid = str(ep.get("task") or "")
                 if ep_tid:
                     ep_is_ft = bool(ep.get("fast_track") or ep.get("scored_start") or stage_is_ft)
+                    ep_inc_sc = finite_float(ep.get("score"))
+                    if (
+                        ep_inc_sc is not None
+                        and ep.get("status") in SCORED_STATUSES
+                        and score_usable(ep.get("score_status"), ep.get("score_rejudged"))
+                    ):
+                        if ep_is_ft:
+                            ft_inc_scores_by_task.setdefault(ep_tid, []).append(ep_inc_sc)
+                        else:
+                            agent_inc_scores_by_task.setdefault(ep_tid, []).append(ep_inc_sc)
                     inc_p = _extract_entry_probe(ep)
                     if inc_p is not None:
                         inc_ep_probes_all.setdefault(ep_tid, []).append(inc_p)
@@ -2850,7 +2867,12 @@ def select_finalists(
                     st_ks.setdefault(tid, []).append(ks_flag)
                     inc_val = td.get("incumbent")
                     if is_finite(inc_val):
-                        headroom = max(0.20, 1.0 - max(0.0, float(inc_val)))
+                        f_inc_val = float(inc_val)
+                        if row_lane == "fast_track":
+                            ft_inc_scores_by_task.setdefault(tid, []).append(f_inc_val)
+                        elif row_lane == "agent":
+                            agent_inc_scores_by_task.setdefault(tid, []).append(f_inc_val)
+                        headroom = max(0.20, 1.0 - max(0.0, f_inc_val))
                         norm_val = d_val / headroom
                     else:
                         norm_val = d_val
@@ -3158,6 +3180,59 @@ def select_finalists(
     has_mixed_lanes = (
         "fast_track" in bucket_eval_lane.values() and "agent" in bucket_eval_lane.values()
     )
+    eff_voi_shift = 0.0
+    if has_mixed_lanes:
+        if incumbent_voi_offset is not None and is_finite(incumbent_voi_offset):
+            eff_voi_shift = max(0.0, float(incumbent_voi_offset))
+        elif stage_explicit_voi_offsets:
+            eff_voi_shift = max(0.0, sum(stage_explicit_voi_offsets) / len(stage_explicit_voi_offsets))
+        else:
+            shared_inc_tids = sorted(set(ft_inc_scores_by_task) & set(agent_inc_scores_by_task))
+            if shared_inc_tids:
+                ft_inc_means = [
+                    sum(ft_inc_scores_by_task[t]) / len(ft_inc_scores_by_task[t])
+                    for t in shared_inc_tids
+                ]
+                ag_inc_means = [
+                    sum(agent_inc_scores_by_task[t]) / len(agent_inc_scores_by_task[t])
+                    for t in shared_inc_tids
+                ]
+                avg_ft_inc = sum(ft_inc_means) / len(ft_inc_means)
+                if incumbent_is_naive_template or avg_ft_inc <= 0.02 + 1e-9:
+                    voi_diffs = [a - f for a, f in zip(ag_inc_means, ft_inc_means, strict=True)]
+                    eff_voi_shift = max(0.0, sum(voi_diffs) / len(voi_diffs))
+            elif incumbent_is_naive_template and ft_inc_scores_by_task and agent_inc_scores_by_task:
+                ft_all_means = [sum(vs) / len(vs) for vs in ft_inc_scores_by_task.values() if vs]
+                ag_all_means = [sum(vs) / len(vs) for vs in agent_inc_scores_by_task.values() if vs]
+                if ft_all_means and ag_all_means:
+                    avg_ft_all = sum(ft_all_means) / len(ft_all_means)
+                    if avg_ft_all <= 0.02 + 1e-9:
+                        eff_voi_shift = max(0.0, (sum(ag_all_means) / len(ag_all_means)) - avg_ft_all)
+
+    bucket_prose_only: dict[str, bool] = {
+        _pk: bool(
+            is_prose_or_memory_only_candidate(_pb["cand"])
+            or is_prose_or_memory_only_candidate(_pb["fallback_row"])
+        )
+        for _pk, _pb in merged.items()
+    }
+
+    def _agent_voi_align(cand_key: str, *, beats_flag: bool, mean_d: float | None) -> float:
+        """Full 1.0 * incumbent_voi_offset alignment for winning, non-prose agent_lane candidates
+        under mixed-lane ranking (strictly 0.0 for pure prose/memory-only edits)."""
+
+        if (
+            not has_mixed_lanes
+            or eff_voi_shift <= 0.0
+            or bucket_eval_lane.get(cand_key) != "agent"
+            or not beats_flag
+            or bucket_prose_only.get(cand_key, False)
+        ):
+            return 0.0
+        m_val = finite_float(mean_d)
+        if m_val is None or m_val < -0.5 * eff_cap:
+            return 0.0
+        return eff_voi_shift
 
     def _effective_final_stage_signal(cand_key: str, raw_sig: float) -> float:
         if not has_mixed_lanes or bucket_eval_lane.get(cand_key) != "agent":
@@ -3181,7 +3256,13 @@ def select_finalists(
             min_delta_task_sd=fb_r.get("min_delta_task_sd"),
             replicates=st_reps,
         )
-        return float(shrunk) if shrunk is not None else raw_sig
+        eff_val = float(shrunk) if shrunk is not None else raw_sig
+        f_out = final_stage_outcomes.get(cand_key)
+        f_beats = bool(f_out[1]) if f_out is not None else bool(final_stage_deltas.get(cand_key, (False, 0.0))[0])
+        f_mean = f_out[2] if f_out is not None else (
+            (sum(st_per_task) / len(st_per_task)) if st_per_task else finite_float(fb_r.get("mean_delta"))
+        )
+        return eff_val + _agent_voi_align(cand_key, beats_flag=f_beats, mean_d=f_mean)
 
     # Determine head-to-head champion on the final relay stage when a carried leader was cross-checked there.
     # Require full coverage on final_stage so a partial-coverage candidate that crashed/missed a task cannot
@@ -3199,7 +3280,7 @@ def select_finalists(
 
         def _single_stage_blocked_by_carried(cand_key: str) -> bool:
             """Forbid a single-stage candidate from winning h2h_champion over a carried leader that
-            achieves strictly higher final-stage raw hl_delta AND mean_delta."""
+            achieves strictly higher final-stage baseline-aligned hl_delta AND mean_delta."""
             if cand_key in final_carried_keys:
                 return False
             if len((merged.get(cand_key) or {}).get("stages_seen") or ()) > 1:
@@ -3207,6 +3288,8 @@ def select_finalists(
             c_hl, c_mean = final_stage_raw_stats.get(cand_key, (None, None))
             if c_hl is None or c_mean is None:
                 return False
+            c_lane = bucket_eval_lane.get(cand_key)
+            c_f_beats = bool(final_stage_outcomes.get(cand_key, (0, False, None))[1])
             for ck in final_carried_keys:
                 if not final_stage_feasible.get(ck, True):
                     continue
@@ -3216,11 +3299,23 @@ def select_finalists(
                 if not ck_viable:
                     continue
                 ck_hl, ck_mean = final_stage_raw_stats.get(ck, (None, None))
+                if ck_hl is None or ck_mean is None:
+                    continue
+                cross_lane = c_lane != bucket_eval_lane.get(ck)
+                c_align = (
+                    _agent_voi_align(cand_key, beats_flag=c_f_beats, mean_d=c_mean)
+                    if cross_lane
+                    else 0.0
+                )
+                ck_f_beats = bool(final_stage_outcomes.get(ck, (0, False, None))[1]) or ck_viable
+                ck_align = (
+                    _agent_voi_align(ck, beats_flag=ck_f_beats, mean_d=ck_mean)
+                    if cross_lane
+                    else 0.0
+                )
                 if (
-                    ck_hl is not None
-                    and ck_mean is not None
-                    and ck_hl > c_hl + 1e-9
-                    and ck_mean > c_mean + 1e-9
+                    (ck_hl + ck_align) > (c_hl + c_align) + 1e-9
+                    and (ck_mean + ck_align) > (c_mean + c_align) + 1e-9
                 ):
                     return True
             return False
@@ -3766,6 +3861,18 @@ def select_finalists(
                 replicates=cand_max_reps,
                 reference_mean=mean_delta,
             )
+        voi_align = _agent_voi_align(key, beats_flag=beats, mean_d=mean_delta)
+        if voi_align > 0.0:
+            if rank_cal_rob is not None:
+                rank_cal_rob = round(float(rank_cal_rob) + voi_align, 6)
+            if rank_cal_delta is not None:
+                rank_cal_delta = round(float(rank_cal_delta) + voi_align, 6)
+            if rank_rob_norm is not None:
+                rank_rob_norm = round(float(rank_rob_norm) + voi_align, 6)
+            if rank_norm_mean is not None:
+                rank_norm_mean = round(float(rank_norm_mean) + voi_align, 6)
+            if rank_mean_delta is not None:
+                rank_mean_delta = round(float(rank_mean_delta) + voi_align, 6)
         is_zero_regression_ft = bool(
             cand_eval_lane == "fast_track"
             and is_feasible
@@ -3776,9 +3883,14 @@ def select_finalists(
             and float(mean_delta) > 0.0
             and (min_merged is None or float(min_merged) >= -TAIL_TOLERANCE - 1e-9)
         )
+        # In mixed-lane finalist selection (ft_lane vs agent_lane), neutralize cross-lane
+        # feasibility_dominates_incumbent asymmetry in the sort key so a feasible ft_lane candidate
+        # evaluated against an infeasible naive seed template cannot lexicographically override a
+        # feasible agent_lane winner evaluated against a feasible agent incumbent.
+        eff_feas_dominates = False if has_mixed_lanes else feas_dominates
         if constraints_active:
             score_key: tuple[Any, ...] = (
-                feas_dominates,
+                eff_feas_dominates,
                 feas_healthy,
                 is_feasible,
                 bool(is_feasible and beats),
@@ -3845,6 +3957,14 @@ def select_finalists(
                     "empirical_se": empirical_se,
                 }
                 if (has_mixed_lanes and cand_eval_lane == "agent" and cand_max_reps <= 1)
+                else {}
+            ),
+            **(
+                {
+                    "voi_aligned_delta": rank_mean_delta,
+                    "incumbent_voi_offset": round(voi_align, 6),
+                }
+                if voi_align > 0.0
                 else {}
             ),
             **({"zero_regression_fast_track": True} if is_zero_regression_ft else {}),
