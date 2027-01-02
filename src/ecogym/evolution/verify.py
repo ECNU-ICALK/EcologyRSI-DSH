@@ -64,8 +64,9 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import CancelledError as FutureCancelledError
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -118,8 +119,13 @@ from .fold import SCORED_STATUSES, fold
 from .lifecycle import ServiceDown, _booted_at, _pid_alive
 from .loop import (
     COLD_START_NAIVE_LOCAL_SCORE,
+    EPISODE_STAGGER_MAX_SECONDS,
+    EPISODE_STAGGER_SECONDS,
     EvolveConfig,
     compute_holdout_verify_reserve_seconds,
+    recent_run_excess_slow_wait_seconds,
+    resolve_dispatch_concurrency,
+    resolve_hardware_dispatch_cap,
     resolve_holdout_target_repeats,
 )
 from .records import is_zvp_compute_skip, source_incumbent_episode_id
@@ -131,6 +137,8 @@ TEMPLATE_EPISODE_PREFIX = "template:"
 # ``error``: the host failed the episode (its agent crashed before any model call, the judge broke); nothing ran
 RETRYABLE = ("infra_failed", "interrupted", "error")
 CLAIM_GRACE = 600.0  # seconds: a claim this young with no episode yet belongs to a verifier that is starting it
+HOLDOUT_STAGGER_SECONDS = EPISODE_STAGGER_SECONDS
+HOLDOUT_STAGGER_MAX_SECONDS = EPISODE_STAGGER_MAX_SECONDS
 
 
 def verification_status(missing: Sequence[dict[str, Any]], *, complete: bool) -> str:
@@ -2007,6 +2015,29 @@ class _CombinedCancelEvent:
                 return True
 
 
+def _resolve_holdout_dispatch_concurrency(
+    config: EvolveConfig,
+    view: Mapping[str, Any] | None,
+    *,
+    concurrency: int | None = None,
+    attempts: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    hardware: Mapping[str, Any] | None = None,
+    excess_slow_wait_seconds: float | None = None,
+) -> int:
+    """Resolve unified AIMD-, slow-stream-, and hardware-aware dispatch concurrency for holdout verification."""
+
+    requested = max(1, int(concurrency if concurrency is not None else config.concurrency))
+    return resolve_dispatch_concurrency(
+        requested,
+        config=config,
+        view=view,
+        hardware=hardware,
+        excess_slow_wait_seconds=excess_slow_wait_seconds,
+        attempts=attempts,
+        apply_hardware_cap=True,
+    )
+
+
 def _holdout_quota_error(result: Mapping[str, Any]) -> str | None:
     """Return permanent billing/quota exhaustion detail if an episode result indicates quota exhaustion."""
 
@@ -2204,15 +2235,17 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         _open(task.id, benches)
     stale = config.minutes * 60 + 900
     jobs: list[tuple[str, str, Any, int, str]] = []
+    holdout_keys: set[str] = set()
     with Ledger(ledger_path) as ledger:
         attempts = _attempts(ledger)
     for label, harness in version_list:
         for task in tasks:
             for rep_idx in range(eff_repeats):
-                if rep_idx in rep_results[label][task.id]:
-                    continue
                 rep_cond = _holdout_replicate_conditions(conditions, rep_idx)
                 key = exposure_key(benches[task.id], harness, SCORED_STAGE, HOLDOUT, conditions=rep_cond)
+                holdout_keys.add(key)
+                if rep_idx in rep_results[label][task.id]:
+                    continue
                 done = [record for record in attempts.get(key, [])
                         if record["status"] in SCORED_STATUSES
                         and score_usable((record.get("scored") or {}).get("status"),
@@ -2242,6 +2275,25 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     job_cancel = _CombinedCancelEvent(user_cancel, quota_tripped)
     quota_lock = threading.Lock()
     quota_errors: list[str] = []
+    live_slow_lock = threading.Lock()
+    live_slow_waits: list[float] = []
+
+    def _record_live_slow_wait(result: Mapping[str, Any]) -> None:
+        stats = result.get("stats") if isinstance(result.get("stats"), Mapping) else {}
+        gw = result.get("gateway") if isinstance(result.get("gateway"), Mapping) else {}
+        has_telem = bool(stats) or bool(gw) or any(
+            k in result for k in ("excess_slow_wait_seconds", "throttle_excess_seconds")
+        )
+        if not has_telem:
+            return
+        best = 0.0
+        for src in (result, stats, gw):
+            for key_name in ("excess_slow_wait_seconds", "throttle_excess_seconds"):
+                val = _finite_float(src.get(key_name))
+                if val is not None and val > best:
+                    best = float(val)
+        with live_slow_lock:
+            live_slow_waits.append(best)
 
     def _trip_quota(detail: str) -> None:
         clean = str(detail or "").strip()[:500]
@@ -2426,6 +2478,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                     break
                 entry = best_scored_entry if best_scored_entry is not None else err_entry
                 continue
+            _record_live_slow_wait(result)
             scored = result.get("scored") or {}
             ep_outcome = classify_episode_outcome(
                 result,
@@ -2471,40 +2524,114 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 break
         return label, task.id, rep_idx, entry
 
+    def _record_holdout_entry(label: str, task_id: str, rep_idx: int, entry: dict[str, Any]) -> None:
+        existing_slot = rep_results[label][task_id].get(rep_idx)
+        if (
+            isinstance(existing_slot, Mapping)
+            and existing_slot.get("status") in SCORED_STATUSES
+            and existing_slot.get("infra_valid", True)
+            and _prediction_intact(existing_slot)
+            and entry.get("score") is None
+        ):
+            return
+        rep_results[label][task_id][rep_idx] = entry
+
+    def _run_staggered(delay: float, job: tuple[str, str, Any, int, str]) -> tuple[str, str, int, dict[str, Any]]:
+        if delay > 0.0 and job_cancel.wait(delay):
+            if user_cancel.is_set():
+                raise Cancelled("the verification was cancelled")
+            label, _harness, task, rep_idx, _key = job
+            return label, task.id, rep_idx, _quota_aborted_entry(task.id, rep_idx)
+        return run(job)
+
     try:
-        with ThreadPoolExecutor(max_workers=concurrency or config.concurrency, thread_name_prefix="holdout") as pool:
-            future_jobs = [(job, pool.submit(run, job)) for job in jobs]
-            try:
-                for job, future in future_jobs:
-                    if quota_tripped.is_set() and not future.done():
-                        future.cancel()
-                    try:
-                        label, task_id, rep_idx, entry = future.result()
-                    except (Cancelled, FutureCancelledError):
-                        if user_cancel.is_set():
-                            raise
-                        label, _harness, task, rep_idx, _key = job
-                        task_id = task.id
-                        entry = _quota_aborted_entry(task_id, rep_idx)
-                    existing_slot = rep_results[label][task_id].get(rep_idx)
-                    if (
-                        isinstance(existing_slot, Mapping)
-                        and existing_slot.get("status") in SCORED_STATUSES
-                        and existing_slot.get("infra_valid", True)
-                        and _prediction_intact(existing_slot)
-                        and entry.get("score") is None
-                    ):
-                        continue
-                    rep_results[label][task_id][rep_idx] = entry
+        if jobs:
+            if user_cancel.is_set():
+                raise Cancelled("the verification was cancelled")
+            requested_concurrency = max(1, int(concurrency if concurrency is not None else config.concurrency))
+            hw_cap = resolve_hardware_dispatch_cap(requested_concurrency, config=config)
+            relevant_attempts = {k: v for k, v in attempts.items() if k in holdout_keys}
+            seeded_slow_wait = recent_run_excess_slow_wait_seconds(view, attempts=relevant_attempts)
+
+            def _current_dispatch_limit() -> int:
+                with live_slow_lock:
+                    live_samples = list(live_slow_waits)
+                if len(live_samples) >= 2:
+                    ordered = sorted(live_samples)
+                    mid = len(ordered) // 2
+                    live_med = (
+                        ordered[mid]
+                        if len(ordered) % 2 == 1
+                        else 0.5 * (ordered[mid - 1] + ordered[mid])
+                    )
+                    slow_hint: float | None = live_med if live_med > 0.0 else None
+                else:
+                    slow_hint = seeded_slow_wait
+                return resolve_dispatch_concurrency(
+                    hw_cap,
+                    excess_slow_wait_seconds=slow_hint,
+                    apply_hardware_cap=False,
+                )
+
+            initial_limit = max(1, min(len(jobs), _current_dispatch_limit()))
+            stagger_wave = initial_limit > 4 and len(jobs) > 4 and HOLDOUT_STAGGER_SECONDS > 0.0
+            with ThreadPoolExecutor(max_workers=initial_limit, thread_name_prefix="holdout") as pool:
+                in_flight: dict[Future[tuple[str, str, int, dict[str, Any]]], tuple[str, str, Any, int, str]] = {}
+                next_idx = 0
+                launch_idx = 0
+
+                def _submit_available() -> None:
+                    nonlocal next_idx, launch_idx
+                    if quota_tripped.is_set() or user_cancel.is_set():
+                        return
+                    cur_limit = max(1, min(initial_limit, _current_dispatch_limit()))
+                    while next_idx < len(jobs) and len(in_flight) < cur_limit:
+                        if quota_tripped.is_set() or user_cancel.is_set():
+                            break
+                        job = jobs[next_idx]
+                        next_idx += 1
+                        delay = (
+                            min(HOLDOUT_STAGGER_SECONDS * launch_idx, HOLDOUT_STAGGER_MAX_SECONDS)
+                            if (stagger_wave and launch_idx < initial_limit)
+                            else 0.0
+                        )
+                        launch_idx += 1
+                        fut = pool.submit(_run_staggered, delay, job)
+                        in_flight[fut] = job
+
+                try:
+                    _submit_available()
+                    while in_flight:
+                        done_futs, _ = wait_futures(tuple(in_flight), return_when=FIRST_COMPLETED)
+                        for future in done_futs:
+                            job = in_flight.pop(future)
+                            try:
+                                label, task_id, rep_idx, entry = future.result()
+                            except (Cancelled, FutureCancelledError):
+                                if user_cancel.is_set():
+                                    raise
+                                label, _harness, task, rep_idx, _key = job
+                                task_id = task.id
+                                entry = _quota_aborted_entry(task_id, rep_idx)
+                            _record_holdout_entry(label, task_id, rep_idx, entry)
+                        if quota_tripped.is_set():
+                            for other_f in list(in_flight):
+                                if not other_f.done():
+                                    other_f.cancel()
+                        elif user_cancel.is_set():
+                            raise Cancelled("the verification was cancelled")
+                        else:
+                            _submit_available()
                     if quota_tripped.is_set():
-                        for _other_job, other_f in future_jobs:
-                            if not other_f.done():
-                                other_f.cancel()
-            except BaseException:
-                user_cancel.set()
-                for _j, future in future_jobs:
-                    future.cancel()
-                raise
+                        while next_idx < len(jobs):
+                            label, _harness, task, rep_idx, _key = jobs[next_idx]
+                            next_idx += 1
+                            _record_holdout_entry(label, task.id, rep_idx, _quota_aborted_entry(task.id, rep_idx))
+                except BaseException:
+                    user_cancel.set()
+                    for future in in_flight:
+                        future.cancel()
+                    raise
         results: dict[str, dict[str, dict[str, Any]]] = {
             label: {
                 task.id: _aggregate_holdout_task_replicates(

@@ -91,7 +91,13 @@ from .. import __version__
 from ..episodes import expert, providers
 from ..episodes.agent import AgentCrashed, Cancelled, session_telemetry_dict
 from ..episodes.gateway import GatewayTimeouts, effective_dispatch_concurrency
-from ..episodes.governor import configure_judge_limit, judge_governor
+from ..episodes.governor import (
+    configure_gpu_limit,
+    configure_judge_limit,
+    cpu_model_governor,
+    gpu_governor,
+    judge_governor,
+)
 from ..episodes.history import fold_episode
 from ..episodes.judge import (
     PRE_LOCAL_STAGE,
@@ -721,6 +727,242 @@ def recommend_hardware_concurrency(
         "gpu_tier": gpu_tier,
         "reason": reason,
     }
+
+
+def _session_slow_wait_seconds(record: Mapping[str, Any]) -> float:
+    """Return observed slow-stream excess wait seconds from a session/episode record (0.0 when absent)."""
+
+    stats = record.get("stats") if isinstance(record.get("stats"), Mapping) else {}
+    finished = record.get("finished") if isinstance(record.get("finished"), Mapping) else {}
+    fin_stats = finished.get("stats") if isinstance(finished.get("stats"), Mapping) else {}
+    best = 0.0
+    for src in (record, stats, finished, fin_stats):
+        for key in ("excess_slow_wait_seconds", "throttle_excess_seconds"):
+            val = finite_float(src.get(key))
+            if val is not None and val > best:
+                best = float(val)
+    return best
+
+
+def _record_has_gateway_stats(record: Mapping[str, Any]) -> bool:
+    """True when an attempt/episode record carries gateway or timing telemetry (not a minimal stub)."""
+
+    if isinstance(record.get("stats"), Mapping) and record["stats"]:
+        return True
+    if isinstance(record.get("gateway"), Mapping) and record["gateway"]:
+        return True
+    finished = record.get("finished")
+    if isinstance(finished, Mapping) and isinstance(finished.get("stats"), Mapping) and finished["stats"]:
+        return True
+    return any(
+        k in record
+        for k in (
+            "excess_slow_wait_seconds",
+            "throttle_excess_seconds",
+            "streaming_tokens_per_sec",
+            "provider_starved",
+        )
+    )
+
+
+def recent_run_excess_slow_wait_seconds(
+    view: Mapping[str, Any] | None,
+    *,
+    attempts: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> float | None:
+    """Extract sustained excess slow-wait seconds from the run's most recent LLM sessions.
+
+    Seeds slow-stream dispatch pacing when process-local ``_UPSTREAM_LIMITERS`` are cold (e.g., standalone
+    CLI verification or post-restart resume) or after deterministic fast-track rounds whose LLM activity
+    was limited to evolver sessions. Returns ``None`` when the latest active LLM wave was healthy/fast.
+    """
+
+    if isinstance(attempts, Mapping) and attempts:
+        latest_attempts: list[Mapping[str, Any]] = []
+        for seq in attempts.values():
+            if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)):
+                continue
+            settled = [
+                rec
+                for rec in seq
+                if isinstance(rec, Mapping) and str(rec.get("status") or "").strip().lower() != "running"
+            ]
+            if settled:
+                latest_attempts.append(settled[-1])
+        if latest_attempts:
+            att_waits = [_session_slow_wait_seconds(rec) for rec in latest_attempts]
+            med_att = _linear_quantile(att_waits, 0.50)
+            if med_att > 0.0:
+                return round(float(med_att), 1)
+            telemetry_backed = sum(1 for rec in latest_attempts if _record_has_gateway_stats(rec))
+            if telemetry_backed >= 2:
+                return None
+
+    if not isinstance(view, Mapping):
+        return None
+    rounds = view.get("rounds")
+    if not isinstance(rounds, Sequence) or isinstance(rounds, (str, bytes)):
+        return None
+    for rd in reversed(rounds):
+        if not isinstance(rd, Mapping):
+            continue
+        sessions: list[Mapping[str, Any]] = []
+        seen_ep_ids: set[str] = set()
+
+        def _add_evolver(ev: Any, _sessions: list[Mapping[str, Any]] = sessions) -> None:
+            if isinstance(ev, Mapping) and (
+                ev.get("status") is not None
+                or "excess_slow_wait_seconds" in ev
+                or "throttle_excess_seconds" in ev
+            ):
+                _sessions.append(ev)
+
+        def _add_episode(
+            ep: Any,
+            _sessions: list[Mapping[str, Any]] = sessions,
+            _seen: set[str] = seen_ep_ids,
+        ) -> None:
+            if (
+                not isinstance(ep, Mapping)
+                or ep.get("fast_track")
+                or is_same_run_reuse(ep)
+                or is_zvp_compute_skip(ep)
+            ):
+                return
+            ep_id = str(ep.get("episode") or "").strip()
+            if ep_id:
+                if ep_id in _seen:
+                    return
+                _seen.add(ep_id)
+            _sessions.append(ep)
+
+        _add_evolver(rd.get("evolver"))
+        for bev in rd.get("beam_evolvers") or ():
+            _add_evolver(bev)
+        for st in rd.get("relay_stages") or ():
+            if not isinstance(st, Mapping):
+                continue
+            _add_evolver(st.get("evolver"))
+            for sbev in st.get("beam_evolvers") or ():
+                _add_evolver(sbev)
+            for sep in st.get("episodes") or ():
+                _add_episode(sep)
+        for ep in rd.get("episodes") or ():
+            _add_episode(ep)
+
+        if sessions:
+            waits = [_session_slow_wait_seconds(s) for s in sessions]
+            med = _linear_quantile(waits, 0.50)
+            return round(float(med), 1) if med > 0.0 else None
+    return None
+
+
+def resolve_hardware_dispatch_cap(
+    requested: int,
+    *,
+    config: EvolveConfig | None = None,
+    hardware: Mapping[str, Any] | None = None,
+    model_tools_enabled: bool | None = None,
+) -> int:
+    """Resolve hardware-safe episode dispatch ceiling honoring CPU/RAM/GPU caps and ``ECOGYM_FORCE_CONCURRENCY``."""
+
+    base = max(1, int(requested))
+    if base <= 1:
+        return 1
+    hw = hardware
+    if hw is None:
+        device = str(getattr(config, "model_device", "auto") or "auto") if config is not None else "auto"
+        with contextlib.suppress(Exception):
+            hw = detect_runtime_hardware(device)
+    if isinstance(hw, Mapping) and hw:
+        mt_enabled = (
+            bool(model_tools_enabled)
+            if model_tools_enabled is not None
+            else (bool(getattr(config, "model_tools_enabled", False)) if config is not None else False)
+        )
+        hw_rec = recommend_hardware_concurrency(base, hw, model_tools_enabled=mt_enabled)
+        if not hw_rec.get("forced") and hw_rec.get("recommended_concurrency") is not None:
+            base = max(1, min(base, int(hw_rec["recommended_concurrency"])))
+    return base
+
+
+def resolve_dispatch_concurrency(
+    requested: int,
+    *,
+    config: EvolveConfig | None = None,
+    view: Mapping[str, Any] | None = None,
+    hardware: Mapping[str, Any] | None = None,
+    excess_slow_wait_seconds: float | None = None,
+    attempts: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    apply_hardware_cap: bool = True,
+) -> int:
+    """Unified dispatch concurrency control combining hardware caps, ledger slow-wait context, and live gateway AIMD.
+
+    Shared by evolution episode waves and holdout verification so neither path fires an uncontrolled raw-``c``
+    thundering herd onto slow or rate-limited providers.
+    """
+
+    base = (
+        resolve_hardware_dispatch_cap(requested, config=config, hardware=hardware)
+        if apply_hardware_cap
+        else max(1, int(requested))
+    )
+    seeded_slow = excess_slow_wait_seconds
+    if seeded_slow is None and (view is not None or attempts is not None):
+        seeded_slow = recent_run_excess_slow_wait_seconds(view, attempts=attempts)
+    return effective_dispatch_concurrency(base, excess_slow_wait_seconds=seeded_slow)
+
+
+def _fast_track_worker_limit(
+    requested_concurrency: int,
+    work_count: int,
+    *,
+    model_context: Any | None = None,
+    model_device: str = "auto",
+) -> int:
+    """Resolve worker concurrency for ``_fast_track_templates``.
+
+    Mode A (``model_context is None``) keeps full ``min(requested_concurrency, work_count)`` CPU parallelism.
+    Mode B (model broker active) caps concurrent fast-track workers to the broker's active worker capacity
+    (``ECOGYM_MAX_GPU_JOBS`` / broker pool capacity / ``gpu_governor().capacity`` for GPU or ``auto``, or CPU
+    model capacity when explicitly pinned to ``model_device='cpu'``) so distinct cold GPU warmups never
+    stampede beyond available workers and expire per-task judge timers.
+    """
+
+    base = min(max(1, int(requested_concurrency)), max(1, int(work_count)))
+    if model_context is None or not bool(getattr(model_context, "enabled", True)):
+        return base
+    dev = str(
+        getattr(getattr(model_context, "config", None), "model_device", None)
+        or model_device
+        or "auto"
+    ).strip().lower()
+    broker = getattr(model_context, "broker", None)
+    if dev == "cpu":
+        env_raw = os.environ.get("ECOGYM_MAX_CPU_MODEL_JOBS", "").strip()
+        if env_raw.isascii() and env_raw.isdigit() and int(env_raw) > 0:
+            cpu_cap = int(env_raw)
+        else:
+            cpu_pool = getattr(broker, "_cpu_pool", None) if broker is not None else None
+            raw_mw = getattr(cpu_pool, "max_workers", None)
+            if isinstance(raw_mw, int) and not isinstance(raw_mw, bool) and raw_mw > 0:
+                cpu_cap = raw_mw
+            else:
+                cpu_cap = max(1, int(cpu_model_governor().capacity))
+        return min(base, max(1, cpu_cap))
+    env_raw = os.environ.get("ECOGYM_MAX_GPU_JOBS", "").strip()
+    if env_raw.isascii() and env_raw.isdigit() and int(env_raw) > 0:
+        gpu_cap = int(env_raw)
+    else:
+        gpu_pool = getattr(broker, "_gpu_pool", None) if broker is not None else None
+        raw_mw = getattr(gpu_pool, "max_workers", None)
+        if not (isinstance(raw_mw, int) and not isinstance(raw_mw, bool) and raw_mw > 0):
+            raw_mw = getattr(broker, "gpu_capacity", None) if broker is not None else None
+        if isinstance(raw_mw, int) and not isinstance(raw_mw, bool) and raw_mw > 0:
+            gpu_cap = raw_mw
+        else:
+            gpu_cap = max(1, int(gpu_governor().capacity))
+    return min(base, max(1, gpu_cap))
 
 
 def detect_runtime_hardware(requested_device: str = "auto", *, refresh: bool = False) -> dict[str, Any]:
@@ -3045,20 +3287,106 @@ def _aggregate_entries_model_tool_seconds(entries: Sequence[Mapping[str, Any]]) 
     }
 
 
+def _effective_runtime_seconds(entry: Mapping[str, Any]) -> float | None:
+    """Compute effective execution seconds excluding shared-broker ``warmup_wait_seconds`` lock wait.
+
+    Returns ``None`` when ``seconds`` is absent/non-positive or when ``warmup_wait_seconds`` accounts for
+    100% of wall time (fail-closed against divide-by-zero or fake lock-wait speedups).
+    """
+
+    if not isinstance(entry, Mapping):
+        return None
+    raw_sec = finite_float(entry.get("seconds"))
+    if raw_sec is None or raw_sec <= 0.0:
+        return None
+    stats = entry.get("stats") if isinstance(entry.get("stats"), Mapping) else {}
+    scored = entry.get("scored") if isinstance(entry.get("scored"), Mapping) else {}
+    ww_sec = 0.0
+    for src in (entry, stats, scored):
+        cand_ww = finite_float(src.get("warmup_wait_seconds"))
+        if cand_ww is not None and cand_ww >= 0.0:
+            ww_sec = float(cand_ww)
+            break
+    eff_sec = max(0.0, float(raw_sec) - ww_sec)
+    return eff_sec if eff_sec > 0.0 else None
+
+
+def _entry_model_cache_misses(entry: Mapping[str, Any]) -> int | None:
+    """Extract non-negative ``model_cache_misses`` count from an entry (or nested stats/scored), if present."""
+
+    if not isinstance(entry, Mapping):
+        return None
+    stats = entry.get("stats") if isinstance(entry.get("stats"), Mapping) else {}
+    scored = entry.get("scored") if isinstance(entry.get("scored"), Mapping) else {}
+    for src in (entry, stats, scored):
+        for key in ("model_cache_misses", "model_tool_cache_misses"):
+            raw = src.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                return int(raw)
+    return None
+
+
+def _entries_have_cache_miss_asymmetry(
+    cand_entries: Sequence[Mapping[str, Any]],
+    inc_entries: Sequence[Mapping[str, Any]],
+) -> bool:
+    """True when candidate and incumbent entries differ in cold-vs-warm ``model_cache_misses`` regime."""
+
+    c_raw = [_entry_model_cache_misses(e) for e in cand_entries]
+    i_raw = [_entry_model_cache_misses(e) for e in inc_entries]
+    if all(v is None for v in c_raw) and all(v is None for v in i_raw):
+        return False
+    c_vals = [0 if v is None else v for v in c_raw]
+    i_vals = [0 if v is None else v for v in i_raw]
+    if not c_vals or not i_vals:
+        return False
+    if any(v > 0 for v in c_vals) != any(v > 0 for v in i_vals):
+        return True
+    if all(v > 0 for v in c_vals) != all(v > 0 for v in i_vals):
+        return True
+    c_mean = sum(c_vals) / len(c_vals)
+    i_mean = sum(i_vals) / len(i_vals)
+    return abs(c_mean - i_mean) > 1e-9
+
+
+def _runtime_speedup_meta_verified(rs: Mapping[str, Any] | None) -> bool:
+    """Validate a candidate ``runtime_speedup`` tag, rejecting cache-asymmetric or warmup-inflated ratios."""
+
+    if not isinstance(rs, Mapping) or not bool(rs.get("verified")):
+        return False
+    if bool(rs.get("cache_asymmetric")):
+        return False
+    ref_m = rs.get("ref_cache_misses")
+    cand_m = rs.get("cand_cache_misses")
+    if (
+        isinstance(ref_m, int)
+        and not isinstance(ref_m, bool)
+        and isinstance(cand_m, int)
+        and not isinstance(cand_m, bool)
+        and ref_m != cand_m
+    ):
+        return False
+    ref_t = finite_float(rs.get("ref_total_seconds"))
+    cand_t = finite_float(rs.get("cand_total_seconds"))
+    ref_ww = finite_float(rs.get("ref_warmup_wait_seconds"))
+    cand_ww = finite_float(rs.get("cand_warmup_wait_seconds"))
+    if ref_t is not None and cand_t is not None and (ref_ww is not None or cand_ww is not None):
+        eff_ref = max(0.0, ref_t - max(0.0, ref_ww or 0.0))
+        eff_cand = max(0.0, cand_t - max(0.0, cand_ww or 0.0))
+        if eff_ref <= 0.0 or eff_cand <= 0.0 or (eff_ref / eff_cand) < 2.0:
+            return False
+    return True
+
+
 def _is_verified_runtime_speedup(candidate: Mapping[str, Any] | None) -> bool:
-    """True when ``candidate`` (or its ``relay_origin``) carries a verified ``>=2x`` runtime speedup tag."""
+    """True when ``candidate`` (or its ``relay_origin``) carries a verified, cache-fair ``>=2x`` speedup tag."""
 
     if not isinstance(candidate, Mapping):
         return False
-    rs = candidate.get("runtime_speedup")
-    if isinstance(rs, Mapping) and bool(rs.get("verified")):
+    if _runtime_speedup_meta_verified(candidate.get("runtime_speedup")):
         return True
     ro = candidate.get("relay_origin")
-    if isinstance(ro, Mapping):
-        ro_rs = ro.get("runtime_speedup")
-        if isinstance(ro_rs, Mapping) and bool(ro_rs.get("verified")):
-            return True
-    return False
+    return bool(isinstance(ro, Mapping) and _runtime_speedup_meta_verified(ro.get("runtime_speedup")))
 
 
 def _extract_model_tool_device_fields(
@@ -5757,6 +6085,12 @@ class Evolution:
             )
             if not hw_rec_run.get("forced") and hw_rec_run.get("recommended_max_judges") is not None:
                 judge_limit = min(judge_limit, int(hw_rec_run["recommended_max_judges"]))
+            if (
+                self._model_tools_enabled()
+                and not hw_rec_run.get("forced")
+                and hw_rec_run.get("recommended_max_gpu_jobs")
+            ):
+                configure_gpu_limit(int(hw_rec_run["recommended_max_gpu_jobs"]))
         configure_judge_limit(judge_limit)
         if self.config.concurrency >= 2:
             for thread_var in _HIGH_CONCURRENCY_THREAD_VARS:
@@ -9173,7 +9507,10 @@ class Evolution:
         """Compute verified ``(speedup_ratio, incumbent_runtime_seconds)`` across deterministic template runs.
 
         Restricted strictly to deterministic template/fixed-start rounds (``pair_det=True``) so stochastic
-        agent LLM think-time variance can never spoof a Pareto runtime speedup.
+        agent LLM think-time variance can never spoof a Pareto runtime speedup. Excludes shared-broker
+        ``warmup_wait_seconds`` lock wait from execution seconds and refuses asymmetric cold-vs-warm
+        ``model_cache_misses`` comparisons so neither false slowdowns nor fake cold-incumbent-vs-warm-candidate
+        speedups can trigger ``pareto_speedup``.
         """
 
         if not pair_det or not pairs:
@@ -9181,24 +9518,35 @@ class Evolution:
         cand_total = 0.0
         inc_total = 0.0
         for pair in pairs:
-            c_secs = [
-                float(sv)
-                for e in own_by_task.get(pair.task, ())
-                if isinstance(e, Mapping)
-                and (sv := finite_float(e.get("seconds"))) is not None
-                and sv > 0.0
-            ]
-            i_secs = [
-                float(sv)
-                for e in theirs_by_task.get(pair.task, ())
-                if isinstance(e, Mapping)
-                and (sv := finite_float(e.get("seconds"))) is not None
-                and sv > 0.0
-            ]
-            if not c_secs or not i_secs:
+            c_entries = [e for e in own_by_task.get(pair.task, ()) if isinstance(e, Mapping)]
+            i_entries = [e for e in theirs_by_task.get(pair.task, ()) if isinstance(e, Mapping)]
+            c_timed: list[tuple[Mapping[str, Any], float]] = []
+            for e in c_entries:
+                raw_sv = finite_float(e.get("seconds"))
+                if raw_sv is None or raw_sv <= 0.0:
+                    continue
+                eff_sv = _effective_runtime_seconds(e)
+                if eff_sv is None:
+                    return None, None
+                c_timed.append((e, eff_sv))
+            i_timed: list[tuple[Mapping[str, Any], float]] = []
+            for e in i_entries:
+                raw_sv = finite_float(e.get("seconds"))
+                if raw_sv is None or raw_sv <= 0.0:
+                    continue
+                eff_sv = _effective_runtime_seconds(e)
+                if eff_sv is None:
+                    return None, None
+                i_timed.append((e, eff_sv))
+            if not c_timed or not i_timed:
                 return None, None
-            cand_total += sum(c_secs) / len(c_secs)
-            inc_total += sum(i_secs) / len(i_secs)
+            if _entries_have_cache_miss_asymmetry(
+                [e for e, _ in c_timed],
+                [e for e, _ in i_timed],
+            ):
+                return None, None
+            cand_total += sum(sv for _, sv in c_timed) / len(c_timed)
+            inc_total += sum(sv for _, sv in i_timed) / len(i_timed)
         if cand_total <= 0.0 or inc_total <= 0.0:
             return None, None
         return round(inc_total / cand_total, 4), round(inc_total, 3)
@@ -17269,7 +17617,10 @@ class Evolution:
                 **_filter_optional_kwargs(self._episode, ep_opt),
             )
 
-        dispatch_workers = effective_dispatch_concurrency(self.config.concurrency)
+        dispatch_workers = resolve_dispatch_concurrency(
+            self.config.concurrency,
+            apply_hardware_cap=False,
+        )
         with ThreadPoolExecutor(max_workers=dispatch_workers, thread_name_prefix=prefix) as pool:
             pending = []
             launch_idx = 0
@@ -17933,8 +18284,13 @@ class Evolution:
                 self._notify("episode", entry)
             return entry
 
-        with ThreadPoolExecutor(max_workers=min(self.config.concurrency, max(1, len(work_items))),
-                                thread_name_prefix="fast-track") as pool:
+        ft_workers = _fast_track_worker_limit(
+            self.config.concurrency,
+            len(work_items),
+            model_context=model_context,
+            model_device=str(getattr(self.config, "model_device", "auto") or "auto"),
+        )
+        with ThreadPoolExecutor(max_workers=ft_workers, thread_name_prefix="fast-track") as pool:
             futures = [pool.submit(run_one, item) for item in work_items]
             try:
                 return [future.result() for future in futures]
@@ -18291,14 +18647,20 @@ class Evolution:
             )
             ep_dev, ep_devs = _extract_model_tool_device_fields(result, scored)
             ep_mt_secs = _extract_episode_model_tool_seconds(result, scored)
+            ep_cache_misses = _entry_model_cache_misses(scored)
+            if ep_cache_misses is None:
+                ep_cache_misses = _entry_model_cache_misses(result)
             entry.update({"episode": result["episode"], "status": result["status"], "score": result["score"],
                           "predictions": result["predictions"],
                           "predictions_digest": scored.get("predictions_digest"), **_scored_program(scored),
                           **health_fields,
                           **ep_mt_secs,
+                          **({"model_cache_misses": ep_cache_misses} if ep_cache_misses is not None else {}),
                           "score_limits_match": True,
                           "attempt": attempt, "tokens": result["tokens"], "metered_tokens": result["metered_tokens"],
                           "seconds": result["seconds"]})
+            if ep_cache_misses is None:
+                entry.pop("model_cache_misses", None)
             for mt_k in (
                 "model_tool_seconds",
                 "local_model_tool_seconds",
@@ -20600,5 +20962,6 @@ def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, 
 __all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",
            "claim_resume", "classify_gpu_tier", "compute_holdout_verify_reserve_seconds", "detect_runtime_hardware",
            "estimate_upcoming_round_seconds", "finish_run", "measured_sources", "orchestration_sources", "owner",
-           "parse_model_ring", "recommend_hardware_concurrency", "resolve_holdout_target_repeats", "result_of",
-           "run_models", "seed_escape_confidence_split", "spent_by", "stale", "usable"]
+           "parse_model_ring", "recent_run_excess_slow_wait_seconds", "recommend_hardware_concurrency",
+           "resolve_dispatch_concurrency", "resolve_hardware_dispatch_cap", "resolve_holdout_target_repeats",
+           "result_of", "run_models", "seed_escape_confidence_split", "spent_by", "stale", "usable"]
