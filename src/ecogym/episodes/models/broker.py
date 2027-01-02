@@ -216,6 +216,8 @@ _GPU_PRIORITY_NAMES: dict[int, str] = {
 }
 _FAST_TSFM_BATCH_MAX_ORIGINS = 32
 _GPU_BULK_HEADROOM_SLOTS = 1
+_GPU_BULK_HEADROOM_GRACE_SECONDS = 0.35
+_GPU_FAST_HEADROOM_HOLD_SECONDS = 5.0
 _GPU_FAST_ANTI_STARVATION_STREAK = 4
 _GPU_ANTI_STARVATION_WAIT_SECONDS = 30.0
 _MIN_GPU_EXEC_BUDGET_AFTER_WAIT_SECONDS = 2.0
@@ -273,6 +275,22 @@ def _thread_gpu_timing_snapshot() -> tuple[float, float, float]:
     return slot_w, lock_w, comp_s
 
 
+def _thread_gpu_timing_payload() -> dict[str, float]:
+    """Build standardized separated GPU wait vs active compute telemetry fields for RPC responses."""
+
+    slot_w, lock_w, comp_s = _thread_gpu_timing_snapshot()
+    warmup_wait_s = slot_w + lock_w
+    out: dict[str, float] = {
+        "warmup_wait_seconds": round(warmup_wait_s, 4),
+        "gpu_compute_seconds": round(comp_s, 4),
+    }
+    if slot_w > 0.0:
+        out["gpu_slot_wait_seconds"] = round(slot_w, 4)
+    if lock_w > 0.0:
+        out["warmup_lock_wait_seconds"] = round(lock_w, 4)
+    return out
+
+
 class _FairSlotWaiter:
     __slots__ = ("enqueued_at", "priority", "seq", "sid", "start_tag")
 
@@ -300,8 +318,12 @@ class _FairSlotQueue:
       and ``bulk`` (long cold dense stage warmups) with independent per-class SFQ virtual clocks so
       a session's completed bulk warmup never pushes its subsequent short counterfactual probe to the
       back of the queue.
-    - When ``capacity >= 2``, reserves ``bulk_headroom_slots`` (default 1) so heavy bulk stage warmups
-      cannot saturate all GPU workers and starve short probes or interactive inference.
+    - When ``capacity >= 2``, enforces demand-driven headroom reservation (``bulk_headroom_slots``,
+      default 1): reserves headroom immediately whenever any ``fast``/``normal`` request is queued,
+      active, or seen within ``fast_headroom_hold_seconds`` hysteresis, while allowing queued ``bulk``
+      waiters to borrow idle headroom slots up to full ``capacity`` after ``bulk_headroom_grace_seconds``
+      when no higher-priority traffic is present (and yielding back to ``fast``/``normal`` at every
+      chunk boundary).
     - Bounded anti-starvation aging guarantees lower-priority waiters make forward progress even on
       ``capacity == 1`` GPUs under sustained fast-lane traffic.
     - Raises ``_ComputeSlotWaitTimeoutError`` on slot-wait expiry (never opening TSFM circuit breakers).
@@ -313,12 +335,16 @@ class _FairSlotQueue:
         capacity_fn: Callable[[], int],
         *,
         bulk_headroom_slots: int = _GPU_BULK_HEADROOM_SLOTS,
+        bulk_headroom_grace_seconds: float = _GPU_BULK_HEADROOM_GRACE_SECONDS,
+        fast_headroom_hold_seconds: float = _GPU_FAST_HEADROOM_HOLD_SECONDS,
         anti_starvation_streak: int = _GPU_FAST_ANTI_STARVATION_STREAK,
         anti_starvation_seconds: float = _GPU_ANTI_STARVATION_WAIT_SECONDS,
     ) -> None:
         self.lane = str(lane)
         self._capacity_fn = capacity_fn
         self._bulk_headroom_slots = max(0, int(bulk_headroom_slots))
+        self._bulk_headroom_grace_seconds = max(0.0, float(bulk_headroom_grace_seconds))
+        self._fast_headroom_hold_seconds = max(0.0, float(fast_headroom_hold_seconds))
         self._anti_starvation_streak = max(1, int(anti_starvation_streak))
         self._anti_starvation_seconds = max(0.0, float(anti_starvation_seconds))
         self._cond = threading.Condition()
@@ -337,20 +363,53 @@ class _FairSlotQueue:
         self._last_finish: dict[tuple[int, str], float] = {}
         self._active_leases: dict[tuple[str, float, float], collections.deque[int]] = {}
         self._consecutive_fast_grants = 0
+        self._last_high_prio_activity_at: float | None = None
         self._waiters: list[_FairSlotWaiter] = []
         self._closed = False
 
-    def _can_grant_priority_locked(self, prio: int, cap: int) -> bool:
+    def _bulk_headroom_demanded_locked(self, now: float) -> bool:
+        if any(w.priority < _GPU_PRIORITY_BULK for w in self._waiters):
+            return True
+        if (
+            self._in_use_by_prio.get(_GPU_PRIORITY_FAST, 0)
+            + self._in_use_by_prio.get(_GPU_PRIORITY_NORMAL, 0)
+        ) > 0:
+            return True
+        return (
+            self._fast_headroom_hold_seconds > 0.0
+            and self._last_high_prio_activity_at is not None
+            and (now - self._last_high_prio_activity_at) < self._fast_headroom_hold_seconds
+        )
+
+    def _can_grant_priority_locked(
+        self,
+        prio: int,
+        cap: int,
+        *,
+        now: float | None = None,
+        enqueued_at: float | None = None,
+    ) -> bool:
         if self._in_use >= cap:
             return False
         if prio >= _GPU_PRIORITY_BULK and cap >= 2 and self._bulk_headroom_slots > 0:
             max_bulk = max(1, cap - self._bulk_headroom_slots)
             if self._in_use_by_prio.get(_GPU_PRIORITY_BULK, 0) >= max_bulk:
-                return False
+                check_now = time.monotonic() if now is None else float(now)
+                if self._bulk_headroom_demanded_locked(check_now):
+                    return False
+                if self._bulk_headroom_grace_seconds > 0.0:
+                    if enqueued_at is None:
+                        return False
+                    if (check_now - float(enqueued_at)) < self._bulk_headroom_grace_seconds:
+                        return False
         return True
 
     def _pick_next_waiter_locked(self, cap: int, now: float) -> _FairSlotWaiter | None:
-        eligible = [w for w in self._waiters if self._can_grant_priority_locked(w.priority, cap)]
+        eligible = [
+            w
+            for w in self._waiters
+            if self._can_grant_priority_locked(w.priority, cap, now=now, enqueued_at=w.enqueued_at)
+        ]
         if not eligible:
             return None
         if self._consecutive_fast_grants >= self._anti_starvation_streak:
@@ -367,6 +426,8 @@ class _FairSlotQueue:
     def _record_grant_locked(self, sid: str, prio: int, start_tag: float, acq_at: float) -> None:
         self._in_use += 1
         self._in_use_by_prio[prio] = self._in_use_by_prio.get(prio, 0) + 1
+        if prio < _GPU_PRIORITY_BULK:
+            self._last_high_prio_activity_at = float(acq_at)
         if start_tag > self._vclock_by_prio[prio]:
             self._vclock_by_prio[prio] = start_tag
         if prio == _GPU_PRIORITY_FAST and any(w.priority > _GPU_PRIORITY_FAST for w in self._waiters):
@@ -406,9 +467,12 @@ class _FairSlotQueue:
                 start_tag = prev_fin
             self._seq += 1
             now_enq = time.monotonic()
+            if prio < _GPU_PRIORITY_BULK:
+                self._last_high_prio_activity_at = now_enq
             cap = max(1, int(self._capacity_fn()))
-            if self._can_grant_priority_locked(prio, cap) and not any(
-                self._can_grant_priority_locked(w.priority, cap) for w in self._waiters
+            if self._can_grant_priority_locked(prio, cap, now=now_enq, enqueued_at=now_enq) and not any(
+                self._can_grant_priority_locked(w.priority, cap, now=now_enq, enqueued_at=w.enqueued_at)
+                for w in self._waiters
             ):
                 self._record_grant_locked(sid, prio, start_tag, now_enq)
                 return sid, start_tag, now_enq
@@ -447,6 +511,20 @@ class _FairSlotQueue:
                         wait_slice = min(0.1, rem)
                     else:
                         wait_slice = 0.1
+                    if prio >= _GPU_PRIORITY_BULK and self._in_use < cap:
+                        if self._bulk_headroom_grace_seconds > 0.0:
+                            grace_rem = (waiter.enqueued_at + self._bulk_headroom_grace_seconds) - now_loop
+                            if grace_rem > 0.0:
+                                wait_slice = min(wait_slice, max(0.005, grace_rem))
+                        if (
+                            self._fast_headroom_hold_seconds > 0.0
+                            and self._last_high_prio_activity_at is not None
+                        ):
+                            hold_rem = (
+                                self._last_high_prio_activity_at + self._fast_headroom_hold_seconds
+                            ) - now_loop
+                            if hold_rem > 0.0:
+                                wait_slice = min(wait_slice, max(0.005, hold_rem))
                     self._cond.wait(timeout=wait_slice)
             except BaseException:
                 with contextlib.suppress(ValueError):
@@ -463,7 +541,8 @@ class _FairSlotQueue:
         extra_sessions: Sequence[str] = (),
         priority: str | int | None = None,
     ) -> None:
-        dur = max(0.001, time.monotonic() - float(acquired_at))
+        now_rel = time.monotonic()
+        dur = max(0.001, now_rel - float(acquired_at))
         with self._cond:
             lease_key = (str(sid), float(start_tag), float(acquired_at))
             dq = self._active_leases.get(lease_key)
@@ -475,6 +554,8 @@ class _FairSlotQueue:
                 prio = _parse_gpu_priority(priority)
             self._in_use = max(0, self._in_use - 1)
             self._in_use_by_prio[prio] = max(0, self._in_use_by_prio.get(prio, 0) - 1)
+            if prio < _GPU_PRIORITY_BULK:
+                self._last_high_prio_activity_at = now_rel
             all_sids = {str(sid)}
             for extra in extra_sessions:
                 if extra:
@@ -510,6 +591,7 @@ class _FairSlotQueue:
             for w in self._waiters:
                 pname = _gpu_priority_name(w.priority)
                 waiting_by_prio[pname] = waiting_by_prio.get(pname, 0) + 1
+            now_snap = time.monotonic()
             return {
                 "lane": self.lane,
                 "capacity": cap,
@@ -519,6 +601,11 @@ class _FairSlotQueue:
                 },
                 "waiting": len(self._waiters),
                 "waiting_by_priority": waiting_by_prio,
+                "bulk_headroom_reserved": bool(
+                    cap >= 2
+                    and self._bulk_headroom_slots > 0
+                    and self._bulk_headroom_demanded_locked(now_snap)
+                ),
             }
 
     def close(self) -> None:
@@ -5420,6 +5507,7 @@ class ModelBroker:
         eff_timeout = max(0.05, float(timeout)) if timeout is not None else None
         deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
         t_wait0 = time.monotonic()
+        wait_recorded = False
         try:
             sid, start_tag, acq_at = self._gpu_fair_queue.acquire(
                 eff_sid,
@@ -5427,36 +5515,32 @@ class ModelBroker:
                 cancel=cancel,
                 priority=eff_prio,
             )
-        except _ComputeSlotWaitTimeoutError:
-            self._record_gpu_timing(slot_wait=max(0.0, time.monotonic() - t_wait0))
-            raise
-        try:
-            rem_gov = (deadline - time.monotonic()) if deadline is not None else None
-            if rem_gov is not None and rem_gov <= 0.0:
-                self._record_gpu_timing(slot_wait=max(0.0, time.monotonic() - t_wait0))
-                raise _ComputeSlotWaitTimeoutError(
-                    f"timed out waiting for gpu compute slot after {eff_timeout:.1f}s"
-                )
-            gov_cm = _enter_slot(_gpu_slot, cancel=cancel, timeout=rem_gov)
             try:
+                rem_gov = (deadline - time.monotonic()) if deadline is not None else None
+                if rem_gov is not None and rem_gov <= 0.0:
+                    raise _ComputeSlotWaitTimeoutError(
+                        f"timed out waiting for gpu compute slot after {eff_timeout:.1f}s"
+                    )
+                gov_cm = _enter_slot(_gpu_slot, cancel=cancel, timeout=rem_gov)
                 with gov_cm:
                     self._record_gpu_timing(slot_wait=max(0.0, time.monotonic() - t_wait0))
+                    wait_recorded = True
                     held_set.add(id(self))
                     try:
                         yield
                     finally:
                         held_set.discard(id(self))
-            except _ComputeSlotWaitTimeoutError:
-                self._record_gpu_timing(slot_wait=max(0.0, time.monotonic() - t_wait0))
-                raise
+            finally:
+                self._gpu_fair_queue.release(
+                    sid,
+                    start_tag,
+                    acq_at,
+                    extra_sessions=tuple(extra_sessions_out or ()),
+                    priority=eff_prio,
+                )
         finally:
-            self._gpu_fair_queue.release(
-                sid,
-                start_tag,
-                acq_at,
-                extra_sessions=tuple(extra_sessions_out or ()),
-                priority=eff_prio,
-            )
+            if not wait_recorded:
+                self._record_gpu_timing(slot_wait=max(0.0, time.monotonic() - t_wait0))
 
     def _worker_call_with_arrays(
         self,
@@ -5507,79 +5591,94 @@ class ModelBroker:
                     )
                 pool = self._pool_for_lane(eff_lane)
                 pool_wait_start = time.monotonic()
-                with pool.borrow(worker_idx=worker_idx, timeout=rem, cancel=cancel) as (chosen_idx, worker):
-                    if eff_lane == "gpu":
-                        pool_wait_s = max(0.0, time.monotonic() - pool_wait_start)
-                        if pool_wait_s >= 0.005:
-                            self._record_gpu_timing(slot_wait=pool_wait_s)
-                    if worker_idx_out is not None:
-                        worker_idx_out.clear()
-                        worker_idx_out.append(chosen_idx)
-                    if cancel is None or not cancel.is_set():
-                        flush_rem = call_deadline - time.monotonic()
-                        with contextlib.suppress(Exception):
-                            if flush_rem >= 1.5:
-                                self._flush_pending_closes_on_worker(
-                                    eff_lane,
-                                    chosen_idx,
-                                    worker,
-                                    blocking=True,
-                                    timeout=min(10.0, flush_rem * 0.5),
-                                    cancel=cancel,
-                                )
-                            else:
-                                self._flush_pending_closes_on_worker(
-                                    eff_lane,
-                                    chosen_idx,
-                                    worker,
-                                    blocking=False,
-                                    cancel=cancel,
-                                )
-                    rem_exec = call_deadline - time.monotonic()
-                    total_wait_s = max(0.0, time.monotonic() - slot_wait_start)
-                    if rem_exec <= 0.0 or (
-                        eff_lane == "gpu"
-                        and total_wait_s >= 0.5
-                        and eff_timeout >= 5.0
-                        and rem_exec < _MIN_GPU_EXEC_BUDGET_AFTER_WAIT_SECONDS
-                    ):
-                        raise _ComputeSlotWaitTimeoutError(
-                            f"model worker op {op!r} timed out waiting for {eff_lane} compute slot "
-                            f"(remaining compute budget {max(0.0, rem_exec):.2f}s of {eff_timeout:.1f}s "
-                            f"after {total_wait_s:.2f}s wait)"
-                        )
-                    t_exec0 = time.monotonic()
-                    try:
-                        result = worker.call(
-                            payload,
-                            timeout=rem_exec,
-                            cancel=cancel,
-                        )
-                    except TimeoutError as exc:
+                pool_wait_recorded = False
+                try:
+                    with pool.borrow(worker_idx=worker_idx, timeout=rem, cancel=cancel) as (chosen_idx, worker):
                         if eff_lane == "gpu":
-                            self._record_gpu_timing(compute=max(0.0, time.monotonic() - t_exec0))
-                        if (
-                            rem_exec < WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
-                            and (eff_timeout - rem_exec) >= 1.0
+                            pool_wait_s = max(0.0, time.monotonic() - pool_wait_start)
+                            if pool_wait_s >= 0.005:
+                                self._record_gpu_timing(slot_wait=pool_wait_s)
+                        pool_wait_recorded = True
+                        if worker_idx_out is not None:
+                            worker_idx_out.clear()
+                            worker_idx_out.append(chosen_idx)
+                        if cancel is None or not cancel.is_set():
+                            flush_rem = call_deadline - time.monotonic()
+                            with contextlib.suppress(Exception):
+                                if flush_rem >= 1.5:
+                                    self._flush_pending_closes_on_worker(
+                                        eff_lane,
+                                        chosen_idx,
+                                        worker,
+                                        blocking=True,
+                                        timeout=min(10.0, flush_rem * 0.5),
+                                        cancel=cancel,
+                                    )
+                                else:
+                                    self._flush_pending_closes_on_worker(
+                                        eff_lane,
+                                        chosen_idx,
+                                        worker,
+                                        blocking=False,
+                                        cancel=cancel,
+                                    )
+                        rem_exec = call_deadline - time.monotonic()
+                        total_wait_s = max(0.0, time.monotonic() - slot_wait_start)
+                        if rem_exec <= 0.0 or (
+                            eff_lane == "gpu"
+                            and total_wait_s >= 0.5
+                            and eff_timeout >= 5.0
+                            and rem_exec < _MIN_GPU_EXEC_BUDGET_AFTER_WAIT_SECONDS
                         ):
                             raise _ComputeSlotWaitTimeoutError(
                                 f"model worker op {op!r} timed out waiting for {eff_lane} compute slot "
-                                f"(remaining compute budget {rem_exec:.1f}s of {eff_timeout:.1f}s): {exc}"
-                            ) from exc
-                        raise
-                    if eff_lane == "gpu":
-                        self._record_gpu_timing(compute=max(0.0, time.monotonic() - t_exec0))
-                    if isinstance(result, dict) and not _extract_device_used(result):
-                        fallback_dev = (
-                            "cpu"
-                            if eff_lane == "cpu"
-                            else (
-                                _normalize_device_label(getattr(worker, "resolved_device", ""))
-                                or _normalize_device_label(payload.get("device"))
+                                f"(remaining compute budget {max(0.0, rem_exec):.2f}s of {eff_timeout:.1f}s "
+                                f"after {total_wait_s:.2f}s wait)"
                             )
-                        )
-                        if fallback_dev:
-                            result = {**result, "device": fallback_dev, "device_used": fallback_dev}
+                        t_exec0 = time.monotonic()
+                        exec_recorded = False
+                        try:
+                            result = worker.call(
+                                payload,
+                                timeout=rem_exec,
+                                cancel=cancel,
+                            )
+                        except TimeoutError as exc:
+                            if eff_lane == "gpu":
+                                exec_dur = max(0.0, time.monotonic() - t_exec0)
+                                if _is_warmup_contention_timeout(exc):
+                                    self._record_gpu_timing(slot_wait=exec_dur)
+                                else:
+                                    self._record_gpu_timing(compute=exec_dur)
+                                exec_recorded = True
+                            if (
+                                rem_exec < WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
+                                and (eff_timeout - rem_exec) >= 1.0
+                            ):
+                                raise _ComputeSlotWaitTimeoutError(
+                                    f"model worker op {op!r} timed out waiting for {eff_lane} compute slot "
+                                    f"(remaining compute budget {rem_exec:.1f}s of {eff_timeout:.1f}s): {exc}"
+                                ) from exc
+                            raise
+                        finally:
+                            if eff_lane == "gpu" and not exec_recorded:
+                                self._record_gpu_timing(compute=max(0.0, time.monotonic() - t_exec0))
+                        if isinstance(result, dict) and not _extract_device_used(result):
+                            fallback_dev = (
+                                "cpu"
+                                if eff_lane == "cpu"
+                                else (
+                                    _normalize_device_label(getattr(worker, "resolved_device", ""))
+                                    or _normalize_device_label(payload.get("device"))
+                                )
+                            )
+                            if fallback_dev:
+                                result = {**result, "device": fallback_dev, "device_used": fallback_dev}
+                finally:
+                    if eff_lane == "gpu" and not pool_wait_recorded:
+                        pool_wait_s = max(0.0, time.monotonic() - pool_wait_start)
+                        if pool_wait_s >= 0.005:
+                            self._record_gpu_timing(slot_wait=pool_wait_s)
 
             out_arrays: dict[str, np.ndarray] = {}
             if expect_out_arrays and resp_path.is_file():
@@ -6188,24 +6287,26 @@ class ModelBroker:
 
             if not is_leader:
                 t_wait_f = time.monotonic()
-                while not my_item.done.is_set():
-                    if cancel is not None and cancel.is_set():
-                        with self._tsfm_coalesce_cond:
-                            my_item.cancelled = True
-                        if my_item.done.is_set() and not my_item.requeue:
-                            break
-                        raise RuntimeError("model broker call cancelled")
-                    rem_f = deadline - time.monotonic()
-                    if rem_f <= 0.0:
-                        with self._tsfm_coalesce_cond:
-                            my_item.cancelled = True
-                        if my_item.done.is_set() and not my_item.requeue:
-                            break
-                        raise _ComputeSlotWaitTimeoutError(
-                            f"forecast_tsfm timed out waiting in coalescing batch after {eff_timeout:.1f}s"
-                        )
-                    my_item.done.wait(timeout=min(0.1, rem_f))
-                self._record_gpu_timing(slot_wait=max(0.0, time.monotonic() - t_wait_f))
+                try:
+                    while not my_item.done.is_set():
+                        if cancel is not None and cancel.is_set():
+                            with self._tsfm_coalesce_cond:
+                                my_item.cancelled = True
+                            if my_item.done.is_set() and not my_item.requeue:
+                                break
+                            raise RuntimeError("model broker call cancelled")
+                        rem_f = deadline - time.monotonic()
+                        if rem_f <= 0.0:
+                            with self._tsfm_coalesce_cond:
+                                my_item.cancelled = True
+                            if my_item.done.is_set() and not my_item.requeue:
+                                break
+                            raise _ComputeSlotWaitTimeoutError(
+                                f"forecast_tsfm timed out waiting in coalescing batch after {eff_timeout:.1f}s"
+                            )
+                        my_item.done.wait(timeout=min(0.1, rem_f))
+                finally:
+                    self._record_gpu_timing(slot_wait=max(0.0, time.monotonic() - t_wait_f))
                 if my_item.requeue:
                     continue
                 if my_item.error is not None:
@@ -6315,6 +6416,7 @@ class ModelBroker:
                             else _BatchCancelView([it.cancel for it in miss_items])
                         )
                         worker_failed = False
+                        contention_timeout = False
                         sw_b, _lw_b, comp_b = _thread_gpu_timing_snapshot()
                         t_wcall_c = time.monotonic()
                         try:
@@ -6330,6 +6432,7 @@ class ModelBroker:
                                 )
                         except BaseException as exc:
                             worker_failed = True
+                            contention_timeout = isinstance(exc, TimeoutError) and _is_warmup_contention_timeout(exc)
                             for grp in groups_by_ck.values():
                                 for it in grp:
                                     it.error = exc
@@ -6338,7 +6441,7 @@ class ModelBroker:
                                 raise
                         finally:
                             sw_a, _lw_a, comp_a = _thread_gpu_timing_snapshot()
-                            if comp_a <= comp_b:
+                            if not contention_timeout and comp_a <= comp_b:
                                 fb_comp = max(0.0, (time.monotonic() - t_wcall_c) - max(0.0, sw_a - sw_b))
                                 if fb_comp > 0.0:
                                     self._record_gpu_timing(compute=fb_comp)
@@ -6834,28 +6937,34 @@ class ModelBroker:
         with self._session_scope(session_id), self._gpu_priority_scope(batch_prio):
             sw0, lw0, comp0 = _thread_gpu_timing_snapshot()
             t_wcall_b = time.monotonic()
-            res, out_arrays = self._worker_call_with_arrays(
-                "forecast_tsfm",
-                {"model_id": model_id, "spec": dict(spec), "params": dict(eff_params)},
-                packed,
-                expect_out_arrays=True,
-                device=eff_device,
-                timeout=timeout,
-                cancel=cancel,
-            )
-            sw1, lw1, comp1 = _thread_gpu_timing_snapshot()
-            if comp1 <= comp0:
-                fb_comp_b = max(0.0, (time.monotonic() - t_wcall_b) - max(0.0, sw1 - sw0))
-                if fb_comp_b > 0.0:
-                    self._record_gpu_timing(compute=fb_comp_b)
-                    sw1, lw1, comp1 = _thread_gpu_timing_snapshot()
-            if meta_out is not None:
-                sw_d = max(0.0, sw1 - sw0)
-                lw_d = max(0.0, lw1 - lw0)
-                comp_d = max(0.0, comp1 - comp0)
-                meta_out["warmup_wait_seconds"] = round(sw_d + lw_d, 4)
-                meta_out["gpu_slot_wait_seconds"] = round(sw_d, 4)
-                meta_out["gpu_compute_seconds"] = round(comp_d, 4)
+            contention_timeout_b = False
+            try:
+                res, out_arrays = self._worker_call_with_arrays(
+                    "forecast_tsfm",
+                    {"model_id": model_id, "spec": dict(spec), "params": dict(eff_params)},
+                    packed,
+                    expect_out_arrays=True,
+                    device=eff_device,
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+            except TimeoutError as exc:
+                contention_timeout_b = _is_warmup_contention_timeout(exc)
+                raise
+            finally:
+                sw1, lw1, comp1 = _thread_gpu_timing_snapshot()
+                if not contention_timeout_b and comp1 <= comp0:
+                    fb_comp_b = max(0.0, (time.monotonic() - t_wcall_b) - max(0.0, sw1 - sw0))
+                    if fb_comp_b > 0.0:
+                        self._record_gpu_timing(compute=fb_comp_b)
+                        sw1, lw1, comp1 = _thread_gpu_timing_snapshot()
+                if meta_out is not None:
+                    sw_d = max(0.0, sw1 - sw0)
+                    lw_d = max(0.0, lw1 - lw0)
+                    comp_d = max(0.0, comp1 - comp0)
+                    meta_out["warmup_wait_seconds"] = round(sw_d + lw_d, 4)
+                    meta_out["gpu_slot_wait_seconds"] = round(sw_d, 4)
+                    meta_out["gpu_compute_seconds"] = round(comp_d, 4)
         self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
         raw_fc = np.asarray(out_arrays["forecasts"], dtype=np.float64)
         dev_used = _extract_device_used(res) or dev_used or _normalize_device_label(eff_device)
@@ -7708,6 +7817,7 @@ class ModelBroker:
                 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
                     sw_b, _lw_b, comp_b = _thread_gpu_timing_snapshot()
                     t_wc0 = time.monotonic()
+                    contention_timeout_s = False
                     try:
                         with self._gpu_priority_scope("bulk"):
                             return self._worker_call_with_arrays(
@@ -7719,9 +7829,12 @@ class ModelBroker:
                                 timeout=call_budget,
                                 cancel=cancel,
                             )
+                    except TimeoutError as exc:
+                        contention_timeout_s = _is_warmup_contention_timeout(exc)
+                        raise
                     finally:
                         sw_a, _lw_a, comp_a = _thread_gpu_timing_snapshot()
-                        if comp_a <= comp_b:
+                        if not contention_timeout_s and comp_a <= comp_b:
                             fb_c = max(0.0, (time.monotonic() - t_wc0) - max(0.0, sw_a - sw_b))
                             if fb_c > 0.0:
                                 self._record_gpu_timing(compute=fb_c)
@@ -8124,6 +8237,7 @@ class ModelBroker:
                     )
                 sw_pb, _lw_pb, comp_pb = _thread_gpu_timing_snapshot()
                 t_wc_p = time.monotonic()
+                contention_timeout_p = False
                 try:
                     with self._gpu_priority_scope("fast"):
                         res, out_arrays = self._worker_call_with_arrays(
@@ -8136,11 +8250,13 @@ class ModelBroker:
                             cancel=cancel,
                         )
                 except (TimeoutError, RuntimeError) as exc:
+                    if isinstance(exc, TimeoutError):
+                        contention_timeout_p = _is_warmup_contention_timeout(exc)
                     if cancel is None or not cancel.is_set():
                         if isinstance(exc, TimeoutError):
                             eff_compute_budget = min(eff_timeout, call_rem)
                             if (
-                                not _is_warmup_contention_timeout(exc)
+                                not contention_timeout_p
                                 and eff_compute_budget >= WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
                             ):
                                 with self._warmup_lock:
@@ -8168,7 +8284,7 @@ class ModelBroker:
                     raise
                 finally:
                     sw_pa, _lw_pa, comp_pa = _thread_gpu_timing_snapshot()
-                    if comp_pa <= comp_pb:
+                    if not contention_timeout_p and comp_pa <= comp_pb:
                         fb_cp = max(0.0, (time.monotonic() - t_wc_p) - max(0.0, sw_pa - sw_pb))
                         if fb_cp > 0.0:
                             self._record_gpu_timing(compute=fb_cp)
@@ -8209,24 +8325,24 @@ class ModelBroker:
         try:
             if not key_lock.acquire(blocking=False):
                 t_lock0 = time.monotonic()
-                while True:
-                    if cancel is not None and cancel.is_set():
-                        self._record_gpu_timing(lock_wait=max(0.0, time.monotonic() - t_lock0))
-                        raise RuntimeError("model broker call cancelled")
-                    wait_slice = 0.2
-                    if deadline is not None:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0.0:
-                            if key_lock.acquire(blocking=False):
-                                break
-                            self._record_gpu_timing(lock_wait=max(0.0, time.monotonic() - t_lock0))
-                            raise _ComputeSlotWaitTimeoutError(
-                                "warmup_stage_tsfm timed out waiting for warmup lock"
-                            )
-                        wait_slice = min(0.2, rem)
-                    if key_lock.acquire(timeout=wait_slice):
-                        break
-                self._record_gpu_timing(lock_wait=max(0.0, time.monotonic() - t_lock0))
+                try:
+                    while True:
+                        if cancel is not None and cancel.is_set():
+                            raise RuntimeError("model broker call cancelled")
+                        wait_slice = 0.2
+                        if deadline is not None:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                if key_lock.acquire(blocking=False):
+                                    break
+                                raise _ComputeSlotWaitTimeoutError(
+                                    "warmup_stage_tsfm timed out waiting for warmup lock"
+                                )
+                            wait_slice = min(0.2, rem)
+                        if key_lock.acquire(timeout=wait_slice):
+                            break
+                finally:
+                    self._record_gpu_timing(lock_wait=max(0.0, time.monotonic() - t_lock0))
             acquired = True
             yield
         finally:
@@ -13172,6 +13288,7 @@ class ModelBroker:
                         "cache_hit": hit_f,
                         "stage_dense_hit": True,
                         "stage_dense_mode": mode_f,
+                        **_thread_gpu_timing_payload(),
                         **({"device": dev_f, "device_used": dev_f} if dev_f else {}),
                     }
             if method == "predict_artifact" and position is not None and position >= 0:
@@ -13216,6 +13333,7 @@ class ModelBroker:
                         "cache_hit": hit_b,
                         "stage_dense_hit": True,
                         "stage_dense_mode": mode_b,
+                        **_thread_gpu_timing_payload(),
                         **({"device": dev_b, "device_used": dev_b} if dev_b else {}),
                     }
                 stage_dense_miss_reason = miss_reason or "unknown"
@@ -14116,18 +14234,17 @@ class ModelBroker:
                 meta_out=call_meta,
             )
             if shared is None:
-                return {"ok": False, "result": None, "error": f"unknown judge RPC method {method!r}", "cache_hit": None}
+                return {
+                    "ok": False,
+                    "result": None,
+                    "error": f"unknown judge RPC method {method!r}",
+                    "cache_hit": None,
+                    **_thread_gpu_timing_payload(),
+                }
             rkind, val, hit = shared
             dev_used = _extract_device_used(call_meta)
             dev_extra: dict[str, Any] = {"device": dev_used, "device_used": dev_used} if dev_used else {}
-            sh_gpu_wait, sh_lock_wait, sh_gpu_comp = _thread_gpu_timing_snapshot()
-            sh_warmup_wait = sh_gpu_wait + sh_lock_wait
-            timing_extra: dict[str, Any] = {
-                "warmup_wait_seconds": round(sh_warmup_wait, 4),
-                "gpu_compute_seconds": round(sh_gpu_comp, 4),
-                **({"gpu_slot_wait_seconds": round(sh_gpu_wait, 4)} if sh_gpu_wait > 0.0 else {}),
-                **({"warmup_lock_wait_seconds": round(sh_lock_wait, 4)} if sh_lock_wait > 0.0 else {}),
-            }
+            timing_extra = _thread_gpu_timing_payload()
             if rkind == "json":
                 return {"ok": True, "result": val, "error": None, "cache_hit": hit, **timing_extra, **dev_extra}
             if rkind == "pred_array":
@@ -14224,9 +14341,16 @@ class ModelBroker:
                 "cache_hit": None,
                 "circuit_breaker_open": True,
                 "circuit_breaker": exc.to_dict(),
+                **_thread_gpu_timing_payload(),
             }
         except Exception as exc:
-            return {"ok": False, "result": None, "error": f"{type(exc).__name__}: {exc}", "cache_hit": None}
+            return {
+                "ok": False,
+                "result": None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "cache_hit": None,
+                **_thread_gpu_timing_payload(),
+            }
 
     def _ensure_server_started_locked(self) -> int:
         if self._http_server is not None and self._http_port is not None:
@@ -14494,12 +14618,13 @@ class ModelBroker:
                 enforce_train_budget=True,
             )
             if shared is None:
-                return 400, {"ok": False, "error": f"unsupported RPC method {method!r}"}
+                return 400, {"ok": False, "error": f"unsupported RPC method {method!r}", **_thread_gpu_timing_payload()}
             rkind, val, hit = shared
             http_dev = _extract_device_used(http_meta)
             http_dev_extra: dict[str, Any] = {"device": http_dev, "device_used": http_dev} if http_dev else {}
+            http_timing_extra = _thread_gpu_timing_payload()
             if rkind == "json":
-                body: dict[str, Any] = {"ok": True, "result": val, **http_dev_extra}
+                body: dict[str, Any] = {"ok": True, "result": val, **http_timing_extra, **http_dev_extra}
                 if hit is not None:
                     body["cache_hit"] = hit
                 return 200, body
@@ -14509,10 +14634,17 @@ class ModelBroker:
                     "result": {},
                     "arrays_npz_b64": _encode_npz_b64({"predictions": val}),
                     "cache_hit": hit,
+                    **http_timing_extra,
                     **http_dev_extra,
                 }
             if rkind == "pred_batch":
-                body = {"ok": True, "result": {"count": len(val)}, "cache_hit": hit, **http_dev_extra}
+                body = {
+                    "ok": True,
+                    "result": {"count": len(val)},
+                    "cache_hit": hit,
+                    **http_timing_extra,
+                    **http_dev_extra,
+                }
                 if val:
                     body["arrays_npz_b64"] = _encode_npz_b64({f"pred_{i}": p for i, p in enumerate(val)})
                 return 200, body
@@ -14522,6 +14654,7 @@ class ModelBroker:
                         "ok": True,
                         "result": {"forecasts": _json_safe_forecasts(val), "output_kind": "forecasts"},
                         "cache_hit": hit,
+                        **http_timing_extra,
                         **http_dev_extra,
                     }
                 return 200, {
@@ -14529,6 +14662,7 @@ class ModelBroker:
                     "result": {"output_kind": "array"},
                     "arrays_npz_b64": _encode_npz_b64({"predictions": np.asarray(val)}),
                     "cache_hit": hit,
+                    **http_timing_extra,
                     **http_dev_extra,
                 }
             if rkind == "artifact_batch":
@@ -14542,12 +14676,14 @@ class ModelBroker:
                             "forecasts_batch": [_json_safe_forecasts(v) for v in val_list],
                         },
                         "cache_hit": hit,
+                        **http_timing_extra,
                         **http_dev_extra,
                     }
                 body_ab: dict[str, Any] = {
                     "ok": True,
                     "result": {"output_kind": "array", "count": len(val_list)},
                     "cache_hit": hit,
+                    **http_timing_extra,
                     **http_dev_extra,
                 }
                 if val_list:
@@ -14561,16 +14697,17 @@ class ModelBroker:
                 "result": {},
                 "arrays_npz_b64": _encode_npz_b64(val),
                 "cache_hit": True,
+                **http_timing_extra,
                 **http_dev_extra,
             }
         except PermissionError as exc:
-            return 403, {"ok": False, "error": str(exc)}
+            return 403, {"ok": False, "error": str(exc), **_thread_gpu_timing_payload()}
         except (ArtifactError, KeyError, ValueError, zipfile.BadZipFile, EOFError) as exc:
-            return 400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            return 400, {"ok": False, "error": f"{type(exc).__name__}: {exc}", **_thread_gpu_timing_payload()}
         except Exception as exc:
             if cancel is not None and cancel.is_set():
-                return 503, {"ok": False, "error": "session cancelled"}
-            return 500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                return 503, {"ok": False, "error": "session cancelled", **_thread_gpu_timing_payload()}
+            return 500, {"ok": False, "error": f"{type(exc).__name__}: {exc}", **_thread_gpu_timing_payload()}
 
 
 def get_model_broker(

@@ -1509,7 +1509,53 @@ def _execute_judge_tool_call(
     except (Cancelled, SlotCancelled):
         raise
     except Exception as error:
-        return {"ok": False, "error": f"{type(error).__name__}: {error}"[:2000]}
+        err_resp: dict[str, Any] = {"ok": False, "error": f"{type(error).__name__}: {error}"[:2000]}
+        for timing_key in (
+            "warmup_wait_seconds",
+            "gpu_slot_wait_seconds",
+            "warmup_lock_wait_seconds",
+            "gpu_compute_seconds",
+        ):
+            raw_t = getattr(error, timing_key, None)
+            if (
+                isinstance(raw_t, (int, float))
+                and not isinstance(raw_t, bool)
+                and math.isfinite(float(raw_t))
+                and float(raw_t) >= 0.0
+            ):
+                err_resp[timing_key] = float(raw_t)
+        return err_resp
+
+
+def _extract_rpc_warmup_wait_seconds(response: Any, tc_elapsed: float) -> float:
+    """Extract bounded broker GPU/warmup wait seconds from any RPC response (success or error)."""
+
+    if not isinstance(response, dict) or tc_elapsed <= 0.0:
+        return 0.0
+    raw_ww = response.get("warmup_wait_seconds")
+    if (
+        isinstance(raw_ww, (int, float))
+        and not isinstance(raw_ww, bool)
+        and math.isfinite(float(raw_ww))
+        and float(raw_ww) > 0.0
+    ):
+        return min(tc_elapsed, float(raw_ww))
+    comp_sum = 0.0
+    for key in ("gpu_slot_wait_seconds", "warmup_lock_wait_seconds"):
+        val = response.get(key)
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+            and float(val) > 0.0
+        ):
+            comp_sum += float(val)
+    if comp_sum > 0.0:
+        return min(tc_elapsed, comp_sum)
+    nested = response.get("result")
+    if isinstance(nested, dict):
+        return _extract_rpc_warmup_wait_seconds(nested, tc_elapsed)
+    return 0.0
 
 
 class _WallDeadlineExceeded(Exception):
@@ -2015,6 +2061,7 @@ def _await_predictor_reply(
             extra_kwargs["probe_positions"] = session.active_probe_positions
         call_done: float | None = None
         response: dict[str, Any] | None = None
+        call_box: dict[str, Any] | None = None
         wall_timer: threading.Timer | None = None
         wall_event = threading.Event() if session_wall_deadline is not None else None
         yield_cancel: Any = (
@@ -2049,7 +2096,7 @@ def _await_predictor_reply(
                     else:
                         call_wall_event = threading.Event()
                         call_cancel = _CompositeCancel(session.cancel, call_wall_event)
-                        call_box: dict[str, Any] = {}
+                        call_box = {}
 
                         def _run_tool_call(
                             _box: dict[str, Any] = call_box,
@@ -2085,12 +2132,16 @@ def _await_predictor_reply(
                                 call_wall_event.set()
                                 if wall_event is not None:
                                     wall_event.set()
+                                t_call.join(timeout=0.15)
+                                response = call_box.get("response")
                                 raise SlotCancelled("judging was cancelled")
                             rem_w = session_wall_deadline - time.monotonic()
                             if rem_w <= 0.0:
                                 call_wall_event.set()
                                 if wall_event is not None:
                                     wall_event.set()
+                                t_call.join(timeout=0.15)
+                                response = call_box.get("response")
                                 session.wall_deadline_exceeded = True
                                 raise _WallDeadlineExceeded()
                             t_call.join(timeout=min(0.05, rem_w))
@@ -2099,6 +2150,8 @@ def _await_predictor_reply(
                         response = call_box.get("response")
                 finally:
                     call_done = time.monotonic()
+                    if response is None and call_box is not None:
+                        response = call_box.get("response")
                     # Pause wall-clock watchdog while waiting to re-acquire the host judge CPU slot
                     # in yield_slot.__exit__() (strictly bounded by wall_deadline when present).
                     session.limit[0] = (
@@ -2127,16 +2180,9 @@ def _await_predictor_reply(
             tc_end = finished_at if call_done is None else call_done
             tc_elapsed = max(0.0, tc_end - tc_started)
             slot_wait = max(0.0, finished_at - tc_end)
-            rpc_wait_s = 0.0
-            if isinstance(response, dict):
-                raw_ww = response.get("warmup_wait_seconds")
-                if (
-                    isinstance(raw_ww, (int, float))
-                    and not isinstance(raw_ww, bool)
-                    and math.isfinite(float(raw_ww))
-                    and float(raw_ww) > 0.0
-                ):
-                    rpc_wait_s = min(tc_elapsed, float(raw_ww))
+            if response is None and call_box is not None:
+                response = call_box.get("response")
+            rpc_wait_s = _extract_rpc_warmup_wait_seconds(response, tc_elapsed)
             active_tool_elapsed = max(0.0, tc_elapsed - rpc_wait_s)
             session.rpc_wall_seconds = float(getattr(session, "rpc_wall_seconds", 0.0) or 0.0) + tc_elapsed
             session.model_tool_seconds = (

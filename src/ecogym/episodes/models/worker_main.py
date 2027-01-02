@@ -2352,6 +2352,159 @@ def _reduce_chronos_array(
     return out
 
 
+class _ChronosMultivarUnsupportedError(Exception):
+    """Internal signal when a Chronos pipeline returns univariate outputs for a multivariate target."""
+
+
+def _reduce_chronos_multivar_array(
+    src: Any,
+    n_items: int,
+    n_targets_g: int,
+    pred_len: int,
+    *,
+    q_axis: int | None,
+    reduce_mode: str,
+) -> np.ndarray:
+    """Strictly extract ``(n_items, n_targets_g, pred_len)`` from multivariate Chronos-2/3 outputs."""
+
+    def _agg(arr_in: np.ndarray, axis: int) -> np.ndarray:
+        if reduce_mode == "mean":
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                return np.nanmean(arr_in, axis=axis)
+        return np.take(arr_in, arr_in.shape[axis] // 2, axis=axis)
+
+    out = np.full((n_items, n_targets_g, pred_len), np.nan, dtype=np.float64)
+    if isinstance(src, (list, tuple)):
+        if len(src) < n_items:
+            raise _ChronosMultivarUnsupportedError(f"multivariate list len {len(src)} < {n_items}")
+        for i in range(n_items):
+            item = src[i]
+            arr = item.detach().float().cpu().numpy() if hasattr(item, "detach") else np.asarray(item, dtype=np.float64)
+            if arr.ndim == 3:
+                if arr.shape[0] != n_targets_g:
+                    raise _ChronosMultivarUnsupportedError(
+                        f"multivariate target axis {arr.shape[0]} != expected {n_targets_g}"
+                    )
+                a, b = arr.shape[1], arr.shape[2]
+                if a == pred_len and b != pred_len:
+                    mat = _agg(arr, axis=2)
+                elif b == pred_len and a != pred_len:
+                    mat = _agg(arr, axis=1)
+                elif q_axis == -1:
+                    mat = _agg(arr, axis=2)
+                else:
+                    mat = _agg(arr, axis=1)
+            elif arr.ndim == 2:
+                if arr.shape[0] != n_targets_g or arr.shape[1] < pred_len:
+                    raise _ChronosMultivarUnsupportedError(
+                        f"unexpected 2D multivariate shape {arr.shape}, expected ({n_targets_g}, >={pred_len})"
+                    )
+                mat = arr[:, :pred_len]
+            else:
+                raise _ChronosMultivarUnsupportedError(f"unexpected multivariate item ndim {arr.ndim}")
+            out[i, :, : min(pred_len, mat.shape[1])] = mat[:, :pred_len]
+        return out
+
+    arr = src.detach().float().cpu().numpy() if hasattr(src, "detach") else np.asarray(src, dtype=np.float64)
+    if arr.ndim == 4:
+        if arr.shape[0] < n_items or arr.shape[1] != n_targets_g:
+            raise _ChronosMultivarUnsupportedError(
+                f"unexpected 4D multivariate shape {arr.shape}, expected ({n_items}, {n_targets_g}, ...)"
+            )
+        a, b = arr.shape[2], arr.shape[3]
+        if a == pred_len and b != pred_len:
+            mat = _agg(arr[:n_items], axis=3)
+        elif b == pred_len and a != pred_len:
+            mat = _agg(arr[:n_items], axis=2)
+        elif q_axis == -1:
+            mat = _agg(arr[:n_items], axis=3)
+        else:
+            mat = _agg(arr[:n_items], axis=2)
+        out[:, :, : min(pred_len, mat.shape[2])] = mat[:, :, :pred_len]
+        return out
+    if arr.ndim == 3 and reduce_mode == "center":
+        if arr.shape[0] < n_items or arr.shape[1] != n_targets_g or arr.shape[2] < pred_len:
+            raise _ChronosMultivarUnsupportedError(
+                f"unexpected 3D multivariate mean shape {arr.shape}, expected ({n_items}, {n_targets_g}, >={pred_len})"
+            )
+        out[:, :, :pred_len] = arr[:n_items, :, :pred_len]
+        return out
+    raise _ChronosMultivarUnsupportedError(f"unexpected multivariate output shape {arr.shape}")
+
+
+def _extract_chronos_multivar_point(
+    quantiles: Any,
+    mean: Any,
+    n_items: int,
+    n_targets_g: int,
+    pred_len: int,
+    *,
+    quantile_axis: int | None = None,
+) -> np.ndarray:
+    """Extract RMSE-optimal ``(n_items, n_targets_g, pred_len)`` forecast from multivariate Chronos-2/3."""
+
+    if quantiles is not None:
+        q_out = _reduce_chronos_multivar_array(
+            quantiles, n_items, n_targets_g, pred_len, q_axis=quantile_axis, reduce_mode="mean"
+        )
+        if np.any(np.isfinite(q_out)) or mean is None:
+            return q_out
+    if mean is not None:
+        return _reduce_chronos_multivar_array(
+            mean, n_items, n_targets_g, pred_len, q_axis=None, reduce_mode="center"
+        )
+    raise _ChronosMultivarUnsupportedError("multivariate Chronos output contained neither quantiles nor mean")
+
+
+def _canonicalize_chronos_univar_item(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonicalize covariate dict keys across univariate targets for cross-target batch packing.
+
+    Preserves ``clk_*`` keys verbatim, maps paired known-future covariates to ``kf_0, kf_1, ...``,
+    and maps past-only covariates to ``po_0, po_1, ...``. Masked future columns are already absent
+    from ``future_covariates`` and stay strictly isolated in ``past_covariates`` only.
+    """
+
+    p_cov = entry.get("past_covariates")
+    f_cov = entry.get("future_covariates")
+    if not isinstance(p_cov, Mapping) or not p_cov:
+        return dict(entry)
+    f_map = f_cov if isinstance(f_cov, Mapping) else {}
+    new_p: dict[str, np.ndarray] = {}
+    new_f: dict[str, np.ndarray] = {}
+    clk_keys = sorted(k for k in p_cov if str(k).startswith("clk_"))
+    kf_keys = sorted(k for k in f_map if not str(k).startswith("clk_") and k in p_cov)
+    po_keys = sorted(k for k in p_cov if not str(k).startswith("clk_") and k not in f_map)
+    for k in clk_keys:
+        new_p[k] = p_cov[k]
+        if k in f_map:
+            new_f[k] = f_map[k]
+    for idx, k in enumerate(kf_keys):
+        ck = f"kf_{idx}"
+        new_p[ck] = p_cov[k]
+        new_f[ck] = f_map[k]
+    for idx, k in enumerate(po_keys):
+        new_p[f"po_{idx}"] = p_cov[k]
+    out: dict[str, Any] = {"target": entry["target"]}
+    if new_p:
+        out["past_covariates"] = new_p
+    if new_f:
+        out["future_covariates"] = new_f
+    return out
+
+
+def _group_targets_by_mask(
+    target_masks: Sequence[tuple[set[int], set[int], set[int]]],
+) -> list[list[int]]:
+    """Partition target indices into ordered groups sharing the exact same causal channel masks."""
+
+    groups_map: dict[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]], list[int]] = {}
+    for ti, (mp, mf, mfp) in enumerate(target_masks):
+        key = (tuple(sorted(mp)), tuple(sorted(mf)), tuple(sorted(mfp)))
+        groups_map.setdefault(key, []).append(ti)
+    return list(groups_map.values())
+
+
 def _extract_chronos_point(
     quantiles: Any,
     mean: Any,
@@ -3300,7 +3453,7 @@ def _run_tsfm_batch(
             if cur_dtype == "float16" and not math.isfinite(float(max_diff_out)):
                 need_fp32_fallback = True
             else:
-                fc_mat_out = np.vstack(_run_batched_with_oom_backoff(items_arg, runner, safe_bs_out))
+                fc_mat_out = np.stack(_run_batched_with_oom_backoff(items_arg, runner, safe_bs_out), axis=0)
                 if cur_dtype == "float16" and fc_mat_out.size > 0 and not np.all(np.isfinite(fc_mat_out)):
                     need_fp32_fallback = True
         except (RuntimeError, ValueError) as exc:
@@ -3319,7 +3472,7 @@ def _run_tsfm_batch(
             guard_info["dtype_used"] = _MODEL_DTYPE_USED.get(cache_key, "float32")
             runner_fp32 = make_runner(cur_pipe)
             safe_bs_out, max_diff_out = _enforce_cross_batch_independence(items_arg, runner_fp32, req_bs_arg)
-            fc_mat_out = np.vstack(_run_batched_with_oom_backoff(items_arg, runner_fp32, safe_bs_out))
+            fc_mat_out = np.stack(_run_batched_with_oom_backoff(items_arg, runner_fp32, safe_bs_out), axis=0)
 
         assert fc_mat_out is not None
         return cur_pipe, fc_mat_out, safe_bs_out, max_diff_out
@@ -3333,31 +3486,35 @@ def _run_tsfm_batch(
         guard_info["covariates_supported"] = False
         if future_covariates is not None or covariates is not None:
             guard_info["covariates_ignored"] = True
+        items_bolt_all: list[np.ndarray] = []
+        bolt_coords: list[tuple[int, int]] = []
+        bolt_fallbacks = np.empty((n_targets, n_items), dtype=np.float64)
         for ti in range(n_targets):
             y_win = windows[:, :, ti]
             fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
-            items_bolt: list[np.ndarray] = []
-            fallback = np.empty(n_items, dtype=np.float64)
             for i in range(n_items):
                 y_i = y_win[i, seq_len - vlen_list[i] :] if vlen_list is not None else y_win[i]
                 med_i = _per_window_causal_fallback(y_i, fit_m)
                 imp_i = _causal_impute_1d(y_i, med_i)
-                items_bolt.append(imp_i.astype(np.float32))
-                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+                items_bolt_all.append(imp_i.astype(np.float32))
+                bolt_coords.append((ti, i))
+                bolt_fallbacks[ti, i] = float(imp_i[-1]) if imp_i.size else med_i
 
-            def _make_bolt_runner(p_obj: Any) -> Callable[[Sequence[Any], int], np.ndarray]:
-                def _run_chunk_bolt(chunk_arrs: Sequence[Any], bs: int) -> np.ndarray:
-                    return _call_chronos_bolt_chunk(p_obj, chunk_arrs, max_h, bs)
+        def _make_bolt_runner(p_obj: Any) -> Callable[[Sequence[Any], int], np.ndarray]:
+            def _run_chunk_bolt(chunk_arrs: Sequence[Any], bs: int) -> np.ndarray:
+                return _call_chronos_bolt_chunk(p_obj, chunk_arrs, max_h, bs)
 
-                return _run_chunk_bolt
+            return _run_chunk_bolt
 
-            pipe, fc_mat, safe_bs, max_diff = _run_chronos_items_with_fp16_guard(
-                repo_id, pipe, items_bolt, batch_size, _make_bolt_runner
-            )
-            _update_guard_info(safe_bs, max_diff, first=(ti == 0))
+        pipe, fc_mat_all, safe_bs, max_diff = _run_chronos_items_with_fp16_guard(
+            repo_id, pipe, items_bolt_all, batch_size, _make_bolt_runner
+        )
+        _update_guard_info(safe_bs, max_diff, first=True)
+        for row_idx, (ti, i) in enumerate(bolt_coords):
+            fb_val = float(bolt_fallbacks[ti, i])
             for hi, h in enumerate(horizons):
-                col = fc_mat[:, h - 1]
-                out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+                v = float(fc_mat_all[row_idx, h - 1])
+                out_preds[i, ti, hi] = v if math.isfinite(v) else fb_val
         guard_info["point_extract_mode"] = f"quantile_grid_mean_{len(_CHRONOS_QUANTILE_GRID)}"
         _apply_tsfm_nonneg_zero_guard(out_preds, windows, spec, targets, fit_lo=fit_lo, fit_min=fit_min)
         return out_preds, guard_info
@@ -3380,26 +3537,43 @@ def _run_tsfm_batch(
             if (future_covariates is not None and future_covariates.ndim == 3)
             else 0
         )
+        n_past_ext_c = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
+        per_item_cov_sel = bool(use_cov and vlen_list is not None and selected_cov_indices is None)
 
+        c_target_masks: list[tuple[set[int], set[int], set[int]]] = []
+        c_target_cov_lists: list[list[int]] = []
+        c_y_seqs: list[list[np.ndarray]] = []
+        c_fallbacks: list[np.ndarray] = []
         for ti in range(n_targets):
             t_name = str(targets[ti]) if ti < len(targets) else f"target_{ti}"
-            y_win = windows[:, :, ti]
             fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
-            fallback = np.empty(n_items, dtype=np.float64)
-            masked_past_c: set[int] = set()
-            masked_fut_c: set[int] = set()
-            masked_fut_pol_c: set[int] = set()
+            y_seqs_t: list[np.ndarray] = []
+            fb_t = np.empty(n_items, dtype=np.float64)
+            for i in range(n_items):
+                start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
+                y_i = windows[i, start_i:, ti]
+                med_i = _per_window_causal_fallback(y_i, fit_m)
+                imp_i = _causal_impute_1d(y_i, med_i)
+                fb_t[i] = float(imp_i[-1]) if imp_i.size else med_i
+                y_seq = y_i.astype(np.float32, copy=True)
+                if not np.any(np.isfinite(y_seq)):
+                    y_seq[:] = float(med_i)
+                y_seqs_t.append(y_seq)
+            c_y_seqs.append(y_seqs_t)
+            c_fallbacks.append(fb_t)
             if use_cov and tsfm_pol_ctx is not None:
-                masked_past_c, masked_fut_c, masked_fut_pol_c = _tsfm_channel_masks_for_target(
+                masks_c = _tsfm_channel_masks_for_target(
                     t_name,
                     n_cols=n_cols,
                     n_fut_ch=n_fut_ch_c,
                     f2p_map=f2p_map,
                     policy_ctx=tsfm_pol_ctx,
                 )
-            per_item_cov_sel = bool(use_cov and vlen_list is not None and selected_cov_indices is None)
-            shared_target_cov_cols = (
-                [
+            else:
+                masks_c = (set(), set(), set())
+            c_target_masks.append(masks_c)
+            if use_cov and not per_item_cov_sel:
+                cov_c = [
                     ci
                     for ci in _resolve_target_cov_indices(
                         ti,
@@ -3410,227 +3584,373 @@ def _run_tsfm_batch(
                         max_covariates=max_covariates,
                         n_targets=n_targets,
                     )
-                    if ci not in masked_past_c
+                    if ci not in masks_c[0]
                 ]
-                if (use_cov and not per_item_cov_sel)
-                else []
-            )
-            if use_cov and not per_item_cov_sel:
+                c_target_cov_lists.append(cov_c)
                 guard_info["covariates_selected"] = max(
-                    int(guard_info.get("covariates_selected", 0)), len(shared_target_cov_cols)
+                    int(guard_info.get("covariates_selected", 0)), len(cov_c)
                 )
+            else:
+                c_target_cov_lists.append([])
 
-            paired_past_set = (
-                {
-                    p_idx
-                    for ci, p_idx in enumerate(f2p_map)
-                    if ci not in masked_fut_c and 0 <= p_idx < n_cols and p_idx != ti and p_idx not in masked_past_c
-                }
-                if (use_cov and f2p_map is not None)
-                else set()
-            )
-            items: list[dict[str, Any]] = []
-            for i in range(n_items):
-                start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
-                win_i = windows[i, start_i:, :]
-                len_i = int(win_i.shape[0])
-                y_i = win_i[:, ti]
-                med_i = _per_window_causal_fallback(y_i, fit_m)
-                imp_i = _causal_impute_1d(y_i, med_i)
-                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
-                y_seq = y_i.astype(np.float32, copy=True)
-                if not np.any(np.isfinite(y_seq)):
-                    y_seq[:] = float(med_i)
-                if not use_cov:
-                    items.append({"target": y_seq})
-                else:
-                    if per_item_cov_sel:
-                        target_cov_cols = [
-                            ci
-                            for ci in _resolve_target_cov_indices(
-                                ti,
-                                n_cols,
-                                win_i[None, :, :],
-                                live_exog_mask=live_exog_mask,
-                                selected_cov_indices=None,
-                                max_covariates=max_covariates,
-                                n_targets=n_targets,
-                            )
-                            if ci not in masked_past_c
-                        ]
-                        guard_info["covariates_selected"] = max(
-                            int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
-                        )
-                    else:
-                        target_cov_cols = shared_target_cov_cols
-                    past_cov: dict[str, np.ndarray] = {}
-                    for ci in target_cov_cols:
-                        col_vals = win_i[:, ci]
-                        is_paired = ci in paired_past_set
-                        if not is_paired and live_exog_mask is None and selected_cov_indices is None:
-                            fin_c = col_vals[np.isfinite(col_vals)]
-                            if fin_c.size < max(2, int(0.05 * len_i)) or float(np.std(fin_c)) <= 1e-8:
-                                continue
-                        # Avoid tight fit-quantile Winsor cliffs between past_cov and unclipped fut_cov.
-                        c_lo = (
-                            None
-                            if is_paired
-                            else (float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None)
-                        )
-                        c_hi = (
-                            None
-                            if is_paired
-                            else (float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None)
-                        )
-                        past_cov[f"col_{ci}"] = _clean_exog_window_col(col_vals, lo=c_lo, hi=c_hi)
-                    n_past_ext = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
-                    if covariates is not None and covariates.ndim == 3:
-                        for ci in range(n_past_ext):
-                            if ci in masked_fut_pol_c:
-                                continue
-                            past_cov[f"ext_{ci}"] = covariates[i, start_i:, ci].astype(np.float32, copy=False)
-                    fut_cov: dict[str, np.ndarray] = {}
-                    if past_clock is not None and fut_clock is not None:
-                        for ki in range(past_clock.shape[2]):
-                            past_cov[f"clk_{ki}"] = past_clock[i, start_i:, ki].astype(np.float32, copy=False)
-                            fut_cov[f"clk_{ki}"] = fut_clock[i, :, ki].astype(np.float32, copy=False)
-                    if future_covariates is not None and future_covariates.ndim == 3:
-                        for ci in range(future_covariates.shape[2]):
-                            if ci in masked_fut_c:
-                                continue
-                            f_raw = future_covariates[i, :, ci]
-                            has_fut = bool(np.any(np.isfinite(f_raw)))
-                            p_idx = f2p_map[ci] if f2p_map is not None else -1
-                            if 0 <= p_idx < n_cols and p_idx != ti and p_idx not in masked_past_c:
-                                key_p = f"col_{p_idx}"
-                                p_raw = win_i[:, p_idx]
-                                has_fit = bool(
-                                    fit_min is not None
-                                    and p_idx < fit_min.size
-                                    and math.isfinite(float(fit_min[p_idx]))
-                                )
-                                has_past = bool(np.any(np.isfinite(p_raw)))
-                                if not has_fit and not has_past and not has_fut:
-                                    # Strictly per-origin skip: 100%-NaN in fit, causal past, and future.
-                                    past_cov.pop(key_p, None)
-                                    continue
-                                if (
-                                    has_fit
-                                    and fit_medians is not None
-                                    and p_idx < fit_medians.size
-                                    and math.isfinite(float(fit_medians[p_idx]))
-                                ):
-                                    c_med = float(fit_medians[p_idx])
-                                elif has_past:
-                                    c_med = _per_window_causal_fallback(p_raw, None)
-                                else:
-                                    fin_f = f_raw[np.isfinite(f_raw)]
-                                    c_med = float(fin_f[0]) if fin_f.size else 0.0
-                                # Strictly causal imputation on paired past + forward-fill future NaNs from last_past.
-                                p_imp = _causal_impute_1d(p_raw, c_med)
-                                last_past = float(p_imp[-1]) if p_imp.size else c_med
-                                f_imp = _causal_impute_1d(f_raw, last_past)
-                                past_cov[key_p] = p_imp.astype(np.float32, copy=False)
-                                if key_p not in fut_cov:
-                                    fut_cov[key_p] = f_imp.astype(np.float32, copy=False)
-                                else:
-                                    key_dup = f"fcol_{p_idx}_{ci}"
-                                    past_cov[key_dup] = past_cov[key_p]
-                                    fut_cov[key_dup] = f_imp.astype(np.float32, copy=False)
-                            elif ci < n_past_ext and ci not in masked_fut_pol_c:
-                                p_ext = covariates[i, start_i:, ci]
-                                has_p_ext = bool(np.any(np.isfinite(p_ext)))
-                                if not has_p_ext and not has_fut:
-                                    past_cov.pop(f"ext_{ci}", None)
-                                    continue
-                                ext_fb = (
-                                    _per_window_causal_fallback(p_ext, None)
-                                    if has_p_ext
-                                    else float(f_raw[np.isfinite(f_raw)][0])
-                                )
-                                p_ext_imp = _causal_impute_1d(p_ext, ext_fb)
-                                f_ext_imp = _causal_impute_1d(
-                                    f_raw, float(p_ext_imp[-1]) if p_ext_imp.size else ext_fb
-                                )
-                                past_cov[f"ext_{ci}"] = p_ext_imp.astype(np.float32, copy=False)
-                                fut_cov[f"ext_{ci}"] = f_ext_imp.astype(np.float32, copy=False)
-                            else:
-                                if not has_fut:
-                                    continue
-                                # Chronos-2/3 requires set(future_covariates) <= set(past_covariates).
-                                key_f = f"fext_{ci}"
-                                fin_f = f_raw[np.isfinite(f_raw)]
-                                f_imp = _causal_impute_1d(f_raw, float(fin_f[0]) if fin_f.size else 0.0)
-                                past_cov[key_f] = np.full(len_i, np.nan, dtype=np.float32)
-                                fut_cov[key_f] = f_imp.astype(np.float32, copy=False)
-                    item_dict: dict[str, Any] = {"target": y_seq}
-                    if past_cov:
-                        item_dict["past_covariates"] = past_cov
-                    if fut_cov:
-                        item_dict["future_covariates"] = fut_cov
-                    items.append(item_dict)
+        def _make_chronos_runner(
+            p_obj: Any, *, n_targets_g: int = 1
+        ) -> Callable[[Sequence[Any], int], np.ndarray]:
+            q_levels = list(_CHRONOS_QUANTILE_GRID)
 
-            def _make_chronos_runner(p_obj: Any) -> Callable[[Sequence[Any], int], np.ndarray]:
-                q_levels = list(_CHRONOS_QUANTILE_GRID)
-
-                def _run_chunk(chunk: Sequence[Any], bs: int) -> np.ndarray:
-                    if hasattr(p_obj, "predict_quantiles"):
-                        extra_kw = _disable_cross_learning_kwargs(p_obj, p_obj.predict_quantiles)
+            def _run_chunk(chunk: Sequence[Any], bs: int) -> np.ndarray:
+                if hasattr(p_obj, "predict_quantiles"):
+                    extra_kw = _disable_cross_learning_kwargs(p_obj, p_obj.predict_quantiles)
+                    try:
+                        q, m = p_obj.predict_quantiles(
+                            inputs=list(chunk), prediction_length=max_h, quantile_levels=q_levels,
+                            batch_size=bs, **extra_kw,
+                        )
+                    except TypeError:
                         try:
                             q, m = p_obj.predict_quantiles(
-                                inputs=list(chunk), prediction_length=max_h, quantile_levels=q_levels,
-                                batch_size=bs, **extra_kw,
+                                list(chunk), prediction_length=max_h, quantile_levels=q_levels, **extra_kw,
                             )
                         except TypeError:
-                            try:
-                                q, m = p_obj.predict_quantiles(
-                                    list(chunk), prediction_length=max_h, quantile_levels=q_levels, **extra_kw,
+                            q, m = p_obj.predict_quantiles(
+                                list(chunk), prediction_length=max_h, quantile_levels=q_levels
+                            )
+                    if n_targets_g > 1:
+                        return _extract_chronos_multivar_point(
+                            q, m, len(chunk), n_targets_g, max_h, quantile_axis=-1
+                        )
+                    return _extract_chronos_point(q, m, len(chunk), max_h, quantile_axis=-1)
+                extra_kw = _disable_cross_learning_kwargs(p_obj, p_obj.predict)
+                try:
+                    fc = p_obj.predict(list(chunk), prediction_length=max_h, **extra_kw)
+                except TypeError:
+                    fc = p_obj.predict(list(chunk), prediction_length=max_h)
+                if n_targets_g > 1:
+                    return _extract_chronos_multivar_point(
+                        fc, None, len(chunk), n_targets_g, max_h, quantile_axis=-2
+                    )
+                return _extract_chronos_point(fc, None, len(chunk), max_h, quantile_axis=-2)
+
+            return _run_chunk
+
+        def _chronos_item_sig(entry: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+            p_cov = entry.get("past_covariates")
+            f_cov = entry.get("future_covariates")
+            p_keys = tuple(sorted(p_cov.keys())) if isinstance(p_cov, Mapping) and p_cov else ()
+            f_keys = tuple(sorted(f_cov.keys())) if isinstance(f_cov, Mapping) and f_cov else ()
+            return (p_keys, f_keys)
+
+        def _build_chronos_cov_dicts(
+            i: int,
+            *,
+            target_set: set[int],
+            target_cov_cols: Sequence[int],
+            paired_past_set: set[int],
+            masked_past_c: set[int],
+            masked_fut_c: set[int],
+            masked_fut_pol_c: set[int],
+        ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+            start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
+            win_i = windows[i, start_i:, :]
+            len_i = int(win_i.shape[0])
+            past_cov: dict[str, np.ndarray] = {}
+            for ci in target_cov_cols:
+                if ci in target_set:
+                    continue
+                col_vals = win_i[:, ci]
+                is_paired = ci in paired_past_set
+                if not is_paired and live_exog_mask is None and selected_cov_indices is None:
+                    fin_c = col_vals[np.isfinite(col_vals)]
+                    if fin_c.size < max(2, int(0.05 * len_i)) or float(np.std(fin_c)) <= 1e-8:
+                        continue
+                c_lo = (
+                    None
+                    if is_paired
+                    else (float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None)
+                )
+                c_hi = (
+                    None
+                    if is_paired
+                    else (float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None)
+                )
+                past_cov[f"col_{ci}"] = _clean_exog_window_col(col_vals, lo=c_lo, hi=c_hi)
+            if covariates is not None and covariates.ndim == 3:
+                for ci in range(n_past_ext_c):
+                    if ci in masked_fut_pol_c:
+                        continue
+                    past_cov[f"ext_{ci}"] = covariates[i, start_i:, ci].astype(np.float32, copy=False)
+            fut_cov: dict[str, np.ndarray] = {}
+            if past_clock is not None and fut_clock is not None:
+                for ki in range(past_clock.shape[2]):
+                    past_cov[f"clk_{ki}"] = past_clock[i, start_i:, ki].astype(np.float32, copy=False)
+                    fut_cov[f"clk_{ki}"] = fut_clock[i, :, ki].astype(np.float32, copy=False)
+            if future_covariates is not None and future_covariates.ndim == 3:
+                for ci in range(future_covariates.shape[2]):
+                    if ci in masked_fut_c:
+                        continue
+                    f_raw = future_covariates[i, :, ci]
+                    has_fut = bool(np.any(np.isfinite(f_raw)))
+                    p_idx = f2p_map[ci] if f2p_map is not None else -1
+                    if 0 <= p_idx < n_cols and p_idx not in target_set and p_idx not in masked_past_c:
+                        key_p = f"col_{p_idx}"
+                        p_raw = win_i[:, p_idx]
+                        has_fit = bool(
+                            fit_min is not None
+                            and p_idx < fit_min.size
+                            and math.isfinite(float(fit_min[p_idx]))
+                        )
+                        has_past = bool(np.any(np.isfinite(p_raw)))
+                        if not has_fit and not has_past and not has_fut:
+                            past_cov.pop(key_p, None)
+                            continue
+                        if (
+                            has_fit
+                            and fit_medians is not None
+                            and p_idx < fit_medians.size
+                            and math.isfinite(float(fit_medians[p_idx]))
+                        ):
+                            c_med = float(fit_medians[p_idx])
+                        elif has_past:
+                            c_med = _per_window_causal_fallback(p_raw, None)
+                        else:
+                            fin_f = f_raw[np.isfinite(f_raw)]
+                            c_med = float(fin_f[0]) if fin_f.size else 0.0
+                        p_imp = _causal_impute_1d(p_raw, c_med)
+                        last_past = float(p_imp[-1]) if p_imp.size else c_med
+                        f_imp = _causal_impute_1d(f_raw, last_past)
+                        past_cov[key_p] = p_imp.astype(np.float32, copy=False)
+                        if key_p not in fut_cov:
+                            fut_cov[key_p] = f_imp.astype(np.float32, copy=False)
+                        else:
+                            key_dup = f"fcol_{p_idx}_{ci}"
+                            past_cov[key_dup] = past_cov[key_p]
+                            fut_cov[key_dup] = f_imp.astype(np.float32, copy=False)
+                    elif ci < n_past_ext_c and ci not in masked_fut_pol_c:
+                        p_ext = covariates[i, start_i:, ci]
+                        has_p_ext = bool(np.any(np.isfinite(p_ext)))
+                        if not has_p_ext and not has_fut:
+                            past_cov.pop(f"ext_{ci}", None)
+                            continue
+                        ext_fb = (
+                            _per_window_causal_fallback(p_ext, None)
+                            if has_p_ext
+                            else float(f_raw[np.isfinite(f_raw)][0])
+                        )
+                        p_ext_imp = _causal_impute_1d(p_ext, ext_fb)
+                        f_ext_imp = _causal_impute_1d(
+                            f_raw, float(p_ext_imp[-1]) if p_ext_imp.size else ext_fb
+                        )
+                        past_cov[f"ext_{ci}"] = p_ext_imp.astype(np.float32, copy=False)
+                        fut_cov[f"ext_{ci}"] = f_ext_imp.astype(np.float32, copy=False)
+                    else:
+                        if not has_fut:
+                            continue
+                        key_f = f"fext_{ci}"
+                        fin_f = f_raw[np.isfinite(f_raw)]
+                        f_imp = _causal_impute_1d(f_raw, float(fin_f[0]) if fin_f.size else 0.0)
+                        past_cov[key_f] = np.full(len_i, np.nan, dtype=np.float32)
+                        fut_cov[key_f] = f_imp.astype(np.float32, copy=False)
+            return past_cov, fut_cov
+
+        req_bs = max(4, batch_size // 2) if use_cov else batch_size
+        c_mask_groups = _group_targets_by_mask(c_target_masks)
+        guard_info["chronos_target_mask_groups"] = len(c_mask_groups)
+        want_joint_c = bool(params.get("joint_multivar", True)) and not per_item_cov_sel
+        joint_groups_succeeded_c = 0
+        univar_targets_c: list[int] = []
+        guard_updated_c = False
+
+        for grp_targets in c_mask_groups:
+            if len(grp_targets) >= 2 and want_joint_c:
+                grp_set = set(grp_targets)
+                n_tg = len(grp_targets)
+                masked_past_g, masked_fut_g, masked_fut_pol_g = c_target_masks[grp_targets[0]]
+                paired_past_g = (
+                    {
+                        p_idx
+                        for ci, p_idx in enumerate(f2p_map)
+                        if (
+                            ci not in masked_fut_g
+                            and 0 <= p_idx < n_cols
+                            and p_idx not in grp_set
+                            and p_idx not in masked_past_g
+                        )
+                    }
+                    if (use_cov and f2p_map is not None)
+                    else set()
+                )
+                joint_cov_cols: list[int] = []
+                if use_cov:
+                    seen_jc: set[int] = set()
+                    for ti_g in grp_targets:
+                        for ci in c_target_cov_lists[ti_g]:
+                            if ci in grp_set or ci in masked_past_g or ci in seen_jc:
+                                continue
+                            seen_jc.add(ci)
+                            joint_cov_cols.append(ci)
+                    if max_covariates > 0 and len(joint_cov_cols) > max_covariates:
+                        joint_cov_cols = joint_cov_cols[:max_covariates]
+
+                joint_items_c: list[dict[str, Any]] = []
+                for i in range(n_items):
+                    tgt_stack = np.ascontiguousarray(
+                        np.vstack([c_y_seqs[ti_g][i] for ti_g in grp_targets]), dtype=np.float32
+                    )
+                    if not use_cov:
+                        joint_items_c.append({"target": tgt_stack})
+                    else:
+                        p_cov_j, f_cov_j = _build_chronos_cov_dicts(
+                            i,
+                            target_set=grp_set,
+                            target_cov_cols=joint_cov_cols,
+                            paired_past_set=paired_past_g,
+                            masked_past_c=masked_past_g,
+                            masked_fut_c=masked_fut_g,
+                            masked_fut_pol_c=masked_fut_pol_g,
+                        )
+                        it_j: dict[str, Any] = {"target": tgt_stack}
+                        if p_cov_j:
+                            it_j["past_covariates"] = p_cov_j
+                        if f_cov_j:
+                            it_j["future_covariates"] = f_cov_j
+                        joint_items_c.append(it_j)
+
+                prev_guard_bs = guard_info.get("batch_size_used")
+                prev_guard_diff = guard_info.get("cross_batch_max_diff")
+                prev_guard_nf = guard_info.get("cross_batch_nonfinite")
+                try:
+                    sig_groups_jc: dict[tuple[tuple[str, ...], tuple[str, ...]], list[int]] = {}
+                    for i_idx, it_jc in enumerate(joint_items_c):
+                        sig_groups_jc.setdefault(_chronos_item_sig(it_jc), []).append(i_idx)
+                    fc_joint_c = np.full((n_items, n_tg, max_h), np.nan, dtype=np.float64)
+                    any_multi_jc = any(len(g) >= 2 for g in sig_groups_jc.values())
+                    for grp_idxs in sig_groups_jc.values():
+                        grp_items_jc = [joint_items_c[idx_g] for idx_g in grp_idxs]
+                        pipe, fc_grp_jc, safe_bs_jc, max_diff_jc = _run_chronos_items_with_fp16_guard(
+                            repo_id,
+                            pipe,
+                            grp_items_jc,
+                            req_bs,
+                            lambda p_obj, _ntg=n_tg: _make_chronos_runner(p_obj, n_targets_g=_ntg),
+                        )
+                        if len(grp_items_jc) >= 2 or not any_multi_jc:
+                            _update_guard_info(safe_bs_jc, max_diff_jc, first=(not guard_updated_c))
+                            guard_updated_c = True
+                        fc_joint_c[grp_idxs] = fc_grp_jc
+                    if len(sig_groups_jc) > 1:
+                        guard_info["covariate_key_groups"] = max(
+                            int(guard_info.get("covariate_key_groups", 1)), len(sig_groups_jc)
+                        )
+                    for local_ti, ti_g in enumerate(grp_targets):
+                        fb_g = c_fallbacks[ti_g]
+                        for hi, h in enumerate(horizons):
+                            col = fc_joint_c[:, local_ti, h - 1]
+                            out_preds[:, ti_g, hi] = np.where(np.isfinite(col), col, fb_g)
+                    joint_groups_succeeded_c += 1
+                except Exception as exc:
+                    guard_info["chronos_joint_fallback_reason"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    guard_info["batch_size_used"] = prev_guard_bs
+                    guard_info["cross_batch_max_diff"] = prev_guard_diff
+                    if prev_guard_nf is None:
+                        guard_info.pop("cross_batch_nonfinite", None)
+                    else:
+                        guard_info["cross_batch_nonfinite"] = prev_guard_nf
+                    univar_targets_c.extend(grp_targets)
+            else:
+                univar_targets_c.extend(grp_targets)
+
+        if univar_targets_c:
+            pack_across_targets = len(univar_targets_c) >= 2
+            packed_entries_c: list[dict[str, Any]] = []
+            packed_coords_c: list[tuple[int, int]] = []
+            for ti in univar_targets_c:
+                masked_past_c, masked_fut_c, masked_fut_pol_c = c_target_masks[ti]
+                shared_target_cov_cols = c_target_cov_lists[ti]
+                paired_past_set = (
+                    {
+                        p_idx
+                        for ci, p_idx in enumerate(f2p_map)
+                        if ci not in masked_fut_c and 0 <= p_idx < n_cols and p_idx != ti and p_idx not in masked_past_c
+                    }
+                    if (use_cov and f2p_map is not None)
+                    else set()
+                )
+                for i in range(n_items):
+                    y_seq = c_y_seqs[ti][i]
+                    if not use_cov:
+                        item_dict: dict[str, Any] = {"target": y_seq}
+                    else:
+                        if per_item_cov_sel:
+                            start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
+                            win_i = windows[i, start_i:, :]
+                            target_cov_cols = [
+                                ci
+                                for ci in _resolve_target_cov_indices(
+                                    ti,
+                                    n_cols,
+                                    win_i[None, :, :],
+                                    live_exog_mask=live_exog_mask,
+                                    selected_cov_indices=None,
+                                    max_covariates=max_covariates,
+                                    n_targets=n_targets,
                                 )
-                            except TypeError:
-                                q, m = p_obj.predict_quantiles(
-                                    list(chunk), prediction_length=max_h, quantile_levels=q_levels
-                                )
-                        return _extract_chronos_point(q, m, len(chunk), max_h, quantile_axis=-1)
-                    extra_kw = _disable_cross_learning_kwargs(p_obj, p_obj.predict)
-                    try:
-                        fc = p_obj.predict(list(chunk), prediction_length=max_h, **extra_kw)
-                    except TypeError:
-                        fc = p_obj.predict(list(chunk), prediction_length=max_h)
-                    return _extract_chronos_point(fc, None, len(chunk), max_h, quantile_axis=-2)
+                                if ci not in masked_past_c
+                            ]
+                            guard_info["covariates_selected"] = max(
+                                int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
+                            )
+                        else:
+                            target_cov_cols = shared_target_cov_cols
+                        p_cov_u, f_cov_u = _build_chronos_cov_dicts(
+                            i,
+                            target_set={ti},
+                            target_cov_cols=target_cov_cols,
+                            paired_past_set=paired_past_set,
+                            masked_past_c=masked_past_c,
+                            masked_fut_c=masked_fut_c,
+                            masked_fut_pol_c=masked_fut_pol_c,
+                        )
+                        item_dict = {"target": y_seq}
+                        if p_cov_u:
+                            item_dict["past_covariates"] = p_cov_u
+                        if f_cov_u:
+                            item_dict["future_covariates"] = f_cov_u
+                        if pack_across_targets:
+                            item_dict = _canonicalize_chronos_univar_item(item_dict)
+                    packed_entries_c.append(item_dict)
+                    packed_coords_c.append((ti, i))
 
-                return _run_chunk
-
-            def _chronos_item_sig(entry: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-                p_cov = entry.get("past_covariates")
-                f_cov = entry.get("future_covariates")
-                p_keys = tuple(sorted(p_cov.keys())) if isinstance(p_cov, Mapping) and p_cov else ()
-                f_keys = tuple(sorted(f_cov.keys())) if isinstance(f_cov, Mapping) and f_cov else ()
-                return (p_keys, f_keys)
-
-            req_bs = max(4, batch_size // 2) if use_cov else batch_size
             sig_groups_c: dict[tuple[tuple[str, ...], tuple[str, ...]], list[int]] = {}
-            for i_idx, it_c in enumerate(items):
-                sig_groups_c.setdefault(_chronos_item_sig(it_c), []).append(i_idx)
-            fc_mat = np.full((n_items, max_h), np.nan, dtype=np.float64)
+            for flat_idx, it_c in enumerate(packed_entries_c):
+                sig_groups_c.setdefault(_chronos_item_sig(it_c), []).append(flat_idx)
             any_multi_c = any(len(g) >= 2 for g in sig_groups_c.values())
-            first_c_grp = (ti == 0)
-            updated_c_guard = False
-            for grp_idxs in sig_groups_c.values():
-                grp_items = [items[idx_g] for idx_g in grp_idxs]
+            for grp_flat_idxs in sig_groups_c.values():
+                grp_items = [packed_entries_c[idx_g] for idx_g in grp_flat_idxs]
                 pipe, fc_grp, safe_bs, max_diff = _run_chronos_items_with_fp16_guard(
                     repo_id, pipe, grp_items, req_bs, _make_chronos_runner
                 )
                 if len(grp_items) >= 2 or not any_multi_c:
-                    _update_guard_info(safe_bs, max_diff, first=(first_c_grp and not updated_c_guard))
-                    updated_c_guard = True
-                fc_mat[grp_idxs] = fc_grp
+                    _update_guard_info(safe_bs, max_diff, first=(not guard_updated_c))
+                    guard_updated_c = True
+                for local_k, flat_idx in enumerate(grp_flat_idxs):
+                    ti_u, i_u = packed_coords_c[flat_idx]
+                    fb_u = float(c_fallbacks[ti_u][i_u])
+                    for hi, h in enumerate(horizons):
+                        v = float(fc_grp[local_k, h - 1])
+                        out_preds[i_u, ti_u, hi] = v if math.isfinite(v) else fb_u
             if len(sig_groups_c) > 1:
                 guard_info["covariate_key_groups"] = max(
                     int(guard_info.get("covariate_key_groups", 1)), len(sig_groups_c)
                 )
-            for hi, h in enumerate(horizons):
-                col = fc_mat[:, h - 1]
-                out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+
+        if joint_groups_succeeded_c > 0 and not univar_targets_c and len(c_mask_groups) == 1:
+            guard_info["chronos_mode"] = "joint_multivar"
+        elif joint_groups_succeeded_c > 0:
+            guard_info["chronos_mode"] = "grouped_multivar"
+        elif n_targets > 1:
+            guard_info["chronos_mode"] = "batched_univar"
+        else:
+            guard_info["chronos_mode"] = "single_target"
         guard_info["point_extract_mode"] = f"quantile_grid_mean_{len(_CHRONOS_QUANTILE_GRID)}"
         _apply_tsfm_nonneg_zero_guard(
             out_preds,
@@ -3915,173 +4235,187 @@ def _run_tsfm_batch(
             else:
                 target_cov_lists.append([])
 
-        all_masks_identical = (
-            n_targets > 1 and all(m == target_masks[0] for m in target_masks[1:])
-        )
-        joint_succeeded = False
-        if (
-            n_targets > 1
-            and bool(params.get("joint_multivar", True))
-            and all_masks_identical
-            and not per_item_tx_cov
-        ):
-            masked_past_j, masked_fut_j, masked_fut_pol_j = target_masks[0]
-            paired_past_j = (
-                {
-                    p_idx
-                    for ci, p_idx in enumerate(f2p_map)
-                    if ci not in masked_fut_j
-                    and n_targets <= p_idx < n_cols
-                    and p_idx not in masked_past_j
-                }
-                if f2p_map is not None
-                else set()
-            )
-            paired_ext_j = {
-                ci
-                for ci in range(min(n_fut_ext, n_past_ext))
-                if ci not in masked_fut_j
-                and ci not in masked_fut_pol_j
-                and not (f2p_map is not None and 0 <= f2p_map[ci] < n_cols)
-            }
-            seen_j: set[int] = set()
-            joint_exog_cols: list[int] = []
-            for cov_t in target_cov_lists:
-                for ci in cov_t:
-                    if ci < n_targets or ci in paired_past_j or ci in masked_past_j or ci in seen_j:
-                        continue
-                    seen_j.add(ci)
-                    joint_exog_cols.append(ci)
-            if max_covariates > 0 and len(joint_exog_cols) > max_covariates:
-                joint_exog_cols = joint_exog_cols[:max_covariates]
+        tx_mask_groups = _group_targets_by_mask(target_masks)
+        guard_info["tirex2_mask_groups"] = len(tx_mask_groups)
+        want_joint_tx = bool(params.get("joint_multivar", True)) and not per_item_tx_cov
+        joint_groups_succeeded_tx = 0
+        univar_targets_tx: list[int] = []
+        guard_updated_tx = False
 
-            joint_items: list[dict[str, np.ndarray]] = []
-            for i in range(n_items):
-                start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
-                win_i = windows[i, start_i:, :]
-                len_i = int(win_i.shape[0])
-                tgt_stack = np.vstack([target_win_imps[ti][i] for ti in range(n_targets)])
-                entry_j: dict[str, np.ndarray] = {"target": np.ascontiguousarray(tgt_stack, dtype=np.float32)}
-                other_cols_j: list[np.ndarray] = []
-                for ci in joint_exog_cols:
-                    c_lo = float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None
-                    c_hi = float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None
-                    c_med = float(fit_medians[ci]) if (fit_medians is not None and ci < fit_medians.size) else 0.0
-                    cleaned = _clean_exog_window_col(win_i[:, ci], lo=c_lo, hi=c_hi)
-                    other_cols_j.append(_tx_std_col(_causal_impute_1d(cleaned, c_med), ci))
-                if covariates is not None and covariates.ndim == 3:
-                    for ci in range(n_past_ext):
-                        if ci in paired_ext_j or ci in masked_fut_pol_j:
-                            continue
-                        other_cols_j.append(_causal_impute_1d(covariates[i, start_i:, ci], 0.0).astype(np.float32))
-                if other_cols_j:
-                    entry_j["past_covariates"] = np.ascontiguousarray(np.vstack(other_cols_j), dtype=np.float32)
-                fut_cols_j: list[np.ndarray] = []
-                if past_clock is not None and fut_clock is not None:
-                    for ki in range(past_clock.shape[2]):
-                        p_clk_i = past_clock[i, start_i:, ki]
-                        p_clk_safe = np.where(np.isfinite(p_clk_i), p_clk_i, 0.0)
-                        fut_cols_j.append(
-                            np.concatenate([p_clk_safe, fut_clock[i, :, ki]]).astype(np.float32)
+        for grp_targets in tx_mask_groups:
+            if len(grp_targets) >= 2 and want_joint_tx:
+                grp_set = set(grp_targets)
+                n_tg = len(grp_targets)
+                masked_past_j, masked_fut_j, masked_fut_pol_j = target_masks[grp_targets[0]]
+                paired_past_j = (
+                    {
+                        p_idx
+                        for ci, p_idx in enumerate(f2p_map)
+                        if (
+                            ci not in masked_fut_j
+                            and 0 <= p_idx < n_cols
+                            and p_idx not in grp_set
+                            and p_idx not in masked_past_j
                         )
-                if future_covariates is not None and future_covariates.ndim == 3:
-                    for ci in range(n_fut_ext):
-                        if ci in masked_fut_j:
+                    }
+                    if f2p_map is not None
+                    else set()
+                )
+                paired_ext_j = {
+                    ci
+                    for ci in range(min(n_fut_ext, n_past_ext))
+                    if ci not in masked_fut_j
+                    and ci not in masked_fut_pol_j
+                    and not (f2p_map is not None and 0 <= f2p_map[ci] < n_cols and f2p_map[ci] not in grp_set)
+                }
+                seen_j: set[int] = set()
+                joint_exog_cols: list[int] = []
+                for ti_g in grp_targets:
+                    for ci in target_cov_lists[ti_g]:
+                        if ci in grp_set or ci in paired_past_j or ci in masked_past_j or ci in seen_j:
                             continue
-                        f_raw = future_covariates[i, :, ci]
-                        has_fut = bool(np.any(np.isfinite(f_raw)))
-                        p_idx = f2p_map[ci] if f2p_map is not None else -1
-                        if n_targets <= p_idx < n_cols and p_idx not in masked_past_j:
-                            p_raw = win_i[:, p_idx]
-                            has_fit = bool(
-                                fit_min is not None
-                                and p_idx < fit_min.size
-                                and math.isfinite(float(fit_min[p_idx]))
-                            )
-                            has_past = bool(np.any(np.isfinite(p_raw)))
-                            if not has_fit and not has_past and not has_fut:
+                        seen_j.add(ci)
+                        joint_exog_cols.append(ci)
+                if max_covariates > 0 and len(joint_exog_cols) > max_covariates:
+                    joint_exog_cols = joint_exog_cols[:max_covariates]
+
+                joint_items: list[dict[str, np.ndarray]] = []
+                for i in range(n_items):
+                    start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
+                    win_i = windows[i, start_i:, :]
+                    len_i = int(win_i.shape[0])
+                    tgt_stack = np.vstack([target_win_imps[ti_g][i] for ti_g in grp_targets])
+                    entry_j: dict[str, np.ndarray] = {"target": np.ascontiguousarray(tgt_stack, dtype=np.float32)}
+                    other_cols_j: list[np.ndarray] = []
+                    for ci in joint_exog_cols:
+                        c_lo = float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None
+                        c_hi = float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None
+                        c_med = float(fit_medians[ci]) if (fit_medians is not None and ci < fit_medians.size) else 0.0
+                        cleaned = _clean_exog_window_col(win_i[:, ci], lo=c_lo, hi=c_hi)
+                        other_cols_j.append(_tx_std_col(_causal_impute_1d(cleaned, c_med), ci))
+                    if covariates is not None and covariates.ndim == 3:
+                        for ci in range(n_past_ext):
+                            if ci in paired_ext_j or ci in masked_fut_pol_j:
                                 continue
-                            if (
-                                has_fit
-                                and fit_medians is not None
-                                and p_idx < fit_medians.size
-                                and math.isfinite(float(fit_medians[p_idx]))
-                            ):
-                                c_med = float(fit_medians[p_idx])
-                            elif has_past:
-                                c_med = _per_window_causal_fallback(p_raw, None)
+                            other_cols_j.append(_causal_impute_1d(covariates[i, start_i:, ci], 0.0).astype(np.float32))
+                    if other_cols_j:
+                        entry_j["past_covariates"] = np.ascontiguousarray(np.vstack(other_cols_j), dtype=np.float32)
+                    fut_cols_j: list[np.ndarray] = []
+                    if past_clock is not None and fut_clock is not None:
+                        for ki in range(past_clock.shape[2]):
+                            p_clk_i = past_clock[i, start_i:, ki]
+                            p_clk_safe = np.where(np.isfinite(p_clk_i), p_clk_i, 0.0)
+                            fut_cols_j.append(
+                                np.concatenate([p_clk_safe, fut_clock[i, :, ki]]).astype(np.float32)
+                            )
+                    if future_covariates is not None and future_covariates.ndim == 3:
+                        for ci in range(n_fut_ext):
+                            if ci in masked_fut_j:
+                                continue
+                            f_raw = future_covariates[i, :, ci]
+                            has_fut = bool(np.any(np.isfinite(f_raw)))
+                            p_idx = f2p_map[ci] if f2p_map is not None else -1
+                            if 0 <= p_idx < n_cols and p_idx not in grp_set and p_idx not in masked_past_j:
+                                p_raw = win_i[:, p_idx]
+                                has_fit = bool(
+                                    fit_min is not None
+                                    and p_idx < fit_min.size
+                                    and math.isfinite(float(fit_min[p_idx]))
+                                )
+                                has_past = bool(np.any(np.isfinite(p_raw)))
+                                if not has_fit and not has_past and not has_fut:
+                                    continue
+                                if (
+                                    has_fit
+                                    and fit_medians is not None
+                                    and p_idx < fit_medians.size
+                                    and math.isfinite(float(fit_medians[p_idx]))
+                                ):
+                                    c_med = float(fit_medians[p_idx])
+                                elif has_past:
+                                    c_med = _per_window_causal_fallback(p_raw, None)
+                                else:
+                                    fin_f = f_raw[np.isfinite(f_raw)]
+                                    c_med = float(fin_f[0]) if fin_f.size else 0.0
+                                cleaned = _clean_exog_window_col(p_raw, lo=None, hi=None)
+                                p_ch = _causal_impute_1d(cleaned, c_med)
+                                fill_f = float(p_ch[-1]) if p_ch.size else c_med
+                                f_ch = _causal_impute_1d(f_raw, fill_f)
+                                fut_cols_j.append(_tx_std_col(np.concatenate([p_ch, f_ch]), p_idx))
+                            elif covariates is not None and ci < n_past_ext and ci not in masked_fut_pol_j:
+                                p_ext = covariates[i, start_i:, ci]
+                                has_p_ext = bool(np.any(np.isfinite(p_ext)))
+                                if not has_p_ext and not has_fut:
+                                    continue
+                                ext_fb = (
+                                    _per_window_causal_fallback(p_ext, None)
+                                    if has_p_ext
+                                    else float(f_raw[np.isfinite(f_raw)][0])
+                                )
+                                p_ch = _causal_impute_1d(p_ext, ext_fb)
+                                f_ch = _causal_impute_1d(f_raw, float(p_ch[-1]) if p_ch.size else ext_fb)
+                                fut_cols_j.append(np.concatenate([p_ch, f_ch]).astype(np.float32))
                             else:
+                                if not has_fut:
+                                    continue
+                                p_ch = np.zeros(len_i, dtype=np.float64)
                                 fin_f = f_raw[np.isfinite(f_raw)]
-                                c_med = float(fin_f[0]) if fin_f.size else 0.0
-                            cleaned = _clean_exog_window_col(p_raw, lo=None, hi=None)
-                            p_ch = _causal_impute_1d(cleaned, c_med)
-                            fill_f = float(p_ch[-1]) if p_ch.size else c_med
-                            f_ch = _causal_impute_1d(f_raw, fill_f)
-                            fut_cols_j.append(_tx_std_col(np.concatenate([p_ch, f_ch]), p_idx))
-                        elif covariates is not None and ci < n_past_ext and ci not in masked_fut_pol_j:
-                            p_ext = covariates[i, start_i:, ci]
-                            has_p_ext = bool(np.any(np.isfinite(p_ext)))
-                            if not has_p_ext and not has_fut:
-                                continue
-                            ext_fb = (
-                                _per_window_causal_fallback(p_ext, None)
-                                if has_p_ext
-                                else float(f_raw[np.isfinite(f_raw)][0])
-                            )
-                            p_ch = _causal_impute_1d(p_ext, ext_fb)
-                            f_ch = _causal_impute_1d(f_raw, float(p_ch[-1]) if p_ch.size else ext_fb)
-                            fut_cols_j.append(np.concatenate([p_ch, f_ch]).astype(np.float32))
-                        else:
-                            if not has_fut:
-                                continue
-                            p_ch = np.zeros(len_i, dtype=np.float64)
-                            fin_f = f_raw[np.isfinite(f_raw)]
-                            f_ch = _causal_impute_1d(f_raw, float(fin_f[0]) if fin_f.size else 0.0)
-                            fut_cols_j.append(np.concatenate([p_ch, f_ch]).astype(np.float32))
-                if fut_cols_j:
-                    entry_j["future_covariates"] = np.ascontiguousarray(np.vstack(fut_cols_j), dtype=np.float32)
-                joint_items.append(entry_j)
+                                f_ch = _causal_impute_1d(f_raw, float(fin_f[0]) if fin_f.size else 0.0)
+                                fut_cols_j.append(np.concatenate([p_ch, f_ch]).astype(np.float32))
+                    if fut_cols_j:
+                        entry_j["future_covariates"] = np.ascontiguousarray(np.vstack(fut_cols_j), dtype=np.float32)
+                    joint_items.append(entry_j)
 
-            def _run_joint_tx(chunk_items: Sequence[dict[str, np.ndarray]], _bs: int) -> np.ndarray:
-                ts_items = _tx_make_ts_items(chunk_items)
-                fc = model.forecast(ts_items, prediction_length=max_h, output_type="numpy")
-                return np.stack([_extract_tirex2_mean(item, n_targets, max_h) for item in fc], axis=0)
+                def _run_joint_tx(
+                    chunk_items: Sequence[dict[str, np.ndarray]], _bs: int, _ntg: int = n_tg
+                ) -> np.ndarray:
+                    ts_items = _tx_make_ts_items(chunk_items)
+                    fc = model.forecast(ts_items, prediction_length=max_h, output_type="numpy")
+                    return np.stack([_extract_tirex2_mean(item, _ntg, max_h) for item in fc], axis=0)
 
-            try:
-                sig_groups_j: dict[tuple[int, int], list[int]] = {}
-                for i_idx, it_j in enumerate(joint_items):
-                    sig_groups_j.setdefault(_tx_item_sig(it_j), []).append(i_idx)
-                fc_joint = np.full((n_items, n_targets, max_h), np.nan, dtype=np.float64)
-                first_j = True
-                for grp_idxs in sig_groups_j.values():
-                    grp_items = [joint_items[idx_g] for idx_g in grp_idxs]
-                    safe_bs_j, max_diff_j = _enforce_cross_batch_independence(
-                        grp_items, _run_joint_tx, batch_size
-                    )
-                    _update_guard_info(safe_bs_j, max_diff_j, first=first_j)
-                    first_j = False
-                    fc_grp = np.stack(
-                        _run_batched_with_oom_backoff(grp_items, _run_joint_tx, safe_bs_j),
-                        axis=0,
-                    )
-                    fc_joint[grp_idxs] = fc_grp
-                for ti in range(n_targets):
-                    fb_t = target_fallbacks[ti]
-                    for hi, h in enumerate(horizons):
-                        col = fc_joint[:, ti, h - 1]
-                        out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fb_t)
-                guard_info["tirex2_mode"] = "joint_multivar"
-                joint_succeeded = True
-            except Exception as exc:
-                guard_info["tirex2_joint_fallback_reason"] = f"{type(exc).__name__}: {str(exc)[:160]}"
-                guard_info["cross_batch_max_diff"] = 0.0
-                guard_info.pop("cross_batch_nonfinite", None)
+                prev_tx_bs = guard_info.get("batch_size_used")
+                prev_tx_diff = guard_info.get("cross_batch_max_diff")
+                prev_tx_nf = guard_info.get("cross_batch_nonfinite")
+                try:
+                    sig_groups_j: dict[tuple[int, int], list[int]] = {}
+                    for i_idx, it_j in enumerate(joint_items):
+                        sig_groups_j.setdefault(_tx_item_sig(it_j), []).append(i_idx)
+                    fc_joint = np.full((n_items, n_tg, max_h), np.nan, dtype=np.float64)
+                    for grp_idxs in sig_groups_j.values():
+                        grp_items = [joint_items[idx_g] for idx_g in grp_idxs]
+                        safe_bs_j, max_diff_j = _enforce_cross_batch_independence(
+                            grp_items, _run_joint_tx, batch_size
+                        )
+                        _update_guard_info(safe_bs_j, max_diff_j, first=(not guard_updated_tx))
+                        guard_updated_tx = True
+                        fc_grp = np.stack(
+                            _run_batched_with_oom_backoff(grp_items, _run_joint_tx, safe_bs_j),
+                            axis=0,
+                        )
+                        fc_joint[grp_idxs] = fc_grp
+                    for local_ti, ti_g in enumerate(grp_targets):
+                        fb_t = target_fallbacks[ti_g]
+                        for hi, h in enumerate(horizons):
+                            col = fc_joint[:, local_ti, h - 1]
+                            out_preds[:, ti_g, hi] = np.where(np.isfinite(col), col, fb_t)
+                    joint_groups_succeeded_tx += 1
+                except Exception as exc:
+                    guard_info["tirex2_joint_fallback_reason"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    guard_info["batch_size_used"] = prev_tx_bs
+                    guard_info["cross_batch_max_diff"] = prev_tx_diff
+                    if prev_tx_nf is None:
+                        guard_info.pop("cross_batch_nonfinite", None)
+                    else:
+                        guard_info["cross_batch_nonfinite"] = prev_tx_nf
+                    univar_targets_tx.extend(grp_targets)
+            else:
+                univar_targets_tx.extend(grp_targets)
 
-        if not joint_succeeded:
-            guard_info["tirex2_mode"] = "per_target_cov"
-            for ti in range(n_targets):
+        if univar_targets_tx:
+            packed_tx_items: list[dict[str, np.ndarray]] = []
+            packed_tx_coords: list[tuple[int, int]] = []
+            for ti in univar_targets_tx:
                 win_imp = target_win_imps[ti]
-                fallback = target_fallbacks[ti]
                 masked_past_tx, masked_fut_tx, masked_fut_pol_tx = target_masks[ti]
                 shared_tx_cov_cols = target_cov_lists[ti]
                 paired_past_set = (
@@ -4105,7 +4439,6 @@ def _run_tsfm_batch(
                     and ci not in masked_fut_pol_tx
                     and not (f2p_map is not None and 0 <= f2p_map[ci] < n_cols and f2p_map[ci] != ti)
                 }
-                items_tx: list[dict[str, np.ndarray]] = []
                 for i in range(n_items):
                     start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
                     win_i = windows[i, start_i:, :]
@@ -4211,29 +4544,38 @@ def _run_tsfm_batch(
                                 fut_cols.append(np.concatenate([p_ch, f_ch]).astype(np.float32))
                     if fut_cols:
                         entry["future_covariates"] = np.ascontiguousarray(np.vstack(fut_cols), dtype=np.float32)
-                    items_tx.append(entry)
+                    packed_tx_items.append(entry)
+                    packed_tx_coords.append((ti, i))
 
-                def _run_chunk_tx(chunk_items: Sequence[dict[str, np.ndarray]], _bs: int) -> np.ndarray:
-                    ts_items = _tx_make_ts_items(chunk_items)
-                    fc = model.forecast(ts_items, prediction_length=max_h, output_type="numpy")
-                    return np.vstack([_extract_tirex2_mean(item, 1, max_h)[0] for item in fc])
+            def _run_chunk_tx(chunk_items: Sequence[dict[str, np.ndarray]], _bs: int) -> np.ndarray:
+                ts_items = _tx_make_ts_items(chunk_items)
+                fc = model.forecast(ts_items, prediction_length=max_h, output_type="numpy")
+                return np.vstack([_extract_tirex2_mean(item, 1, max_h)[0] for item in fc])
 
-                sig_groups_tx: dict[tuple[int, int], list[int]] = {}
-                for i_idx, it_tx in enumerate(items_tx):
-                    sig_groups_tx.setdefault(_tx_item_sig(it_tx), []).append(i_idx)
-                fc_mat = np.full((n_items, max_h), np.nan, dtype=np.float64)
-                first_tx_grp = (ti == 0)
-                for grp_idxs in sig_groups_tx.values():
-                    grp_items = [items_tx[idx_g] for idx_g in grp_idxs]
-                    safe_bs, max_diff = _enforce_cross_batch_independence(
-                        grp_items, _run_chunk_tx, batch_size
-                    )
-                    _update_guard_info(safe_bs, max_diff, first=first_tx_grp)
-                    first_tx_grp = False
-                    fc_mat[grp_idxs] = np.vstack(_run_batched_with_oom_backoff(grp_items, _run_chunk_tx, safe_bs))
-                for hi, h in enumerate(horizons):
-                    col = fc_mat[:, h - 1]
-                    out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+            sig_groups_tx: dict[tuple[int, int], list[int]] = {}
+            for flat_idx, it_tx in enumerate(packed_tx_items):
+                sig_groups_tx.setdefault(_tx_item_sig(it_tx), []).append(flat_idx)
+            for grp_flat_idxs in sig_groups_tx.values():
+                grp_items = [packed_tx_items[idx_g] for idx_g in grp_flat_idxs]
+                safe_bs, max_diff = _enforce_cross_batch_independence(
+                    grp_items, _run_chunk_tx, batch_size
+                )
+                _update_guard_info(safe_bs, max_diff, first=(not guard_updated_tx))
+                guard_updated_tx = True
+                fc_grp_tx = np.stack(_run_batched_with_oom_backoff(grp_items, _run_chunk_tx, safe_bs), axis=0)
+                for local_k, flat_idx in enumerate(grp_flat_idxs):
+                    ti_u, i_u = packed_tx_coords[flat_idx]
+                    fb_u = float(target_fallbacks[ti_u][i_u])
+                    for hi, h in enumerate(horizons):
+                        v = float(fc_grp_tx[local_k, h - 1])
+                        out_preds[i_u, ti_u, hi] = v if math.isfinite(v) else fb_u
+
+        if joint_groups_succeeded_tx > 0 and not univar_targets_tx and len(tx_mask_groups) == 1:
+            guard_info["tirex2_mode"] = "joint_multivar"
+        elif joint_groups_succeeded_tx > 0:
+            guard_info["tirex2_mode"] = "grouped_multivar"
+        else:
+            guard_info["tirex2_mode"] = "per_target_cov"
         _apply_tsfm_nonneg_zero_guard(
             out_preds,
             windows,
