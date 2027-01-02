@@ -64,8 +64,12 @@ from ecogym.evolution.evolver import (
     EvolverSettings,
     EvolverTools,
     _aggregate_smoke_model_telemetry,
+    _build_runtime_speedup_meta,
+    _estimate_prefix_action_policy,
     _render_mode_b_contract_and_blueprint_section,
+    _verified_runtime_speedup,
     brief,
+    calibration_fit_prefix_data,
     run_evolver,
 )
 from ecogym.evolution.fold import fold, spending, summary
@@ -75,6 +79,8 @@ from ecogym.evolution.loop import (
     _candidate_fp_keys,
     _extract_episode_model_tool_seconds,
     _extract_fast_track_model_telemetry,
+    _fast_track_worker_limit,
+    _runtime_speedup_meta_verified,
     _safe_modules_digest,
 )
 from ecogym.evolution.verify import _holdout_episode_infra_valid
@@ -1088,6 +1094,164 @@ class TestV46SeamDStderrTailLedgerFoldAndVerify(unittest.TestCase):
             )
             self.assertEqual(oc_crash.status, "crashed")
             self.assertFalse(_holdout_episode_infra_valid(crash_record))
+
+
+class TestV46Wave3CrossWorkstreamSeams(unittest.TestCase):
+    """Wave-3 seams: WS-5 worker_main <-> WS-6 evolver/gates <-> WS-7 loop/verify."""
+
+    def test_ws5_worker_main_strips_ws6_env_auto_action_monotonicity_for_kwargs_lgbm(self) -> None:
+        from ecogym.episodes.models import worker_main as wm
+
+        # Build synthetic environment-only known-future task (y increases strongly with env_temp)
+        n = 180
+        rng = np.random.default_rng(77)
+        t = np.arange(10_000, 10_000 + n, dtype=np.int64)
+        env_temp = rng.normal(0.0, 1.0, size=n)
+        y = np.zeros(n, dtype=np.float64)
+        for i in range(1, n):
+            y[i] = 0.5 * y[i - 1] + 2.2 * env_temp[i] + rng.normal(0.0, 0.15)
+        specs = {
+            "y": ColumnSpec("y", "target", "u"),
+            "env_temp": ColumnSpec("env_temp", "environment", "u"),
+        }
+        frame = Frame.build("syn_env", "1h", [("A", t, {"y": y, "env_temp": env_temp})], specs)
+        task = TaskSpec(
+            id="syn.env_seam@1",
+            title="env seam",
+            dataset="syn_env",
+            episodes=("A",),
+            targets=(Target("y", 1.0, lo=None, hi=None),),
+            horizons=(1,),
+            history_steps=16,
+            history_scope="partition",
+            exogenous_roles=("environment",),
+            known_future_roles=("environment",),
+            fill_age={"environment": 6},
+            min_coverage=0.2,
+            block_steps=12,
+            season_steps=24,
+            periods=(24,),
+            baselines=("persistence",),
+            tie_tolerance=1e-12,
+            protocol=ProtocolSpec(embargo=4, min_fit_origins=8, min_fit_blocks=3, min_uq_rows=8, min_uq_blocks=2),
+            gates=GateSpec(resamples=100),
+        )
+        bench = Bench(task, frame, optimization=["A"])
+        train_data = [calibration_fit_prefix_data(bench)]
+        inferred_pol = _estimate_prefix_action_policy(train_data)
+        self.assertEqual((inferred_pol.get("y") or {}).get("env_temp"), "positive")
+
+        # Simulate a **kwargs-accepting LGBMRegressor that explodes on ANY leaked EcoGym metadata key
+        seen_init_kwargs: list[dict] = []
+
+        class _StrictVarKwLGBM:
+            def __init__(self, n_estimators=50, learning_rate=0.05, monotone_constraints=None, **kwargs):
+                for bad_k, bad_v in kwargs.items():
+                    if bad_k in wm._ECOGYM_TABULAR_META_KEYS or isinstance(bad_v, dict):
+                        raise TypeError(f"Unknown type of parameter:{bad_k}, got:{type(bad_v).__name__}")
+                seen_init_kwargs.append(
+                    {
+                        "n_estimators": n_estimators,
+                        "learning_rate": learning_rate,
+                        "monotone_constraints": monotone_constraints,
+                        **kwargs,
+                    }
+                )
+
+            def fit(self, X, y, **kw):
+                self._mean = float(np.nanmean(y))
+                return self
+
+            def predict(self, X):
+                return np.full((X.shape[0],), self._mean, dtype=np.float64)
+
+        raw_cfg = {
+            "n_estimators": 24,
+            "learning_rate": 0.08,
+            "action_policy": inferred_pol,
+            "auto_action_monotonicity": True,
+            "control_blind": False,
+            "blend_failed_probes": {"env_probe": 0.9375},
+            "monotone_constraints": [0, 1, 0],
+        }
+        stripped = wm._strip_ecogym_estimator_kwargs(raw_cfg)
+        filtered = wm._filter_init_kwargs(_StrictVarKwLGBM, stripped)
+        est = _StrictVarKwLGBM(**filtered)
+        self.assertIsNotNone(est)
+        self.assertEqual(len(seen_init_kwargs), 1)
+        self.assertEqual(seen_init_kwargs[0]["n_estimators"], 24)
+        self.assertEqual(seen_init_kwargs[0]["monotone_constraints"], [0, 1, 0])
+        for forbidden_k in ("action_policy", "auto_action_monotonicity", "control_blind", "blend_failed_probes"):
+            self.assertNotIn(forbidden_k, seen_init_kwargs[0])
+
+    def test_ws6_evolver_speedup_matches_ws7_loop_warmup_wait_and_cache_miss_guards(self) -> None:
+        # 1) Cold incumbent (cache_misses=1) vs warm candidate (cache_misses=0): MUST NOT verify as speedup!
+        ref_cold = {"t1": {"status": "ok", "seconds": 120.0, "model_cache_misses": 1}}
+        cand_warm = {"t1": {"status": "ok", "seconds": 10.0, "model_cache_misses": 0}}
+        ok_asym, *_ = _verified_runtime_speedup(cand_warm, ref_cold, ["t1"])
+        self.assertFalse(ok_asym)
+
+        # 2) Lock-wait inflated reference (120s total, 110s warmup_wait -> 10s eff) vs 8s cand: NOT >=2x!
+        ref_wait = {"t1": {"status": "ok", "seconds": 120.0, "warmup_wait_seconds": 110.0, "model_cache_misses": 0}}
+        cand_nowait = {"t1": {"status": "ok", "seconds": 8.0, "warmup_wait_seconds": 0.0, "model_cache_misses": 0}}
+        ok_wait, *_ = _verified_runtime_speedup(cand_nowait, ref_wait, ["t1"])
+        self.assertFalse(ok_wait)
+
+        # 3) Genuine speedup after subtracting warmup_wait (140-20=120s -> 30-5=25s, 4.8x) with
+        #    symmetric cache_misses passes both evolver and loop speedup verification!
+        ref_gen = {"t1": {"status": "ok", "seconds": 140.0, "warmup_wait_seconds": 20.0, "model_cache_misses": 0}}
+        cand_gen = {"t1": {"status": "ok", "seconds": 30.0, "warmup_wait_seconds": 5.0, "model_cache_misses": 0}}
+        ok_gen, ratio, rt, ct, rm, cm = _verified_runtime_speedup(cand_gen, ref_gen, ["t1"])
+        self.assertTrue(ok_gen)
+        self.assertAlmostEqual(ratio, 120.0 / 25.0, places=3)
+        meta = _build_runtime_speedup_meta(
+            cand_gen, ref_gen, ["t1"],
+            ratio=ratio, ref_total=rt, cand_total=ct, ref_max=rm, cand_max=cm, vs="incumbent",
+        )
+        self.assertEqual(meta["ref_warmup_wait_seconds"], 20.0)
+        self.assertEqual(meta["cand_warmup_wait_seconds"], 5.0)
+        self.assertEqual(meta["ref_cache_misses"], 0)
+        self.assertEqual(meta["cand_cache_misses"], 0)
+        # loop._runtime_speedup_meta_verified subtracts warmup_wait once from raw total -> 120 / 25 = 4.8 >= 2.0!
+        self.assertTrue(_runtime_speedup_meta_verified(meta))
+
+    def test_ws6_collect_timeout_and_ws7_fast_track_limit_share_broker_gpu_pool_capacity(self) -> None:
+        bench = _make_dual_target_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            inc = _make_harness_with_modules(Path(tmp), "inc", None)
+            fake_broker = SimpleNamespace(
+                effective_device="cuda",
+                _gpu_pool=SimpleNamespace(max_workers=2),
+            )
+            ctx = _fake_mode_b_context(pretrained=True, training=True, acquire=False, device="cuda")
+            ctx.broker = fake_broker
+
+            with patch.dict(os.environ, {"ECOGYM_MAX_GPU_JOBS": ""}, clear=False):
+                ft_lim = _fast_track_worker_limit(8, 8, model_context=ctx, model_device="cuda")
+                self.assertEqual(ft_lim, 2)
+
+                ev_tools = EvolverTools(
+                    root=Path(tmp) / "work_gpu_cap",
+                    incumbent=inc,
+                    names=["a"],
+                    tag="g2",
+                    smoke=bench,
+                    others=[bench] * 7,
+                    runtime=_current_runtime(),
+                    limits=Limits(),
+                    forbidden=(),
+                    deadline=clock.now() + 1800.0,
+                    usage=lambda: {},
+                    event=lambda k, b: None,
+                    generation=2,
+                    model_context=ctx,
+                )
+                try:
+                    # 8 tasks on gpu_capacity=2 -> 4 cold waves -> scales cleanly past Mode A 360s cap!
+                    cap_s = ev_tools._collect_inspect_timeout_seconds()
+                    self.assertGreater(cap_s, 360.0)
+                finally:
+                    ev_tools.close()
 
 
 if __name__ == "__main__":

@@ -7233,6 +7233,31 @@ def _template_signature(
     return tuple(digests)
 
 
+def _report_effective_seconds(item: Mapping[str, Any] | None) -> float | None:
+    """Return finite positive execution seconds excluding shared-broker ``warmup_wait_seconds``."""
+
+    if not isinstance(item, Mapping):
+        return None
+    raw_sec = finite_float(item.get("seconds"))
+    if raw_sec is None or raw_sec <= 0.0:
+        return None
+    ww_sec = finite_float(item.get("warmup_wait_seconds"))
+    eff = max(0.0, float(raw_sec) - max(0.0, float(ww_sec) if ww_sec is not None else 0.0))
+    return eff if eff > 0.0 else None
+
+
+def _report_model_cache_misses(item: Mapping[str, Any] | None) -> int | None:
+    """Return non-negative ``model_cache_misses`` count from a task report, if present."""
+
+    if not isinstance(item, Mapping):
+        return None
+    for key in ("model_cache_misses", "model_tool_cache_misses"):
+        raw = item.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return int(raw)
+    return None
+
+
 def _verified_runtime_speedup(
     reports: Mapping[str, Mapping[str, Any]] | None,
     reference: Mapping[str, Mapping[str, Any]] | None,
@@ -7242,30 +7267,38 @@ def _verified_runtime_speedup(
 
     Exempts a pure-template refactor whose local predictions match a slow reference template bit-for-bit only when
     the reference was genuinely slow and the candidate unambiguously cuts both total and worst-task runtime.
+    Excludes shared-broker ``warmup_wait_seconds`` lock wait and rejects asymmetric cold-vs-warm
+    ``model_cache_misses`` regimes (parity with ``loop._estimate_deterministic_runtime_speedup``).
     """
 
     if not reports or not reference or not task_ids:
         return (False, 1.0, 0.0, 0.0, 0.0, 0.0)
     ref_secs: list[float] = []
     cand_secs: list[float] = []
+    ref_misses: list[int | None] = []
+    cand_misses: list[int | None] = []
     for tid in task_ids:
         c_item = reports.get(tid) or {}
         r_item = reference.get(tid) or {}
         if c_item.get("status") != "ok" or r_item.get("status") != "ok":
             return (False, 1.0, 0.0, 0.0, 0.0, 0.0)
-        c_sec = c_item.get("seconds")
-        r_sec = r_item.get("seconds")
-        if (
-            not isinstance(c_sec, (int, float))
-            or not isinstance(r_sec, (int, float))
-            or not math.isfinite(float(c_sec))
-            or not math.isfinite(float(r_sec))
-            or float(c_sec) <= 0.0
-            or float(r_sec) <= 0.0
-        ):
+        c_sec = _report_effective_seconds(c_item)
+        r_sec = _report_effective_seconds(r_item)
+        if c_sec is None or r_sec is None:
             return (False, 1.0, 0.0, 0.0, 0.0, 0.0)
         cand_secs.append(float(c_sec))
         ref_secs.append(float(r_sec))
+        cand_misses.append(_report_model_cache_misses(c_item))
+        ref_misses.append(_report_model_cache_misses(r_item))
+    if any(v is not None for v in cand_misses) or any(v is not None for v in ref_misses):
+        c_mvals = [0 if v is None else v for v in cand_misses]
+        r_mvals = [0 if v is None else v for v in ref_misses]
+        if (
+            any(v > 0 for v in c_mvals) != any(v > 0 for v in r_mvals)
+            or all(v > 0 for v in c_mvals) != all(v > 0 for v in r_mvals)
+            or sum(c_mvals) != sum(r_mvals)
+        ):
+            return (False, 1.0, sum(ref_secs), sum(cand_secs), max(ref_secs), max(cand_secs))
     ref_total = sum(ref_secs)
     cand_total = sum(cand_secs)
     ref_max = max(ref_secs)
@@ -7279,6 +7312,67 @@ def _verified_runtime_speedup(
     worst_improved = cand_max <= ref_max * SPEEDUP_MAX_WORST_RATIO
     ok = bool(slow_ref and ratio >= SPEEDUP_MIN_RATIO and saved_enough and worst_improved)
     return (ok, ratio, ref_total, cand_total, ref_max, cand_max)
+
+
+def _build_runtime_speedup_meta(
+    reports: Mapping[str, Mapping[str, Any]] | None,
+    reference: Mapping[str, Mapping[str, Any]] | None,
+    task_ids: Sequence[str],
+    *,
+    ratio: float,
+    ref_total: float,
+    cand_total: float,
+    ref_max: float,
+    cand_max: float,
+    vs: str,
+) -> dict[str, Any]:
+    """Construct canonical ``runtime_speedup`` metadata compatible with ``loop._runtime_speedup_meta_verified``."""
+
+    ref_ww = 0.0
+    cand_ww = 0.0
+    ref_raw_total = 0.0
+    cand_raw_total = 0.0
+    ref_m_vals: list[int] = []
+    cand_m_vals: list[int] = []
+    if reports and reference:
+        for tid in task_ids:
+            r_it = reference.get(tid) or {}
+            c_it = reports.get(tid) or {}
+            r_ww = finite_float(r_it.get("warmup_wait_seconds"))
+            c_ww = finite_float(c_it.get("warmup_wait_seconds"))
+            if r_ww is not None and r_ww > 0.0:
+                ref_ww += float(r_ww)
+            if c_ww is not None and c_ww > 0.0:
+                cand_ww += float(c_ww)
+            r_raw = finite_float(r_it.get("seconds"))
+            c_raw = finite_float(c_it.get("seconds"))
+            if r_raw is not None and r_raw > 0.0:
+                ref_raw_total += float(r_raw)
+            if c_raw is not None and c_raw > 0.0:
+                cand_raw_total += float(c_raw)
+            r_m = _report_model_cache_misses(r_it)
+            c_m = _report_model_cache_misses(c_it)
+            if r_m is not None:
+                ref_m_vals.append(r_m)
+            if c_m is not None:
+                cand_m_vals.append(c_m)
+    has_ww = ref_ww > 0.0 or cand_ww > 0.0
+    meta: dict[str, Any] = {
+        "verified": True,
+        "ratio": round(float(ratio), 4),
+        "ref_total_seconds": round(float(ref_raw_total if (has_ww and ref_raw_total > 0.0) else ref_total), 3),
+        "cand_total_seconds": round(float(cand_raw_total if (has_ww and cand_raw_total > 0.0) else cand_total), 3),
+        "ref_max_seconds": round(float(ref_max), 3),
+        "cand_max_seconds": round(float(cand_max), 3),
+        "vs": str(vs),
+    }
+    if has_ww:
+        meta["ref_warmup_wait_seconds"] = round(float(ref_ww), 3)
+        meta["cand_warmup_wait_seconds"] = round(float(cand_ww), 3)
+    if ref_m_vals or cand_m_vals:
+        meta["ref_cache_misses"] = sum(ref_m_vals)
+        meta["cand_cache_misses"] = sum(cand_m_vals)
+    return meta
 
 
 _PLACEHOLDER_MARKER = "（宿主生成的占位提案：评审没有写提案）"
@@ -13025,9 +13119,16 @@ class EvolverTools:
                 or any(d in ("cuda", "mps") for d in used_devs)
                 or observed_gpu_sec > 0.0
             )
-            raw_gcap = getattr(broker, "gpu_capacity", None)
-            if raw_gcap is None:
-                raw_gcap = getattr(cfg, "model_max_gpu_jobs", None)
+            env_gcap_raw = os.environ.get("ECOGYM_MAX_GPU_JOBS", "").strip()
+            if env_gcap_raw.isascii() and env_gcap_raw.isdigit() and int(env_gcap_raw) > 0:
+                raw_gcap: Any = int(env_gcap_raw)
+            else:
+                gpu_pool = getattr(broker, "_gpu_pool", None) if broker is not None else None
+                raw_gcap = getattr(gpu_pool, "max_workers", None)
+                if not (isinstance(raw_gcap, int) and not isinstance(raw_gcap, bool) and raw_gcap > 0):
+                    raw_gcap = getattr(broker, "gpu_capacity", None) if broker is not None else None
+                if not (isinstance(raw_gcap, int) and not isinstance(raw_gcap, bool) and raw_gcap > 0):
+                    raw_gcap = getattr(cfg, "model_max_gpu_jobs", None)
             if isinstance(raw_gcap, int) and not isinstance(raw_gcap, bool) and raw_gcap > 0:
                 gpu_capacity = raw_gcap
         return resolve_collect_inspect_timeout_seconds(
@@ -18452,15 +18553,17 @@ class EvolverTools:
                                     False, 1.0, 0.0, 0.0, 0.0, 0.0
                                 )
                             if is_speedup:
-                                runtime_speedup_meta = {
-                                    "verified": True,
-                                    "ratio": round(float(ratio), 4),
-                                    "ref_total_seconds": round(float(ref_total), 3),
-                                    "cand_total_seconds": round(float(cand_total), 3),
-                                    "ref_max_seconds": round(float(ref_max), 3),
-                                    "cand_max_seconds": round(float(cand_max), 3),
-                                    "vs": "incumbent",
-                                }
+                                runtime_speedup_meta = _build_runtime_speedup_meta(
+                                    reports,
+                                    reference,
+                                    task_ids,
+                                    ratio=ratio,
+                                    ref_total=ref_total,
+                                    cand_total=cand_total,
+                                    ref_max=ref_max,
+                                    cand_max=cand_max,
+                                    vs="incumbent",
+                                )
                                 warnings.append(
                                     f"检测到逐位一致的性能加速重构（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
                                     f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），"
@@ -18513,15 +18616,17 @@ class EvolverTools:
                             else (False, 0, 0, 0, 0, [])
                         )
                         if is_speedup:
-                            runtime_speedup_meta = {
-                                "verified": True,
-                                "ratio": round(float(ratio), 4),
-                                "ref_total_seconds": round(float(ref_total), 3),
-                                "cand_total_seconds": round(float(cand_total), 3),
-                                "ref_max_seconds": round(float(ref_max), 3),
-                                "cand_max_seconds": round(float(cand_max), 3),
-                                "vs": "incumbent",
-                            }
+                            runtime_speedup_meta = _build_runtime_speedup_meta(
+                                reports,
+                                reference,
+                                task_ids,
+                                ratio=ratio,
+                                ref_total=ref_total,
+                                cand_total=cand_total,
+                                ref_max=ref_max,
+                                cand_max=cand_max,
+                                vs="incumbent",
+                            )
                             warnings.append(
                                 f"检测到逐位一致的性能加速重构（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
                                 f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），"
@@ -18608,15 +18713,17 @@ class EvolverTools:
                                 else (False, 0, 0, 0, 0, [])
                             )
                             if is_speedup:
-                                runtime_speedup_meta = {
-                                    "verified": True,
-                                    "ratio": round(float(ratio), 4),
-                                    "ref_total_seconds": round(float(ref_total), 3),
-                                    "cand_total_seconds": round(float(cand_total), 3),
-                                    "ref_max_seconds": round(float(ref_max), 3),
-                                    "cand_max_seconds": round(float(cand_max), 3),
-                                    "vs": str(base_label),
-                                }
+                                runtime_speedup_meta = _build_runtime_speedup_meta(
+                                    reports,
+                                    arch_reports,
+                                    task_ids,
+                                    ratio=ratio,
+                                    ref_total=ref_total,
+                                    cand_total=cand_total,
+                                    ref_max=ref_max,
+                                    cand_max=cand_max,
+                                    vs=str(base_label),
+                                )
                                 warnings.append(
                                     f"检测到相对起点存档 {base_label} 的逐位一致性能加速重构"
                                     f"（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
@@ -18761,15 +18868,17 @@ class EvolverTools:
                         else (False, 0, 0, 0, 0, [])
                     )
                     if near_spd:
-                        runtime_speedup_meta = {
-                            "verified": True,
-                            "ratio": round(float(near_ratio), 4),
-                            "ref_total_seconds": round(float(n_ref_t), 3),
-                            "cand_total_seconds": round(float(n_cand_t), 3),
-                            "ref_max_seconds": round(float(n_ref_m), 3),
-                            "cand_max_seconds": round(float(n_cand_m), 3),
-                            "vs": "incumbent",
-                        }
+                        runtime_speedup_meta = _build_runtime_speedup_meta(
+                            reports,
+                            reference,
+                            task_ids,
+                            ratio=near_ratio,
+                            ref_total=n_ref_t,
+                            cand_total=n_cand_t,
+                            ref_max=n_ref_m,
+                            cand_max=n_cand_m,
+                            vs="incumbent",
+                        )
                     elif near_mod:
                         pm_ratio_nc = float(n_pm_red) / float(n_pm_ref) if n_pm_ref > 0 else 0.0
                         pareto_modularize_meta = {
