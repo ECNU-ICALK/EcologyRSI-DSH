@@ -368,31 +368,386 @@ def _seed_everything(seed: int) -> None:
         pass
 
 
-def _filter_callable_kwargs(fn: Any, desired: Mapping[str, Any]) -> dict[str, Any]:
+_SCALAR_KWARG_TYPES: tuple[type[Any], ...] = (
+    bool,
+    int,
+    float,
+    str,
+    np.bool_,
+    np.integer,
+    np.floating,
+)
+
+# Legitimate non-scalar kwargs accepted via **kwargs by third-party tabular estimators
+# (e.g. GBDT monotone_constraints / interaction_constraints, PyTabKit RealMLP hidden_sizes,
+# categorical feature lists, multi-metric eval_metric lists).
+_ALLOWED_VAR_KW_NON_SCALAR_KEYS: frozenset[str] = frozenset({
+    "monotone_constraints",
+    "interaction_constraints",
+    "hidden_sizes",
+    "cat_features",
+    "categorical_feature",
+    "categorical_features_indices",
+    "eval_metric",
+    "feature_weights",
+    "feature_types",
+    "device_ids",
+})
+
+# Canonical EcoGym reserved/control/metadata config keys injected by evolver.py, broker.py,
+# tabular_features.py, sequence_features.py, policy_contract.py, and worker_main.py.
+# Kept intact on EcoGym's own `config` dict for policy compilation, split/embargo logic,
+# budgeting, and artifact manifest provenance, but ALWAYS stripped before dispatching kwargs
+# to ANY third-party estimator constructor (LGBMRegressor, XGBRegressor, CatBoostRegressor,
+# TabICLRegressor, TabPFNRegressor, PyTabKit TabM/RealMLP).
+_ECOGYM_TABULAR_META_KEYS: frozenset[str] = frozenset({
+    # Causal / action policy & control masking keys
+    "action_policy",
+    "action_policy_enforced",
+    "compiled_policy_proof",
+    "action_monotonicity",
+    "auto_action_monotonicity",
+    "action_feature_indices",
+    "action_future_indices",
+    "control_blind",
+    "control_blind_omitted_future",
+    "control_mask",
+    "control_head_active",
+    "blinded_future_indices",
+    "input_mask",
+    "monotone_signs",
+    "per_target_masked_indices",
+    "per_target_input_masks",
+    "per_target_monotone_signs",
+    "sequence_action_monotonicity",
+    "sequence_action_policy_compilable",
+    "two_stage_orthogonal",
+    "context_conditioned_control",
+    "cf_loss_weight",
+    "cf_margin",
+    # Target / feature schema / one-hot / cadence / regime metadata keys
+    "target_onehot_names",
+    "target_onehot_indices",
+    "oh_mean",
+    "oh_std",
+    "shared_targets",
+    "shared_exog",
+    "shared_future_columns",
+    "trained_targets",
+    "trained_horizons",
+    "trained_max_horizon",
+    "targets",
+    "horizons",
+    "slot_future_names",
+    "future_channel_metadata",
+    "future_columns",
+    "future_covariates",
+    "future_specs",
+    "future_pairings",
+    "future_tensor_mode",
+    "known_future_columns",
+    "exog_columns",
+    "action_future_slots",
+    "env_future_slots",
+    "role_buckets",
+    "role_future_slots",
+    "role_semantic_exog",
+    "role_semantic_future",
+    "tabular_feature_version",
+    "sequence_feature_version",
+    "feature_dim",
+    "feature_kind",
+    "column_agnostic",
+    "include_target_identity",
+    "identity_preserved",
+    "expected_input_cols",
+    "horizons_first",
+    "strip_action_from_exog",
+    "has_seasonal_features",
+    "per_task_season",
+    "global_target_scale",
+    "target_scales",
+    "exog_med",
+    "exog_std",
+    "exog_col_stats",
+    "exog_col_stats_by_task",
+    "future_col_stats",
+    "future_col_stats_by_task",
+    "season_steps_by_task",
+    "seasonal_horizons",
+    "seasonal_horizons_by_season",
+    "seasonal_horizons_by_task",
+    "regime_step",
+    "regime_key",
+    "regime_keys",
+    "regime_summary",
+    "heterogeneous_regimes",
+    "step_seconds",
+    "season_steps",
+    "use_seasonal",
+    "spec",
+    "feature_schema",
+    "kept_cols",
+    "arch_cfg",
+    "col_arch_cfgs",
+    "in_features",
+    "out_dim",
+    "n_outputs",
+    "n_targets",
+    "n_exog",
+    "n_exog_ctx",
+    "n_fut",
+    "output_kind",
+    "output_layout",
+    "train_target_std",
+    # Split / embargo / budgeting / orchestration / sequence-adapter metadata keys
+    "series_slices",
+    "series_partitions",
+    "partitions",
+    "partitioned",
+    "split_indices",
+    "early_stopping",
+    "embargo",
+    "max_seconds",
+    "time_budget_seconds",
+    "refit_full",
+    "use_cosine_lr",
+    "seed",
+    "trainer",
+    "output_dir",
+    "lookback",
+    "context_length",
+    "future_hidden_dim",
+    "future_linear_l2",
+    "allow_short_panel_sequence",
+    "allow_short_segmented_panel",
+    "allow_cross_cadence_pooling",
+    "reject_cross_cadence_pooling",
+    "cross_cadence_policy",
+    "enforce_panel_feasibility",
+    "per_series_standardize",
+    "per_series_standardized",
+    "local_scale_floor",
+    "predict_residuals",
+    "use_known_future",
+    "use_raw_history",
+    "channel_independent",
+    "univariate_only",
+    "generic_probe",
+    "input_mode",
+    "onnx_use_cuda",
+    "_train_dedup_key",
+})
+
+# Additional EcoGym/neural config keys valid for PyTabKit or builtin neural trainers
+# (e.g. `val_fraction` is accepted natively by PyTabKit and EcoGym's `_embargo_val_split`),
+# but NEVER valid kwargs for GBDT / TabICL / TabPFN constructors.
+_ECOGYM_NON_PYTABKIT_STRIP_KEYS: frozenset[str] = _ECOGYM_TABULAR_META_KEYS | frozenset({
+    "val_fraction",
+    "epochs",
+    "n_epochs",
+    "k_ensemble",
+    "hidden_dim",
+    "n_blocks",
+    "patience",
+    "lr",
+    "weight_decay",
+    "l2",
+    "steps",
+})
+
+
+def _is_safe_var_kw_value(
+    key: str,
+    val: Any,
+    *,
+    allow_non_scalar: frozenset[str] = _ALLOWED_VAR_KW_NON_SCALAR_KEYS,
+) -> bool:
+    """Return True iff ``val`` is safe to pass via ``**kwargs`` to a third-party estimator."""
+
+    if val is None or isinstance(val, _SCALAR_KWARG_TYPES):
+        return True
+    if key not in allow_non_scalar:
+        return False
+    if key == "monotone_constraints":
+        if isinstance(val, (list, tuple)):
+            return all(
+                isinstance(item, (int, np.integer)) and not isinstance(item, bool)
+                for item in val
+            )
+        if isinstance(val, Mapping):
+            return all(
+                isinstance(k, str) and isinstance(v, (int, np.integer)) and not isinstance(v, bool)
+                for k, v in val.items()
+            )
+        return False
+    if key == "hidden_sizes":
+        return isinstance(val, (list, tuple)) and all(
+            isinstance(item, (int, np.integer)) and not isinstance(item, bool)
+            for item in val
+        )
+    if key == "interaction_constraints":
+        return isinstance(val, (list, tuple)) and all(
+            isinstance(grp, (list, tuple))
+            and all(
+                isinstance(item, (int, np.integer, str)) and not isinstance(item, bool)
+                for item in grp
+            )
+            for grp in val
+        )
+    if isinstance(val, (list, tuple)):
+        return all(
+            isinstance(item, (int, float, str, np.integer, np.floating)) and not isinstance(item, bool)
+            for item in val
+        )
+    return False
+
+
+def _strip_ecogym_estimator_kwargs(
+    config: Mapping[str, Any],
+    *,
+    strip_keys: frozenset[str] = _ECOGYM_NON_PYTABKIT_STRIP_KEYS,
+) -> dict[str, Any]:
+    """Return a shallow copy of ``config`` with EcoGym control/metadata keys removed for third-party dispatch."""
+
+    return {k: v for k, v in config.items() if k not in strip_keys}
+
+
+def _extract_explicit_named_params(fn: Any, *, drop_self: bool = False) -> tuple[set[str], bool]:
+    """Inspect ``fn`` and return ``(explicit_keyword_param_names, has_var_keyword)``."""
+
+    params = inspect.signature(fn).parameters
+    explicit: set[str] = set()
+    has_var_kw = False
+    for idx, (pname, p) in enumerate(params.items()):
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+            continue
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            if drop_self and idx == 0 and pname in ("self", "cls"):
+                continue
+            explicit.add(pname)
+    return explicit, has_var_kw
+
+
+def _filter_callable_kwargs(
+    fn: Any,
+    desired: Mapping[str, Any],
+    *,
+    strip_keys: frozenset[str] = _ECOGYM_TABULAR_META_KEYS,
+    allow_non_scalar: frozenset[str] = _ALLOWED_VAR_KW_NON_SCALAR_KEYS,
+    drop_self: bool = False,
+) -> dict[str, Any]:
+    """Filter ``desired`` kwargs for ``fn``, blocking EcoGym meta keys and unexpected non-scalars.
+
+    Even when ``fn`` accepts ``**kwargs`` (``VAR_KEYWORD``) — such as ``LGBMRegressor`` and
+    ``XGBRegressor`` — keys in ``strip_keys`` are NEVER forwarded, and values not matching an
+    explicit named parameter are forwarded ONLY when scalar or explicitly allowlisted.
+    """
+
     try:
-        params = inspect.signature(fn).parameters
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return dict(desired)
-        return {k: v for k, v in desired.items() if k in params}
+        explicit, has_var_kw = _extract_explicit_named_params(fn, drop_self=drop_self)
+        if has_var_kw:
+            return {
+                k: v
+                for k, v in desired.items()
+                if k not in strip_keys
+                and (
+                    k in explicit
+                    or _is_safe_var_kw_value(k, v, allow_non_scalar=allow_non_scalar)
+                )
+            }
+        return {k: v for k, v in desired.items() if k not in strip_keys and k in explicit}
     except Exception:
-        return dict(desired)
+        return {
+            k: v
+            for k, v in desired.items()
+            if k not in strip_keys and _is_safe_var_kw_value(k, v, allow_non_scalar=allow_non_scalar)
+        }
 
 
-def _filter_init_kwargs(cls: Any, desired: Mapping[str, Any]) -> dict[str, Any]:
-    return _filter_callable_kwargs(getattr(cls, "__init__", cls), desired)
+def _filter_init_kwargs(
+    cls: Any,
+    desired: Mapping[str, Any],
+    *,
+    strip_keys: frozenset[str] = _ECOGYM_TABULAR_META_KEYS,
+    allow_non_scalar: frozenset[str] = _ALLOWED_VAR_KW_NON_SCALAR_KEYS,
+) -> dict[str, Any]:
+    if isinstance(cls, type):
+        try:
+            explicit, has_var_kw = _extract_explicit_named_params(cls, drop_self=False)
+            if has_var_kw:
+                # Collect explicit named params from parent __init__ methods (e.g. XGBRegressor -> XGBModel)
+                # while subclasses forward **kwargs up the MRO.
+                for base in cls.__mro__[1:]:
+                    if base is object:
+                        break
+                    base_init = base.__dict__.get("__init__")
+                    if base_init is None:
+                        continue
+                    try:
+                        b_exp, b_var_kw = _extract_explicit_named_params(base_init, drop_self=True)
+                    except Exception:
+                        break
+                    explicit |= b_exp
+                    if not b_var_kw:
+                        break
+                return {
+                    k: v
+                    for k, v in desired.items()
+                    if k not in strip_keys
+                    and (
+                        k in explicit
+                        or _is_safe_var_kw_value(k, v, allow_non_scalar=allow_non_scalar)
+                    )
+                }
+            return {k: v for k, v in desired.items() if k not in strip_keys and k in explicit}
+        except Exception:
+            pass
+    return _filter_callable_kwargs(
+        getattr(cls, "__init__", cls) if isinstance(cls, type) else cls,
+        desired,
+        strip_keys=strip_keys,
+        allow_non_scalar=allow_non_scalar,
+        drop_self=isinstance(cls, type),
+    )
 
 
-def _filter_factory_kwargs(factory: Any, cls: Any, desired: Mapping[str, Any]) -> dict[str, Any]:
+def _filter_factory_kwargs(
+    factory: Any,
+    cls: Any,
+    desired: Mapping[str, Any],
+    *,
+    strip_keys: frozenset[str] = _ECOGYM_TABULAR_META_KEYS,
+    allow_non_scalar: frozenset[str] = _ALLOWED_VAR_KW_NON_SCALAR_KEYS,
+) -> dict[str, Any]:
     try:
-        params = inspect.signature(factory).parameters
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        f_explicit, f_has_var_kw = _extract_explicit_named_params(factory, drop_self=False)
+        if f_has_var_kw:
             init_fn = getattr(cls, "__init__", None)
             if init_fn is not None and init_fn is not object.__init__:
-                return _filter_callable_kwargs(init_fn, desired)
-            return dict(desired)
-        return {k: v for k, v in desired.items() if k in params}
+                return _filter_init_kwargs(
+                    cls,
+                    desired,
+                    strip_keys=strip_keys,
+                    allow_non_scalar=allow_non_scalar,
+                )
+            return {
+                k: v
+                for k, v in desired.items()
+                if k not in strip_keys
+                and (
+                    k in f_explicit
+                    or _is_safe_var_kw_value(k, v, allow_non_scalar=allow_non_scalar)
+                )
+            }
+        return {k: v for k, v in desired.items() if k not in strip_keys and k in f_explicit}
     except Exception:
-        return dict(desired)
+        return {
+            k: v
+            for k, v in desired.items()
+            if k not in strip_keys and _is_safe_var_kw_value(k, v, allow_non_scalar=allow_non_scalar)
+        }
 
 
 def _disable_cross_learning_kwargs(pipe: Any, fn: Any) -> dict[str, Any]:
@@ -4630,27 +4985,12 @@ _TABM_STANDALONE_DEFAULTS: dict[str, Any] = {
     "patience": 12,
     "use_cosine_lr": True,
 }
-_PYTABKIT_STRIP_KEYS = frozenset({
+_PYTABKIT_STRIP_KEYS: frozenset[str] = _ECOGYM_TABULAR_META_KEYS | frozenset({
     "epochs",
-    "max_seconds",
-    "time_budget_seconds",
-    "control_blind",
-    "early_stopping",
-    "refit_full",
-    "use_cosine_lr",
     "k_ensemble",
     "hidden_dim",
-    "action_policy",
-    "control_mask",
-    "input_mask",
-    "target_onehot_names",
-    "target_onehot_indices",
-    "shared_targets",
-    "per_target_masked_indices",
-    "per_target_input_masks",
-    "per_target_monotone_signs",
-    "oh_mean",
-    "oh_std",
+    "l2",
+    "steps",
 })
 
 
@@ -4709,16 +5049,14 @@ def _prepare_pytabkit_kwargs(
                 mapped["hidden_sizes"] = [hdim] * nblk
 
     try:
-        params = inspect.signature(getattr(reg_cls, "__init__", reg_cls)).parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if not has_var_kw:
-            return {k: v for k, v in mapped.items() if k in params}
+        explicit_params, has_var_kw = _extract_explicit_named_params(reg_cls, drop_self=False)
         # Even when __init__ accepts **kwargs, drop keys known to be invalid on RealMLP unless explicitly declared.
-        if model_id == "realmlp" and "patience" not in params:
+        if has_var_kw and model_id == "realmlp" and "patience" not in explicit_params:
             mapped.pop("patience", None)
-        return mapped
     except Exception:
-        return mapped
+        if model_id == "realmlp":
+            mapped.pop("patience", None)
+    return _filter_init_kwargs(reg_cls, mapped, strip_keys=_PYTABKIT_STRIP_KEYS)
 
 
 def _impute_finite_matrix(x: np.ndarray, col_med: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -5264,6 +5602,7 @@ def _fit_tabular_estimator(
     clean_cfg = {
         k: v for k, v in config.items() if k not in ("action_monotonicity", "action_feature_indices", "series_slices")
     }
+    estimator_cfg = _strip_ecogym_estimator_kwargs(clean_cfg, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS)
 
     kept_cols_per_target: list[list[int]] | None = None
     mono_vecs_per_target: list[list[int]] | None = None
@@ -5339,8 +5678,8 @@ def _fit_tabular_estimator(
 
         models = []
         used_kv = False
-        used_dev = str(clean_cfg.get("device") or device)
-        want_kv = clean_cfg.get("kv_cache", True)
+        used_dev = str(estimator_cfg.get("device") or device)
+        want_kv = estimator_cfg.get("kv_cache", True)
         for col in range(y.shape[1]):
             kcols = kept_cols_per_target[col] if kept_cols_per_target is not None else None
             if kcols is not None and not kcols:
@@ -5352,9 +5691,9 @@ def _fit_tabular_estimator(
                 "random_state": seed + col,
                 "verbose": False,
                 "kv_cache": want_kv,
-                **clean_cfg,
+                **estimator_cfg,
             }
-            if used_dev == "cpu" and str(clean_cfg.get("device") or "") != "cpu":
+            if used_dev == "cpu" and str(estimator_cfg.get("device") or "") != "cpu":
                 base_kw["device"] = "cpu"
             eff_dev = str(base_kw.get("device") or used_dev)
             raw_attempts: list[dict[str, Any]] = [
@@ -5368,7 +5707,9 @@ def _fit_tabular_estimator(
             last_exc: Exception | None = None
             seen_filtered: set[tuple[tuple[str, Any], ...]] = set()
             for raw_att in raw_attempts:
-                attempt_kw = _filter_init_kwargs(TabICLRegressor, raw_att)
+                attempt_kw = _filter_init_kwargs(
+                    TabICLRegressor, raw_att, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS
+                )
                 sig = tuple(sorted((k, repr(v)) for k, v in attempt_kw.items()))
                 if sig in seen_filtered:
                     continue
@@ -5424,8 +5765,10 @@ def _fit_tabular_estimator(
 
         def _filter_kw(raw_kw: Mapping[str, Any]) -> dict[str, Any]:
             if factory is not None:
-                return _filter_factory_kwargs(factory, TabPFNRegressor, raw_kw)
-            return _filter_init_kwargs(TabPFNRegressor, raw_kw)
+                return _filter_factory_kwargs(
+                    factory, TabPFNRegressor, raw_kw, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS
+                )
+            return _filter_init_kwargs(TabPFNRegressor, raw_kw, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS)
 
         def _resolve_acquired_tabpfn_ckpt() -> str | None:
             candidate_repos = (
@@ -5559,7 +5902,7 @@ def _fit_tabular_estimator(
                     return hit
             return None
 
-        local_tabpfn_ckpt = None if "model_path" in clean_cfg else _resolve_acquired_tabpfn_ckpt()
+        local_tabpfn_ckpt = None if "model_path" in estimator_cfg else _resolve_acquired_tabpfn_ckpt()
 
         def _instantiate(filt: Mapping[str, Any]) -> Any:
             if factory is not None and "model_path" not in filt:
@@ -5569,8 +5912,8 @@ def _fit_tabular_estimator(
         if device == "mps":
             os.environ.setdefault("TABPFN_MPS_MEMORY_FRACTION", "0.7")
         models = []
-        used_dev = str(clean_cfg.get("device") or device)
-        explicit_fit_mode = "fit_mode" in clean_cfg
+        used_dev = str(estimator_cfg.get("device") or device)
+        explicit_fit_mode = "fit_mode" in estimator_cfg
         # Precompute & cache training-set KV states during fit() for 5-10x faster streaming predict()
         # (falls back cleanly to fit_preprocessors -> CPU if OOM or unsupported by installed tabpfn).
         allow_kv_cache = (not explicit_fit_mode) and x.shape[0] <= 3000
@@ -5587,9 +5930,9 @@ def _fit_tabular_estimator(
                 "device": used_dev,
                 "random_state": seed + col,
                 "ignore_pretraining_limits": True,
-                **clean_cfg,
+                **estimator_cfg,
             }
-            if used_dev == "cpu" and str(clean_cfg.get("device") or "") != "cpu":
+            if used_dev == "cpu" and str(estimator_cfg.get("device") or "") != "cpu":
                 base_kw["device"] = "cpu"
             eff_dev = str(base_kw.get("device") or used_dev)
             attempts: list[dict[str, Any]] = []
@@ -5614,7 +5957,11 @@ def _fit_tabular_estimator(
             last_exc: Exception | None = None
             seen_filtered: set[tuple[tuple[str, Any], ...]] = set()
             for att_kw in attempts:
-                filt = _filter_init_kwargs(TabPFNRegressor, att_kw) if "model_path" in att_kw else _filter_kw(att_kw)
+                filt = (
+                    _filter_init_kwargs(TabPFNRegressor, att_kw, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS)
+                    if "model_path" in att_kw
+                    else _filter_kw(att_kw)
+                )
                 sig = tuple(sorted((k, repr(v)) for k, v in filt.items()))
                 if sig in seen_filtered:
                     continue
@@ -5682,7 +6029,7 @@ def _fit_tabular_estimator(
         probe_fit: Callable[[Any, np.ndarray, slice | np.ndarray, slice | np.ndarray, int, dict[str, Any]], int],
         mono_as_tuple: bool = False,
     ) -> list[Any]:
-        base_kw = {**defaults, **{k: v for k, v in clean_cfg.items() if k not in ("early_stopping", "embargo")}}
+        base_kw = {**defaults, **estimator_cfg}
         split = _embargo_val_split(x.shape[0])
         models: list[Any] = []
         for col in range(y.shape[1]):
@@ -5704,7 +6051,9 @@ def _fit_tabular_estimator(
                         col_kw[iter_key] = min(int(col_kw[iter_key]), max(10, round(best_it * 1.1)))
                 except Exception:
                     pass
-            reg = reg_cls(**_filter_init_kwargs(reg_cls, col_kw))
+            reg = reg_cls(
+                **_filter_init_kwargs(reg_cls, col_kw, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS)
+            )
             reg.fit(x_col, y[:, col])
             models.append(reg)
         return models
@@ -5715,7 +6064,7 @@ def _fit_tabular_estimator(
         def _lgb_probe(
             cls: Any, x_col: np.ndarray, tr: slice | np.ndarray, va: slice | np.ndarray, col: int, kw: dict[str, Any]
         ) -> int:
-            probe = cls(**_filter_init_kwargs(cls, kw))
+            probe = cls(**_filter_init_kwargs(cls, kw, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS))
             probe.fit(
                 x_col[tr],
                 y[tr, col],
@@ -5752,7 +6101,11 @@ def _fit_tabular_estimator(
         def _xgb_probe(
             cls: Any, x_col: np.ndarray, tr: slice | np.ndarray, va: slice | np.ndarray, col: int, kw: dict[str, Any]
         ) -> int:
-            probe = cls(**_filter_init_kwargs(cls, {**kw, "early_stopping_rounds": 25}))
+            probe = cls(
+                **_filter_init_kwargs(
+                    cls, {**kw, "early_stopping_rounds": 25}, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS
+                )
+            )
             probe.fit(x_col[tr], y[tr, col], eval_set=[(x_col[va], y[va, col])], verbose=False)
             raw_best = getattr(probe, "best_iteration", None)
             return (int(raw_best) + 1) if (raw_best is not None and int(raw_best) >= 0) else 0
@@ -5785,7 +6138,7 @@ def _fit_tabular_estimator(
         def _cb_probe(
             cls: Any, x_col: np.ndarray, tr: slice | np.ndarray, va: slice | np.ndarray, col: int, kw: dict[str, Any]
         ) -> int:
-            probe = cls(**_filter_init_kwargs(cls, kw))
+            probe = cls(**_filter_init_kwargs(cls, kw, strip_keys=_ECOGYM_NON_PYTABKIT_STRIP_KEYS))
             probe.fit(x_col[tr], y[tr, col], eval_set=(x_col[va], y[va, col]), early_stopping_rounds=25, verbose=False)
             raw_best = probe.get_best_iteration()
             return (int(raw_best) + 1) if raw_best is not None else 0
