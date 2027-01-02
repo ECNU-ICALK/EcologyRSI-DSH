@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -980,7 +981,10 @@ class TestV20IntelDiscoveryModeBFixes(unittest.TestCase):
                 captured["profile"] = (kwargs["root"] / "work" / "TASK_PROFILE.md").read_text(encoding="utf-8")
                 return Session("finished", 0, False, 1, 10, 10, 0, 0, 0, 0, "done", {}, {})
 
-            with patch("ecogym.episodes.models.catalog.probe_capabilities", return_value=fake_caps):
+            with (
+                patch("ecogym.episodes.models.catalog.probe_capabilities", return_value=fake_caps),
+                patch.dict(os.environ, {"ECOGYM_ACQUIRED_MODELS_DIR": str(root / "empty_acquired")}),
+            ):
                 discover_methods(
                     root=root / "disc",
                     trajectory=traj,

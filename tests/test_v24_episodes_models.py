@@ -985,7 +985,9 @@ class TestV24Task3ModeBAcquiredModelsDiscoveryAndCompanionWarning(unittest.TestC
                 )
 
                 old_cache = dict(worker_main_mod._MODEL_CACHE)
+                old_fb = dict(worker_main_mod._MODEL_HF_FALLBACK_INFO)
                 worker_main_mod._MODEL_CACHE.clear()
+                worker_main_mod._MODEL_HF_FALLBACK_INFO.clear()
                 try:
                     with mock.patch.dict(
                         sys.modules,
@@ -1003,6 +1005,8 @@ class TestV24Task3ModeBAcquiredModelsDiscoveryAndCompanionWarning(unittest.TestC
                 finally:
                     worker_main_mod._MODEL_CACHE.clear()
                     worker_main_mod._MODEL_CACHE.update(old_cache)
+                    worker_main_mod._MODEL_HF_FALLBACK_INFO.clear()
+                    worker_main_mod._MODEL_HF_FALLBACK_INFO.update(old_fb)
 
                 self.assertEqual(seen_tf, [str(tf_dir.resolve())])
                 self.assertEqual(seen_ch, [str(ch_dir.resolve()), "amazon/chronos-3-small"])

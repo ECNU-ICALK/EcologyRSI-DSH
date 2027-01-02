@@ -814,6 +814,8 @@ def evaluate_pareto_probe_repair(
         or isinstance(task_count, bool)
         or isinstance(positive_task_count, bool)
         or isinstance(dip_below_tie_count, bool)
+        or isinstance(min_task_delta, bool)
+        or isinstance(task_cap, bool)
         or task_count < PARETO_PROBE_REPAIR_FULL_MIN_TASKS
         or positive_task_count < 0
         or positive_task_count > task_count

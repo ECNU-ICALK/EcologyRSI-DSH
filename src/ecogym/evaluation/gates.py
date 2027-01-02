@@ -1339,20 +1339,7 @@ def evaluate_candidate_gates(
             for gname in group_rates:
                 inc_g = inc_group_rates.get(gname)
                 if inc_g is not None:
-                    if eff_det_full:
-                        # Deterministic full-suite check enforces per-group non-regression up to
-                        # min_rate so groups near/below the suite target cannot regress silently
-                        # without over-ratcheting healthy groups above min_rate.
-                        g_cap = min_rate if min_rate is not None else required_rate
-                        g_nonreg = max(0.0, min(g_cap, inc_g - eff_tol))
-                        req_group_rates[gname] = round(
-                            max(base_auto_floor, g_nonreg)
-                            if inc_g + _RATE_EPS >= base_auto_floor
-                            else g_nonreg,
-                            4,
-                        )
-                    else:
-                        req_group_rates[gname] = round(max(0.0, min(inc_g - eff_tol, base_auto_floor)), 4)
+                    req_group_rates[gname] = round(max(0.0, min(inc_g - eff_tol, base_auto_floor)), 4)
                 else:
                     req_group_rates[gname] = unknown_auto_floor
             req_group_rate = round(min(req_group_rates.values()), 4) if req_group_rates else unknown_auto_floor

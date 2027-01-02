@@ -880,6 +880,30 @@ class TestV46RC12ParetoProbeRepairNoiseToleranceAndINV8(unittest.TestCase):
                 f"Expected reject at scale={scale}",
             )
 
+        # P2-3: Fail-closed bool rejection on min_task_delta and task_cap (bool is a subclass of int!)
+        bool_base = dict(
+            require_probes=True,
+            allow_pareto=True,
+            mean_delta=0.012,
+            ci_lo=-0.001,
+            min_delta=0.005,
+            all_non_regressing_tie=False,
+            hard_gates_passed=True,
+            score_reason="interval_crosses_zero",
+            probe_pass_rate=1.0,
+            incumbent_probe_pass_rate=0.9167,
+            active_control_pass_rate=1.0,
+            incumbent_active_control_pass_rate=0.9167,
+            zero_diagnostic_violations=True,
+            positive_task_count=6,
+            task_count=8,
+            dip_below_tie_count=1,
+        )
+        self.assertFalse(evaluate_pareto_probe_repair(**bool_base, task_cap=0.03, min_task_delta=True))
+        self.assertFalse(evaluate_pareto_probe_repair(**bool_base, task_cap=0.03, min_task_delta=False))
+        self.assertFalse(evaluate_pareto_probe_repair(**bool_base, task_cap=True, min_task_delta=-0.001))
+        self.assertFalse(evaluate_pareto_probe_repair(**bool_base, task_cap=False, min_task_delta=-0.001))
+
         # Bonferroni monotonicity: k=1 -> k=4 strictly lowers ci_lo and never flips reject -> adopt
         gates = SuiteGates(
             min_delta=0.005,

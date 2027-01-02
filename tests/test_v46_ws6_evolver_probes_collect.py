@@ -783,7 +783,8 @@ class TestV46RC16DeterministicFullSuiteProbePrecheck(unittest.TestCase):
         self.assertTrue(v_sub.ok, v_sub)
         self.assertTrue(any("screen_probe_below_outer_target:" in w for w in v_sub.warnings))
 
-        # 2) Full-suite deterministic screen (deterministic_full_suite=True) HARD-BLOCKS!
+        # 2) Full-suite deterministic screen (deterministic_full_suite=True) enforces exact 1:1 parity
+        #    with mode="outer" (eliminating 0.10 jitter tolerance) and HARD-BLOCKS the GH1 overall regression!
         v_det = evaluate_candidate_gates(
             cand_reg_probes,
             None,
@@ -795,25 +796,37 @@ class TestV46RC16DeterministicFullSuiteProbePrecheck(unittest.TestCase):
             ac_screen_jitter_tol=0.0,
             deterministic_full_suite=True,
         )
+        v_outer_reg = evaluate_candidate_gates(
+            cand_reg_probes,
+            None,
+            policy,
+            task_groups=groups,
+            incumbent_probes=inc_probes,
+            mode="outer",
+        )
         self.assertFalse(v_det.ok)
         self.assertFalse(v_det.probe_passed)
+        self.assertEqual(v_det.probe_passed, v_outer_reg.probe_passed)
         self.assertAlmostEqual(v_det.required_probe_pass_rate or 0.0, 0.7883, places=4)
-        self.assertAlmostEqual(v_det.required_group_probe_pass_rates["grp_a"], 0.6967, places=4)
+        self.assertEqual(v_det.required_group_probe_pass_rates, v_outer_reg.required_group_probe_pass_rates)
+        self.assertAlmostEqual(v_det.required_group_probe_pass_rates["grp_a"], 0.5883, places=4)
         self.assertTrue(any(b.startswith("probe_outer_target_regression:") for b in v_det.blockers), v_det.blockers)
-        self.assertTrue(any("probe_group_floor_failed:grp_a=" in b for b in v_det.blockers), v_det.blockers)
         self.assertIn("suite.grp_a_2@1", v_det.probe_failures)
         self.assertIn("p_ctrl_regressed", v_det.probe_failures["suite.grp_a_2@1"])
 
-        # 3) Group-only regression masked by overall average (grp_a 0.7167 -> 0.6667, grp_b 0.90 -> 0.95) -> BLOCKED!
-        cand_grp_only, _ = self._gh1_like_probes(
+        # 3a) P1-2 Screen-vs-Outer parity invariant (screen MUST NEVER be stricter than outer!):
+        #     GH1-like (min_rate=0.70, inc grp_a=0.7167, grp_b=0.90, overall=0.8083):
+        #     cand grp_a=0.6667, grp_b=0.95 (overall=0.8083) passes mode="outer" (base_auto_floor=0.5883)
+        #     and MUST ALSO pass mode="screen", deterministic_full_suite=True!
+        cand_grp_tradeoff, _ = self._gh1_like_probes(
             a_rates=(0.80, 0.60, 0.60, 0.6667),
             b_rates=(1.00, 0.80, 1.00, 1.00),
             ac_rates_a=(0.75, 0.75, 1.00, 0.75),
             ac_rates_b=(1.00, 1.00, 1.00, 1.00),
             failed_map={"suite.grp_a_2@1": ["p_grp_a_drop"]},
         )
-        v_grp = evaluate_candidate_gates(
-            cand_grp_only,
+        v_trade_screen = evaluate_candidate_gates(
+            cand_grp_tradeoff,
             None,
             policy,
             task_groups=groups,
@@ -822,9 +835,85 @@ class TestV46RC16DeterministicFullSuiteProbePrecheck(unittest.TestCase):
             screen_jitter_tol=0.10,
             deterministic_full_suite=True,
         )
-        self.assertFalse(v_grp.ok)
-        self.assertTrue(any("probe_group_floor_failed:grp_a=" in b for b in v_grp.blockers), v_grp.blockers)
-        self.assertIn("p_grp_a_drop", v_grp.probe_failures.get("suite.grp_a_2@1", ()))
+        v_trade_outer = evaluate_candidate_gates(
+            cand_grp_tradeoff,
+            None,
+            policy,
+            task_groups=groups,
+            incumbent_probes=inc_probes,
+            mode="outer",
+        )
+        self.assertTrue(v_trade_outer.ok, v_trade_outer)
+        self.assertEqual(v_trade_screen.ok, v_trade_outer.ok, (v_trade_screen, v_trade_outer))
+        self.assertEqual(v_trade_screen.required_group_probe_pass_rates, v_trade_outer.required_group_probe_pass_rates)
+
+        # 3b) Second P1-2 parity case: min_rate=0.85, inc g1=0.90, g2=0.82 (overall=0.86) ->
+        #     cand g1=0.82, g2=0.92 (overall=0.87) passes outer (req_grp=0.65) and MUST pass det screen!
+        policy_85 = GatePolicy(
+            require_probes=True,
+            min_probe_pass_rate=0.85,
+            probe_regression_tol=0.02,
+            max_diagnostic_violation_rate=0.05,
+        )
+        g85 = {"t1": "g1", "t2": "g2"}
+        inc_85 = {
+            "t1": {"passed": 9, "total": 10, "evaluated": 10, "pass_rate": 0.90, "status": "ok"},
+            "t2": {"passed": 41, "total": 50, "evaluated": 50, "pass_rate": 0.82, "status": "ok"},
+        }
+        cand_85 = {
+            "t1": {"passed": 41, "total": 50, "evaluated": 50, "pass_rate": 0.82, "status": "ok"},
+            "t2": {"passed": 46, "total": 50, "evaluated": 50, "pass_rate": 0.92, "status": "ok"},
+        }
+        v85_outer = evaluate_candidate_gates(
+            cand_85, None, policy_85, task_groups=g85, incumbent_probes=inc_85, mode="outer"
+        )
+        v85_screen = evaluate_candidate_gates(
+            cand_85,
+            None,
+            policy_85,
+            task_groups=g85,
+            incumbent_probes=inc_85,
+            mode="screen",
+            screen_jitter_tol=0.10,
+            deterministic_full_suite=True,
+        )
+        self.assertTrue(v85_outer.ok, v85_outer)
+        self.assertTrue(v85_screen.ok, v85_screen)
+        self.assertEqual(v85_screen.required_group_probe_pass_rates, v85_outer.required_group_probe_pass_rates)
+
+        # 3c) Group collapse below base_auto_floor (0.5883) masked by high grp_b is still blocked!
+        cand_grp_collapse, _ = self._gh1_like_probes(
+            a_rates=(0.60, 0.50, 0.50, 0.50),
+            b_rates=(1.00, 1.00, 1.00, 1.00),
+            ac_rates_a=(0.75, 0.75, 1.00, 0.75),
+            ac_rates_b=(1.00, 1.00, 1.00, 1.00),
+            failed_map={"suite.grp_a_2@1": ["p_grp_a_collapse"]},
+        )
+        v_col_screen = evaluate_candidate_gates(
+            cand_grp_collapse,
+            None,
+            policy,
+            task_groups=groups,
+            incumbent_probes=inc_probes,
+            mode="screen",
+            screen_jitter_tol=0.10,
+            deterministic_full_suite=True,
+        )
+        v_col_outer = evaluate_candidate_gates(
+            cand_grp_collapse,
+            None,
+            policy,
+            task_groups=groups,
+            incumbent_probes=inc_probes,
+            mode="outer",
+        )
+        self.assertFalse(v_col_outer.ok)
+        self.assertFalse(v_col_screen.ok)
+        self.assertTrue(
+            any("probe_group_floor_failed:grp_a=" in b for b in v_col_screen.blockers),
+            v_col_screen.blockers,
+        )
+        self.assertIn("p_grp_a_collapse", v_col_screen.probe_failures.get("suite.grp_a_2@1", ()))
 
         # 4) Parity & probe-improving (pareto_probe_repair) candidates PASS cleanly!
         v_parity = evaluate_candidate_gates(
@@ -879,7 +968,8 @@ class TestV46RC16DeterministicFullSuiteProbePrecheck(unittest.TestCase):
         self.assertIn("suite.grp_b_3@1", v_hi_reg.probe_failures)
         self.assertIn("p_high_task_lost", v_hi_reg.probe_failures["suite.grp_b_3@1"])
 
-        # 4c) Already-weak group (< 0.70, e.g. 0.6167) blocks further regression (0.5667) while allowing repair!
+        # 4c) Already-weak group (< 0.70, e.g. 0.6167) blocks further regression dragging overall below
+        #     outer target (or below base_auto_floor), while allowing repair!
         weak_inc, _ = self._gh1_like_probes(
             a_rates=(0.60, 0.60, 0.60, 0.6667),
             b_rates=(0.80, 0.80, 1.00, 1.00),
@@ -887,7 +977,7 @@ class TestV46RC16DeterministicFullSuiteProbePrecheck(unittest.TestCase):
             ac_rates_b=(1.00, 1.00, 1.00, 1.00),
         )
         weak_reg, _ = self._gh1_like_probes(
-            a_rates=(0.60, 0.60, 0.40, 0.6667),
+            a_rates=(0.50, 0.50, 0.40, 0.6667),
             b_rates=(0.80, 0.80, 1.00, 1.00),
             ac_rates_a=(0.75, 0.75, 0.75, 0.75),
             ac_rates_b=(1.00, 1.00, 1.00, 1.00),
@@ -903,7 +993,17 @@ class TestV46RC16DeterministicFullSuiteProbePrecheck(unittest.TestCase):
             screen_jitter_tol=0.10,
             deterministic_full_suite=True,
         )
+        v_weak_reg_outer = evaluate_candidate_gates(
+            weak_reg,
+            None,
+            policy,
+            task_groups=groups,
+            incumbent_probes=weak_inc,
+            mode="outer",
+        )
         self.assertFalse(v_weak_reg.ok)
+        self.assertFalse(v_weak_reg_outer.ok)
+        self.assertEqual(v_weak_reg.required_group_probe_pass_rates, v_weak_reg_outer.required_group_probe_pass_rates)
         self.assertTrue(any("probe_group_floor_failed:grp_a=" in b for b in v_weak_reg.blockers))
 
         v_weak_repair = evaluate_candidate_gates(
@@ -1013,7 +1113,7 @@ class TestV46RC16DeterministicFullSuiteProbePrecheck(unittest.TestCase):
             prob_txt = " | ".join(chk_bad["problems"])
             self.assertIn("env_neg_lowers_y", prob_txt)
             self.assertIn("75.00%", prob_txt)
-            self.assertIn("grp_a", prob_txt)
+            self.assertIn("suite.ga_0@1", prob_txt)
 
             # screen_templates(scope="fast") keeps 0.10 jitter (0.78 >= 0.69 -> advisory only, no hard warning!)
             vdir = tools.work / "variants" / "v_reg"

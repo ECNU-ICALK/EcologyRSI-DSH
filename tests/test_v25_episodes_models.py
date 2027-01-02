@@ -980,7 +980,9 @@ class TestV25Task3HardenDirHasModelFilesAndHubFallback(unittest.TestCase):
             )
 
             old_cache = dict(worker_main_mod._MODEL_CACHE)
+            old_fb = dict(worker_main_mod._MODEL_HF_FALLBACK_INFO)
             worker_main_mod._MODEL_CACHE.clear()
+            worker_main_mod._MODEL_HF_FALLBACK_INFO.clear()
             try:
                 with (
                     mock.patch.dict(os.environ, {"ECOGYM_ACQUIRED_MODELS_DIR": str(acq_root)}, clear=False),
@@ -994,6 +996,8 @@ class TestV25Task3HardenDirHasModelFilesAndHubFallback(unittest.TestCase):
             finally:
                 worker_main_mod._MODEL_CACHE.clear()
                 worker_main_mod._MODEL_CACHE.update(old_cache)
+                worker_main_mod._MODEL_HF_FALLBACK_INFO.clear()
+                worker_main_mod._MODEL_HF_FALLBACK_INFO.update(old_fb)
 
             self.assertIsInstance(pipe, _FakeChronosPipe)
             self.assertIsInstance(model, _FakeTimesFM)

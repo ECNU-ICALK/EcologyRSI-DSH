@@ -127,6 +127,7 @@ class ModelHealth:
         self._real_success_since_recovery: bool = True
         self._real_success_seq: int = 0
         self._outage_outcomes: dict[int, tuple[str, str]] = {}
+        self._outage_is_quota: dict[int, bool] = {}
         self._outage_gave_up: tuple[int, tuple[str, bool, bool]] | None = None
         self._gates: list[weakref.ref[ServiceGate]] = []
 
@@ -190,6 +191,8 @@ class ModelHealth:
         with self._cond:
             if not self._up.is_set():
                 self._quota_exhausted = True
+                if self._outage_id > 0:
+                    self._outage_is_quota[self._outage_id] = True
                 if note and not self._note:
                     self._note = note[:500]
                 self._epoch += 1
@@ -239,23 +242,40 @@ class ModelHealth:
         with self._lock:
             return self._real_success_seq
 
-    def record_success(self) -> None:
-        """Record a real non-probe answered call, clearing cross-outage quota flap memory."""
+    def quota_recovery_state(self) -> tuple[bool, int]:
+        """Atomically return ``(real_success_since_recovery, real_success_seq)``."""
 
-        if (
-            self._real_success_since_recovery
-            and self._quota_flap_count == 0
-            and self._quota_outage_origin_at == 0.0
-            and not self._last_outage_was_quota
-        ):
-            return
+        with self._lock:
+            return self._real_success_since_recovery, self._real_success_seq
+
+    def outage_was_quota(self, outage_id: int) -> bool:
+        """Return whether ``outage_id`` was recorded as a quota-exhausted outage."""
+
+        with self._lock:
+            if outage_id == self._outage_id and self._quota_exhausted:
+                return True
+            return bool(self._outage_is_quota.get(outage_id, False))
+
+    def record_success(self) -> None:
+        """Record a real non-probe answered call, clearing cross-outage quota flap state.
+
+        Retains ``_last_quota_recovery_at`` / ``_last_outage_was_quota`` for ``QUOTA_FLAP_WINDOW_SECONDS``
+        so a micro-balance allowing one transient reply before collapsing again within 5 minutes still
+        counts as a flap, and clears them once sustained traffic exceeds the flap window.
+        """
+
+        now = time.monotonic()
         with self._cond:
             self._real_success_since_recovery = True
             self._real_success_seq += 1
             self._quota_flap_count = 0
-            self._last_quota_recovery_at = 0.0
             self._quota_outage_origin_at = 0.0
-            self._last_outage_was_quota = False
+            if (
+                self._last_quota_recovery_at > 0.0
+                and (now - self._last_quota_recovery_at) > QUOTA_FLAP_WINDOW_SECONDS
+            ):
+                self._last_quota_recovery_at = 0.0
+                self._last_outage_was_quota = False
             if self._up.is_set() and self._quota_exhausted:
                 self._quota_exhausted = False
 
@@ -308,6 +328,9 @@ class ModelHealth:
                 self._status = "down"
                 self._note = note
                 self._quota_exhausted = is_quota
+                self._outage_is_quota[self._outage_id] = is_quota
+                if len(self._outage_is_quota) > 32:
+                    self._outage_is_quota.pop(min(self._outage_is_quota), None)
                 self._last_probe_at = now
                 if is_quota:
                     quota_cap = _quota_probe_cap()
@@ -322,6 +345,8 @@ class ModelHealth:
                 self._cond.notify_all()
             elif is_quota and not self._quota_exhausted:
                 self._quota_exhausted = True
+                if self._outage_id > 0:
+                    self._outage_is_quota[self._outage_id] = True
                 if self._quota_outage_origin_at <= 0.0:
                     self._quota_outage_origin_at = now
                 if note:
@@ -384,6 +409,8 @@ class ModelHealth:
                 self._status = state
                 if providers.is_quota_exhausted_error(None, note):
                     self._quota_exhausted = True
+                    if self._outage_id > 0:
+                        self._outage_is_quota[self._outage_id] = True
                 self._consecutive_ok = 0
                 self._consecutive_fail += 1
             self._epoch += 1
@@ -450,6 +477,7 @@ class ModelHealth:
                 self._status = state
                 if providers.is_quota_exhausted_error(None, note):
                     self._quota_exhausted = True
+                    self._outage_is_quota[outage_id] = True
                 self._consecutive_ok = 0
                 self._consecutive_fail += 1
                 if self._quota_exhausted:
@@ -556,8 +584,8 @@ class ServiceGate:
         self._since = 0.0
         self._segment_since = 0.0
         self._quota_flap_since = 0.0
-        self._last_quota_end_at = 0.0
         self._quota_recovery_success_seq = -1
+        self._active_outage_is_quota: bool = False
         self._probes = 0
         self._last_probe_seq = 0
         self._active_outage_id: int | None = None
@@ -602,7 +630,6 @@ class ServiceGate:
         self._health.record_success()
         with self._lock:
             self._quota_flap_since = 0.0
-            self._last_quota_end_at = 0.0
             self._quota_recovery_success_seq = self._health.real_success_seq
 
     def _refused(self, note: str) -> ServiceDown:
@@ -619,7 +646,11 @@ class ServiceGate:
         quota_exhausted: bool = False,
     ) -> None:
         payload: dict[str, Any] | None = None
-        is_quota = bool(quota_exhausted) or self._health.quota_exhausted
+        is_quota = (
+            bool(quota_exhausted)
+            or self._health.quota_exhausted
+            or self._health.outage_was_quota(outage_id)
+        )
         health_success_seq = self._health.real_success_seq
         flap_count = self._health.quota_flap_count if is_quota else 0
         with self._lock:
@@ -631,9 +662,9 @@ class ServiceGate:
                 )
                 if real_success_seen:
                     self._quota_flap_since = 0.0
-                    self._last_quota_end_at = 0.0
                 is_quota_flap = bool(is_quota and self._quota_flap_since > 0.0 and not real_success_seen)
                 self._active_outage_id = outage_id
+                self._active_outage_is_quota = bool(is_quota)
                 self._segment_since = now
                 if is_quota_flap:
                     # Preserve cumulative outage clock origin across quota recovery flaps so the outage
@@ -643,7 +674,6 @@ class ServiceGate:
                     self._since = now
                     if not is_quota:
                         self._quota_flap_since = 0.0
-                        self._last_quota_end_at = 0.0
                 self._probes = 1
                 self._last_probe_seq = probe_seq
                 payload = {
@@ -654,6 +684,8 @@ class ServiceGate:
                     **({"quota_exhausted": True} if is_quota else {}),
                     **({"flap_count": flap_count} if flap_count > 0 else {}),
                 }
+            elif is_quota:
+                self._active_outage_is_quota = True
         if payload is not None:
             self.log("outage_started", payload)
 
@@ -667,28 +699,31 @@ class ServiceGate:
         quota_exhausted: bool = False,
     ) -> None:
         payload: dict[str, Any] | None = None
-        is_quota = bool(quota_exhausted) or (
-            bool(gave_up[2]) if (gave_up is not None and len(gave_up) > 2) else False
-        )
-        health_success_seq = self._health.real_success_seq
+        real_success_since_recovery, health_success_seq = self._health.quota_recovery_state()
+        health_outage_quota = self._health.outage_was_quota(outage_id)
         with self._lock:
             if gave_up is not None and self._gave_up is None:
                 self._gave_up = gave_up
             if self._active_outage_id == outage_id:
+                is_quota = (
+                    bool(quota_exhausted)
+                    or self._active_outage_is_quota
+                    or health_outage_quota
+                    or (bool(gave_up[2]) if (gave_up is not None and len(gave_up) > 2) else False)
+                )
                 now = time.monotonic()
                 seg_origin = self._segment_since if self._segment_since > 0.0 else self._since
                 waited = max(0.0, now - seg_origin)
                 self._total_outage_seconds += waited
                 probes = self._probes
                 self._active_outage_id = None
+                self._active_outage_is_quota = False
                 self._segment_since = 0.0
-                if recovered and is_quota:
+                if recovered and is_quota and not real_success_since_recovery:
                     self._quota_flap_since = self._since
-                    self._last_quota_end_at = now
                     self._quota_recovery_success_seq = health_success_seq
                 else:
                     self._quota_flap_since = 0.0
-                    self._last_quota_end_at = 0.0
                 payload = {
                     "model": self.ref,
                     "recovered": recovered,

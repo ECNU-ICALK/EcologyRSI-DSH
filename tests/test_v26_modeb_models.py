@@ -1266,17 +1266,21 @@ def predict(weights, history, spec, future=None):
                 fake_tirex_pkg.TimeseriesType = object()
                 worker_mod._MODEL_CACHE.clear()
                 worker_mod._MODEL_DEVICE_USED.clear()
-                with (
-                    mock.patch.dict(sys.modules, {"tirex2": fake_tirex_pkg}),
-                    mock.patch.object(worker_mod, "_resolve_acquired_hf_source", return_value="NX-AI/TiRex-2"),
-                ):
-                    loaded_t = worker_mod._load_tirex2("cuda")
-                    self.assertIsInstance(loaded_t, tuple)
-                    self.assertEqual(len(loaded_t), 2)
-                    self.assertEqual(worker_mod._MODEL_DEVICE_USED.get("tirex2::cuda"), "cpu")
-                    self.assertIn("tirex2::cpu", worker_mod._MODEL_CACHE)
-                worker_mod._MODEL_CACHE.clear()
-                worker_mod._MODEL_DEVICE_USED.clear()
+                worker_mod._MODEL_HF_FALLBACK_INFO.clear()
+                try:
+                    with (
+                        mock.patch.dict(sys.modules, {"tirex2": fake_tirex_pkg}),
+                        mock.patch.object(worker_mod, "_resolve_acquired_hf_source", return_value="NX-AI/TiRex-2"),
+                    ):
+                        loaded_t = worker_mod._load_tirex2("cuda")
+                        self.assertIsInstance(loaded_t, tuple)
+                        self.assertEqual(len(loaded_t), 2)
+                        self.assertEqual(worker_mod._MODEL_DEVICE_USED.get("tirex2::cuda"), "cpu")
+                        self.assertIn("tirex2::cpu", worker_mod._MODEL_CACHE)
+                finally:
+                    worker_mod._MODEL_CACHE.clear()
+                    worker_mod._MODEL_DEVICE_USED.clear()
+                    worker_mod._MODEL_HF_FALLBACK_INFO.clear()
 
                 # 9) _ARTIFACT_MODEL_LRU includes manifest digest so updated manifest doesn't collide!
                 w_npz = root / "art_lru.npz"
@@ -1901,18 +1905,22 @@ print(json.dumps({
                 fake_t2.TimeseriesType = object()
                 worker_mod._MODEL_CACHE.clear()
                 worker_mod._MODEL_DEVICE_USED.clear()
-                with (
-                    mock.patch.dict(sys.modules, {"tirex2": fake_t2}),
-                    mock.patch.object(worker_mod, "_resolve_acquired_hf_source", return_value="NX-AI/TiRex-2"),
-                ):
-                    r1 = worker_mod._load_tirex2("cuda")
-                    calls_after_first = load_calls["n"]
-                    r2 = worker_mod._load_tirex2("cuda")
-                    self.assertIs(r1, r2)
-                    self.assertEqual(load_calls["n"], calls_after_first)
-                    self.assertEqual(worker_mod._MODEL_DEVICE_USED.get("tirex2::cuda"), "cpu")
-                worker_mod._MODEL_CACHE.clear()
-                worker_mod._MODEL_DEVICE_USED.clear()
+                worker_mod._MODEL_HF_FALLBACK_INFO.clear()
+                try:
+                    with (
+                        mock.patch.dict(sys.modules, {"tirex2": fake_t2}),
+                        mock.patch.object(worker_mod, "_resolve_acquired_hf_source", return_value="NX-AI/TiRex-2"),
+                    ):
+                        r1 = worker_mod._load_tirex2("cuda")
+                        calls_after_first = load_calls["n"]
+                        r2 = worker_mod._load_tirex2("cuda")
+                        self.assertIs(r1, r2)
+                        self.assertEqual(load_calls["n"], calls_after_first)
+                        self.assertEqual(worker_mod._MODEL_DEVICE_USED.get("tirex2::cuda"), "cpu")
+                finally:
+                    worker_mod._MODEL_CACHE.clear()
+                    worker_mod._MODEL_DEVICE_USED.clear()
+                    worker_mod._MODEL_HF_FALLBACK_INFO.clear()
             finally:
                 broker.close()
 

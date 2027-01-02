@@ -805,13 +805,18 @@ class TestV33AcquisitionExecutionContract(unittest.TestCase):
             )()
             fake_torch = type("FakeTorch", (), {"float32": "f32", "bfloat16": "bf16"})()
 
+            old_fb = dict(wm._MODEL_HF_FALLBACK_INFO)
             wm._MODEL_CACHE.clear()
-            with (
-                mock.patch.dict(os.environ, {"ECOGYM_ACQUIRED_MODELS_DIR": str(acq_root)}),
-                mock.patch.dict(sys.modules, {"chronos": fake_chronos, "torch": fake_torch}),
-            ):
-                loaded = wm._load_chronos("amazon/chronos-bolt-small", "cpu")
-            wm._MODEL_CACHE.clear()
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"ECOGYM_ACQUIRED_MODELS_DIR": str(acq_root)}),
+                    mock.patch.dict(sys.modules, {"chronos": fake_chronos, "torch": fake_torch}),
+                ):
+                    loaded = wm._load_chronos("amazon/chronos-bolt-small", "cpu")
+            finally:
+                wm._MODEL_CACHE.clear()
+                wm._MODEL_HF_FALLBACK_INFO.clear()
+                wm._MODEL_HF_FALLBACK_INFO.update(old_fb)
             self.assertEqual(Path(loaded["loaded_from"]).resolve(), local_dir.resolve())
             self.assertTrue(loaded["kw"].get("local_files_only"))
             self.assertEqual(calls[0][0], "BaseChronosPipeline")

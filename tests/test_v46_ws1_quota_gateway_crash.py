@@ -63,6 +63,7 @@ from ecogym.episodes.runner import EpisodeConfig, _gateway_telemetry, _provider_
 from ecogym.evolution import lifecycle
 from ecogym.evolution.lifecycle import (
     PROBE_EVERY,
+    QUOTA_FLAP_WINDOW_SECONDS,
     QUOTA_PROBE_MAX_EVERY,
     ModelHealth,
     ServiceDown,
@@ -306,6 +307,128 @@ class TestRC1QuotaProbeParityAndFlapSuppression(unittest.TestCase):
                 self.assertEqual(health.quota_flap_count, 0)
             finally:
                 gw.close()
+
+    def test_concurrent_waiter_and_multigate_race_preserves_quota_flap_clock_and_real_success_guard(self) -> None:
+        """P1-1: Non-probing waiter waking after finish_probe clears health._quota_exhausted MUST NOT
+        wipe ServiceGate._quota_flap_since or drop quota_exhausted from outage_ended; conversely, if a
+        real non-probe reply succeeded before _finish_local_outage, _quota_flap_since MUST NOT be armed."""
+
+        # Part A: Multi-threaded concurrent waiter racing ahead of prober after finish_probe()
+        logs_a: list[tuple[str, dict]] = []
+        health_a = ModelHealth("v46test/p1-1-concurrent-waiter", recovery_required_probes=1)
+        gate_a = ServiceGate(
+            "v46test/p1-1-concurrent-waiter", 60.0, lambda k, b: logs_a.append((k, b)), health=health_a
+        )
+        logs_b: list[tuple[str, dict]] = []
+        gate_b = ServiceGate(
+            "v46test/p1-1-concurrent-waiter", 60.0, lambda k, b: logs_b.append((k, b)), health=health_a
+        )
+
+        self.assertTrue(gate_a.confirm(f"429: {QUOTA_429_BODY}"))
+        self.assertTrue(gate_b.confirm(f"429: {QUOTA_429_BODY}"))
+        first_since_a = gate_a._since
+        first_since_b = gate_b._since
+        self.assertGreater(first_since_a, 0.0)
+        self.assertGreater(first_since_b, 0.0)
+
+        probe_finished_ev = threading.Event()
+        waiters_done_ev = threading.Event()
+        orig_finish_probe = health_a.finish_probe
+
+        def _slow_prober_finish_probe(outage_id: int, state: str, note: str) -> int:
+            seq = orig_finish_probe(outage_id, state, note)
+            # Health is now UP with health._quota_exhausted == False! Hold the prober so concurrent
+            # non-probing waiters wake up FIRST and call _finish_local_outage(..., quota_exhausted=False).
+            probe_finished_ev.set()
+            waiters_done_ev.wait(timeout=3.0)
+            return seq
+
+        waiter_errors: list[BaseException] = []
+
+        def _run_waiter(g: ServiceGate) -> None:
+            try:
+                g.wait(threading.Event())
+            except BaseException as exc:
+                waiter_errors.append(exc)
+
+        with (
+            patch.object(lifecycle, "PROBE_EVERY", 0.01),
+            patch.object(lifecycle, "PROBE_MAX_EVERY", 0.02),
+            patch.object(health_a, "finish_probe", side_effect=_slow_prober_finish_probe),
+            patch("ecogym.evolution.lifecycle.providers.answers", return_value=("ok", "ok")),
+        ):
+            t_prober = threading.Thread(target=_run_waiter, args=(gate_a,))
+            t_prober.start()
+            self.assertTrue(probe_finished_ev.wait(timeout=3.0))
+            # Now run a 2nd waiter on gate_a AND gate_b while prober is paused before _finish_local_outage!
+            t_waiter_a2 = threading.Thread(target=_run_waiter, args=(gate_a,))
+            t_waiter_b = threading.Thread(target=_run_waiter, args=(gate_b,))
+            t_waiter_a2.start()
+            t_waiter_b.start()
+            t_waiter_a2.join(timeout=3.0)
+            t_waiter_b.join(timeout=3.0)
+            waiters_done_ev.set()
+            t_prober.join(timeout=3.0)
+
+        self.assertEqual(waiter_errors, [])
+        ended_a = [b for k, b in logs_a if k == "outage_ended"]
+        ended_b = [b for k, b in logs_b if k == "outage_ended"]
+        self.assertEqual(len(ended_a), 1)
+        self.assertEqual(len(ended_b), 1)
+        self.assertTrue(ended_a[0].get("quota_exhausted"), ended_a[0])
+        self.assertTrue(ended_b[0].get("quota_exhausted"), ended_b[0])
+        self.assertAlmostEqual(gate_a._quota_flap_since, first_since_a, places=6)
+        self.assertAlmostEqual(gate_b._quota_flap_since, first_since_b, places=6)
+
+        # Next quota 429 flap MUST preserve cumulative _since on BOTH gates!
+        self.assertTrue(gate_a.confirm(f"429: {QUOTA_429_BODY}"))
+        self.assertTrue(gate_b.confirm(f"429: {QUOTA_429_BODY}"))
+        self.assertAlmostEqual(gate_a._since, first_since_a, places=6)
+        self.assertAlmostEqual(gate_b._since, first_since_b, places=6)
+
+        # Part B: Opposite race — real non-probe traffic succeeds BEFORE _finish_local_outage runs:
+        # _quota_flap_since MUST remain 0.0 (not falsely armed)!
+        logs_c: list[tuple[str, dict]] = []
+        health_c = ModelHealth("v46test/p1-1-real-success-race", recovery_required_probes=1)
+        gate_c = ServiceGate(
+            "v46test/p1-1-real-success-race", 60.0, lambda k, b: logs_c.append((k, b)), health=health_c
+        )
+        self.assertTrue(gate_c.confirm(f"429: {QUOTA_429_BODY}"))
+        oid_c = gate_c._active_outage_id
+        assert oid_c is not None
+        health_c.finish_probe(oid_c, "ok", "ok")
+        health_c.record_success()  # Real non-probe reply succeeds before gate_c calls _finish_local_outage!
+        gate_c._finish_local_outage(oid_c, recovered=True, note="ok", quota_exhausted=True)
+        self.assertEqual(gate_c._quota_flap_since, 0.0)
+
+    def test_quota_flap_window_applies_to_short_lived_real_success_and_clears_after_window(self) -> None:
+        """P2-1: Transient real reply followed by quota 429 within QUOTA_FLAP_WINDOW_SECONDS counts as a flap;
+        sustained traffic past QUOTA_FLAP_WINDOW_SECONDS resets cleanly to a fresh outage."""
+
+        now = [2000.0]
+        health = ModelHealth("v46test/p2-1-flap-window", recovery_required_probes=1)
+        with patch("ecogym.evolution.lifecycle.time.monotonic", side_effect=lambda: now[0]):
+            oid1 = health.mark_down(QUOTA_429_BODY, quota_exhausted=True)
+            now[0] += 120.0
+            health.finish_probe(oid1, "ok", "ok")
+            # 1 real reply succeeds immediately, then quota 429 hits 60s later (<= 300s flap window)
+            now[0] += 5.0
+            health.record_success()
+            self.assertEqual(health.quota_flap_count, 0)
+            now[0] += 60.0
+            oid2 = health.mark_down(QUOTA_429_BODY, quota_exhausted=True)
+            self.assertEqual(health.quota_flap_count, 1)
+            self.assertAlmostEqual(health.next_probe_at - now[0], 240.0, places=3)
+
+            # Recover again, real traffic succeeds and stays healthy > QUOTA_FLAP_WINDOW_SECONDS
+            now[0] += 240.0
+            health.finish_probe(oid2, "ok", "ok")
+            now[0] += 10.0
+            health.record_success()
+            now[0] += QUOTA_FLAP_WINDOW_SECONDS + 30.0
+            health.mark_down(QUOTA_429_BODY, quota_exhausted=True)
+            self.assertEqual(health.quota_flap_count, 0)
+            self.assertAlmostEqual(health.next_probe_at - now[0], 120.0, places=3)
 
 
 class TestRC2SlowStreamGatewayAndLocalQueueAccounting(unittest.TestCase):
@@ -658,6 +781,25 @@ class TestRC2SlowStreamGatewayAndLocalQueueAccounting(unittest.TestCase):
                     self.assertIn("semantic_events=0", str(rec.get("error") or ""))
                 finally:
                     gw_dead.close()
+
+                # Case C2 (P2-2): OpenAI Responses string deltas count as semantic SSE progress
+                tr_resp = _SseProgressTracker()
+                for ev_type, txt in (
+                    ("response.output_text.delta", "hello "),
+                    ("response.reasoning_summary_text.delta", "thinking..."),
+                    ("response.function_call_arguments.delta", '{"x":1}'),
+                ):
+                    line = (
+                        "data: "
+                        + json.dumps({"type": ev_type, "delta": txt})
+                        + "\n\n"
+                    ).encode("utf-8")
+                    tr_resp.feed(line)
+                self.assertEqual(tr_resp.semantic_events, 3)
+                self.assertEqual(tr_resp.semantic_chars, len("hello ") + len("thinking...") + len('{"x":1}'))
+                # Non-delta string event types must NOT count as semantic delta
+                tr_resp.feed(b'data: {"type":"response.created","delta":"ignored"}\n\n')
+                self.assertEqual(tr_resp.semantic_events, 3)
 
                 # Case D: Zombie proxy dripping 1 token every ~45s from the start (<16B/s, <6 events/60s)
                 # MUST STILL abort as slow trickle stream (never masked by pause-resume grace)!

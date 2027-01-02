@@ -889,7 +889,10 @@ class NeutralPromptsDiscoveryAndWorkspaceTests(unittest.TestCase):
             ),
             allowed_models=("dlinear_revin",),
         )
-        profiles = _sanitized_task_profiles([task], {task.id: bench}, model_context=ctx)
+        with tempfile.TemporaryDirectory() as iso_acq, patch.dict(
+            os.environ, {"ECOGYM_ACQUIRED_MODELS_DIR": iso_acq}
+        ):
+            profiles = _sanitized_task_profiles([task], {task.id: bench}, model_context=ctx)
         prof = profiles[0]
         self.assertTrue(prof["autonomous_self_training"]["dynamic_acquisition_enabled"])
         self.assertIn("install_model_package", prof["autonomous_self_training"]["dynamic_acquisition"]["host_tools"])
@@ -946,21 +949,22 @@ class NeutralPromptsDiscoveryAndWorkspaceTests(unittest.TestCase):
                 )
                 return Session("finished", 0, False, 2, 50, 30, 1, 1, 0, 0, "done", {}, {"web_queries": ["cov model"]})
 
-            handoff, _ = discover_methods(
-                root=root / "disc",
-                trajectory=traj,
-                runtime=None,
-                settings=EvolverSettings(minutes=4, tokens=400),
-                tasks=[task],
-                benches={task.id: bench},
-                limits=Limits(),
-                started=clock.now(),
-                cancel=None,
-                observe_search=Mock(),
-                make_gateway_fn=lambda *a, **kw: Mock(),
-                run_agent_fn=fake_agent,
-                model_context=ctx,
-            )
+            with patch.dict(os.environ, {"ECOGYM_ACQUIRED_MODELS_DIR": str(root / "empty_acquired")}):
+                handoff, _ = discover_methods(
+                    root=root / "disc",
+                    trajectory=traj,
+                    runtime=None,
+                    settings=EvolverSettings(minutes=4, tokens=400),
+                    tasks=[task],
+                    benches={task.id: bench},
+                    limits=Limits(),
+                    started=clock.now(),
+                    cancel=None,
+                    observe_search=Mock(),
+                    make_gateway_fn=lambda *a, **kw: Mock(),
+                    run_agent_fn=fake_agent,
+                    model_context=ctx,
+                )
             self.assertIn("pypi_packages", seen["tool_props"])
             self.assertIn("hf_repo_id", seen["tool_props"])
             self.assertIn("resource_notes", seen["tool_props"])

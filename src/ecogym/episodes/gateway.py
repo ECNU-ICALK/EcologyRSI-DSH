@@ -1293,13 +1293,17 @@ class _SseProgressTracker:
                     if msg.get("tool_calls"):
                         chars += max(1, len(msg["tool_calls"]) if isinstance(msg["tool_calls"], list) else 1)
             return (1, chars) if chars > 0 else (0, 0)
-        # Anthropic / Responses structured deltas
+        # Anthropic / OpenAI Responses structured deltas
         anth_delta = event.get("delta")
         if isinstance(anth_delta, dict):
             for key in ("text", "thinking", "partial_json", "content"):
                 val = anth_delta.get(key)
                 if isinstance(val, str) and val:
                     chars += len(val)
+        elif isinstance(anth_delta, str) and anth_delta:
+            ev_type = str(event.get("type") or "")
+            if ev_type.startswith("response.") and ev_type.endswith(".delta"):
+                chars += len(anth_delta)
         cblock = event.get("content_block")
         if isinstance(cblock, dict):
             if cblock.get("type") in ("tool_use", "server_tool_use"):

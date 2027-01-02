@@ -1836,12 +1836,16 @@ class BrokerAndShimTests(unittest.TestCase):
         )
         fake_torch = types.SimpleNamespace(set_float32_matmul_precision=lambda _p: None)
         worker_main._MODEL_CACHE.clear()
-        with mock.patch.dict(sys.modules, {"timesfm": fake_tfm, "torch": fake_torch}):
-            worker_main._load_timesfm("cpu", max_context=600, max_horizon=48)
-        self.assertEqual(len(compiled_cfgs), 1)
-        self.assertGreaterEqual(compiled_cfgs[0]["max_context"], 600)
-        self.assertGreaterEqual(compiled_cfgs[0]["max_horizon"], 48)
-        worker_main._MODEL_CACHE.clear()
+        worker_main._MODEL_HF_FALLBACK_INFO.clear()
+        try:
+            with mock.patch.dict(sys.modules, {"timesfm": fake_tfm, "torch": fake_torch}):
+                worker_main._load_timesfm("cpu", max_context=600, max_horizon=48)
+            self.assertEqual(len(compiled_cfgs), 1)
+            self.assertGreaterEqual(compiled_cfgs[0]["max_context"], 600)
+            self.assertGreaterEqual(compiled_cfgs[0]["max_horizon"], 48)
+        finally:
+            worker_main._MODEL_CACHE.clear()
+            worker_main._MODEL_HF_FALLBACK_INFO.clear()
 
         # 3. tabm standalone saving uses pickle-free _fit_pytorch_tabm even if pytabkit is present
         with tempfile.TemporaryDirectory() as tmp:
