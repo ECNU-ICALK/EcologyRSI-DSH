@@ -172,21 +172,21 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / extra_rel, dst)
 
-            info1 = self.rel.build_release(troot, release_tag="v45", git_sha="deadbee")
-            self.assertEqual(info1["release"], "v45")
+            info1 = self.rel.build_release(troot, release_tag="v46", git_sha="deadbee")
+            self.assertEqual(info1["release"], "v46")
             self.assertEqual(len(info1["notebooks"]), len(self.rel.V31_VARIANTS))
-            self.assertTrue(all(p.startswith("dist/v45_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
+            self.assertTrue(all(p.startswith("dist/v46_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
             self.assertEqual(self.rel.check_release(troot, require_dist=True), [])
 
-            # Re-running build_release with default release_tag ("v45") is 100% idempotent
+            # Re-running build_release with default release_tag ("v46") is 100% idempotent
             snap_a = (troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8")
             snap_b = (troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8")
             info2 = self.rel.build_release(troot, git_sha="deadbee")
-            self.assertEqual(info2["release"], "v45")
+            self.assertEqual(info2["release"], "v46")
             self.assertEqual(info1["src_sha256"], info2["src_sha256"])
             self.assertEqual((troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8"), snap_a)
             self.assertEqual((troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"), snap_b)
-            self.assertEqual(self.rel.check_release(troot, release_tag="v45", require_dist=True), [])
+            self.assertEqual(self.rel.check_release(troot, release_tag="v46", require_dist=True), [])
 
     def test_v43_pf5_colab_contracts_hw_concurrency_idle_release_and_ws3_ws4_seam(self) -> None:
         import ast
@@ -680,7 +680,7 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
 
     def test_live_repo_colab_templates_and_dist_release_pass_check(self) -> None:
         # Always validates live colab/ templates (AST, NEON overlay, V45 contracts, SHA parity vs deterministic src/)
-        # & core purity; when dist/ artifacts exist (after --release v45), validates tarball & all 6 V45 notebooks too.
+        # & core purity; when dist/ artifacts exist (after --release v46), validates tarball & all 6 V46 notebooks too.
         has_dist = (REPO_ROOT / self.rel.SRC_TARBALL_REL).is_file()
         errors = self.rel.check_release(REPO_ROOT, release_tag=self.rel.DEFAULT_RELEASE, require_dist=has_dist)
         self.assertEqual(errors, [], f"Live repo release sync errors: {errors}")

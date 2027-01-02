@@ -847,7 +847,7 @@ class TestV42GatewayStallCapAndColabSync(unittest.TestCase):
         sys.modules[spec.name] = bcr
         spec.loader.exec_module(bcr)
 
-        self.assertEqual(bcr.DEFAULT_RELEASE, "v45")
+        self.assertEqual(bcr.DEFAULT_RELEASE, "v46")
         self.assertEqual(bcr.validate_core_purity(REPO_ROOT), [])
 
         for nb_path, is_mode_b in ((MODE_A_NB, False), (MODE_B_NB, True)):

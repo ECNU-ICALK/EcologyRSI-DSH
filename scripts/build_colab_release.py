@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v45"
+DEFAULT_RELEASE = "v46"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -123,22 +123,21 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于第三轮 11 路双账号跨夜全量法医审计与 V40→V44 生命周期考古完成 V45 根因闭环——"
-    "【生命周期与 24h 续跑】`gateway.py`/`providers.py`/`lifecycle.py`/`agent.py`/`verify.py`/`loop.py`/`fold.py` "
-    "解析 429/402 响应体精准区分永久计费配额枯竭（`quota_exhausted`）与瞬态限流、禁止 16-token 假活探针绕过 "
-    "180m 熔断窗、留出验证新增跨作业配额熔断保护已评分回合、中段 `deadline_relay_checkpoint` 转为干净 "
-    "`wall_clock_deadline` 收官、活跃轮次计时剔除宕机空档并修正 `c=4` 波次下界；`service.py` 与 Colab Cell 1/3/4 "
-    "全链贯通 `vm_born_ts` / `vm_hard_cap_hours=23.0`（L4/T4 均支持 `ECOGYM_COLAB_GPU_SAFE_CAP_HOURS`）与 "
-    "`min_rollover_vm_hours=4.0` 钳位及旧 VM 延后滚动（`ROLLOVER_DEFERRED`）、`service_down`/`quota_exhausted` "
-    "保活自动续跑（`/api/models/check` 显式透传 `quota_probe=True, refresh=True`）、公网隧道主动 HTTP 探活、"
-    "启动错误结构化解码+`finally: INIT_SYNC` 以及硬件降并发真实标签；"
-    "【模块故障隔离与进化器鲁棒性】`harness/modules.py`/`harness/__init__.py`/`evolver.py`/`loop.py`/`judge.py`/`tools.py`/"
-    "`module_runner.py` 全面实现单模块故障隔离（不再因单个坏目录丢弃全部有效兄弟模块）与 `harness_modules` 导入符号 "
-    "AST 静态校验 + 宽泛 `except` 告警；`experience.py`/`playbook.py` 保护通过的 `pareto_modularize` 兄弟免遭误判 "
-    "`INEFFECTIVE_NOOP`/`REFUTE`；新增冷启动单任务塌陷诊断、`submit_full` 24 样本探针预算公平缩放与运行陡降预警，"
-    "以及 `granite-tsfm>=0.3` 下载前 ABI 预检；"
-    "【零泄漏稀疏分区】`protocol/partitions.py` 在严格锁定全局 `validation`/`final_test` 日历的前提下为晚部署稀疏站点"
-    "自适应局部 `fit_end`，一次性解除 `NEON_TOOK` 对 `aquatics.neon.daily@1` 及 4 个多域套件的预检阻塞。"
+    "基于第四轮双账号 7 路 V45 实跑全量法医审计完成 V46 全部 18 项根因闭环（WS-1..WS-7 + 跨层接缝 + 对抗验真）——"
+    "【配额振荡、慢流网关与留出并发】`providers.py`/`lifecycle.py`/`gateway.py`/`agent.py`/`runner.py`/`loop.py`/"
+    "`verify.py` 将配额探活 `max_tokens` 对齐真实路由 `32,768` 预授权并引入跨宕机指数退避（`120→900s`）与原子多门并发状态"
+    "根治 132s 假活振荡（`RC-1`）；隔离本地队忙与上游饥饿、以语义 SSE delta（含 OpenAI Responses 字符串增量）防慢推理流误断"
+    "（`RC-2`）并持久化脱敏 `stderr_tail`（`RC-3`）；统一 `verify_holdout` 与外循环自适应滑窗并发调度消除慢速接口留出首波饥饿（`RC-15`）；"
+    "【Mode B 逐目标 TSFM 掩码、GPU 调度与 GBDT 元数据隔离】`client_shim.py`/`broker.py`/`worker_main.py` 原生支持逐目标 "
+    "`mask_future_columns` 映射单次 GPU 预热隔离跨目标控制泄漏（`RC-4`）；`_FairSlotQueue` 三级优先级公平调度、2s 执行底线守卫与 "
+    "`warmup_wait_seconds` 分离（`RC-5`）；规范剥离 133+ 项 EcoGym 表格元数据键阻断 `VAR_KEYWORD` (`**kwargs`) 击穿 "
+    "LightGBM/XGBoost/CatBoost/PyTabKit（`RC-13`）；钳位 Mode B 快通 GPU 并发并在 `speedup_ratio` 剔除预热等待与冷热缓存不对称（`RC-17`）；"
+    "【进化器、全套件门控与模块判重】`evolver.py`/`gates.py`/`loop.py`/`relay.py`/`suite.py` 改非破坏性文件级模块覆写并透传 "
+    "`module_load_errors`（`RC-6`）；库无关重写 `short_panel_advisory` 优先引导内置表格训练器并转向 `action_policy`/"
+    "`auto_action_monotonicity`（含已知未来 `role='environment'`）与 `blend_failed_probes` 持久化（`RC-7`/`RC-8`/`RC-14`）；"
+    "新增 `base: seed` 反伪装与近克隆拦截（`RC-9`）、模块树感知跨分支判重（`RC-10`）、有界 Mode B GPU 工具计时补偿/遥测与 "
+    "`collect()` 540–720s GPU 缩放（`RC-11`/`RC-18`）、与外循环 1:1 对齐的确定性全套件探针硬预检（`RC-16`）以及经 2,000 次/格"
+    "蒙特卡洛验真守恒 `INV-8`（假阳率 `≤ 0.0185`）的 `pareto_probe_repair` 容噪路径（`RC-12`）。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
