@@ -21,7 +21,7 @@
 4. **独家高价值新缺陷捕获**：
    - `audit-v46-zhi` 在 `gh1_mode_a` G3 `#1168/#1172` 发现并现场复现了 P1 新漏洞 **`V47-RC-12`（`V46-ZHI-1`）**：`_episode_attribution` 无条件跳过 `zvp_compute_skip`，抹除 `tomato@1` 真实 `over=-0.010242`，把 `arm=a` `over_mean` 由 `+0.001235` 拉偏至 `+0.002874`，直接锁死 G4 `auto_fast_track` 白烧 ~2.7h / ~95M tokens！
    - `audit-v46-jie` 在 `worker_main.py:3912-3921` 定位 P1 **`V47-RC-11`（`RC-L6`）**：逐目标 `mask_future_columns` 因 `all_masks_identical=False` 静默禁用 Chronos-3 多变量批推理致 3× 降速。
-5. **V47 五条文件隔离工作流与跨工作流接缝集成全面闭合全部 13 项根因（`V47-RC-1 .. V47-RC-13`）**：`WS-A`（`01e2414`）、`WS-B`（`6072ab8`）、`WS-C`（`c2c5635`）、`WS-D`（`2a4e532`）、`WS-E`（`85b5ba7`）及跨工作流接缝集成与验真修复（`38b6346` + 本轮验真修复）已全部合入 `main`（累计新增 **`73`** 项 V47 专项与接缝回归单测，含 `tests/test_v47_integration_seams.py` [9 项]，全部 `ruff check` 与 `validate_core_purity` 为 `[]`），待最终 V47 发行封签统一打标全仓单测总数与 `EXPECTED_SRC_SHA`。
+5. **V47 五条文件隔离工作流、跨工作流接缝集成与独立对抗验真全面闭合全部 13 项根因（`V47-RC-1 .. V47-RC-13`）**：`WS-A`（`01e2414`）、`WS-B`（`6072ab8`）、`WS-C`（`c2c5635`）、`WS-D`（`2a4e532`）、`WS-E`（`85b5ba7`）、跨工作流接缝集成（`38b6346`）与独立对抗验真闭环（`a5f14da`，`VERDICT=PASS`，0 P0 / 0 P1 / 0 P2）已全部合入 `main`（累计新增 **`73`** 项 V47 专项与接缝回归单测，全仓 **`3,363` 项**单测全绿，`ruff check` 与 `validate_core_purity` 均为 `[]`）。
 
 ### 1.2 部署一致性（`82d95bb` ↔ `main @ e058f2a`）与双账号历史目录 0-Delta 核验
 
@@ -189,7 +189,7 @@
 | **WS-C · 回合 GPU 死线延寿与畸形 JSON 恢复** | `c2c5635` | `V47-RC-5`, `V47-RC-10` | `episodes/{agent,runner,tools}.py`, `tests/test_v47_wsc_episode_gpu_budget_malformed_recovery.py`, `tests/test_v26_episodes_runtime.py` | **11** 新增通过（含 `_follow_up` 显式 `deadline` 守恒；`ruff` & purity `[]`） |
 | **WS-D · 冷启动毕业席位、分车道接力齐平与 ZVP 归因** | `2a4e532` | `V47-RC-3`, `V47-RC-6`, `V47-RC-12` | `evolution/{loop,relay}.py`, `tests/test_v47_wsd_bootstrap_frontier_relay_parity.py` | **11** 新增通过（含 `gh1_b`/`gh1_a` 账本回放与 `fast:`/`zvp:` 前缀守卫；`ruff` & purity `[]`） |
 | **WS-E · Mode B 隐藏投影、零工件引导与告警对齐** | `85b5ba7` | `V47-RC-8`, `V47-RC-9`, `V47-RC-13` | `evolution/evolver.py`, `tests/test_v47_wse_evolver_modeb_projection_steering.py` | **15** 新增通过（38 文件 **528 passed, 1 skipped**；`ruff` & purity `[]`） |
-| **Wave-2 集成接缝（Seam A–D）& 对抗验真修复** | `38b6346` (+ 验真修复) | Seam `WS-A↔C`, `B↔E`, `A↔E`, `C↔D` + `test_v44` 顺序隔离 + 4 份文档 | `tests/test_v47_integration_seams.py` + `reports/v46-*.md`, `docs/technical-appendix.md`, `CHANGELOG.md`, `README.md` | **9** 新增接缝单测（V47 累计 **73** 项新单测；最终全仓单测总数与 V47 `EXPECTED_SRC_SHA` 待发行封签打标） |
+| **Wave-2 集成接缝（Seam A–D）& 独立对抗验真闭环** | `38b6346` / `a5f14da` | Seam `WS-A↔C`, `B↔E`, `A↔E`, `C↔D` + `verifier-v47` P1/P2（0 P0/P1/P2 PASS）+ `test_v44` 顺序隔离 | `tests/test_v47_integration_seams.py` + `runner.py`/`loop.py`/`worker_main.py` + 4 份文档 | **9** 新增接缝单测（V47 累计 **73** 项新单测，全仓 **`3,363` 项**单测全绿；`ruff` & purity `[]`） |
 
 - **P2 观测与文档清理注记（不计入框架核心 P0/P1）**：① `V46-ZHI-6` / `RC-L10`：多路进化模板持续携带 `10–17` 个告警级 `except Exception:` 掩盖 `ndarray.to_numpy()` 实错且零模块抽取，后续迭代可评估将 `check_candidate` 中捕获的确定性运行时 `AttributeError`/`TypeError` 升格为可修复硬门控；② `docs/technical-appendix.md` 原第 932 行滞留 `~01:46Z` 留出进行中措辞，已随本轮文档更新同步修正为 `02:42Z` V45 终裁与 V46 实况。
 

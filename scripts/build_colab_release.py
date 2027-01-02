@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v46"
+DEFAULT_RELEASE = "v47"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -123,21 +123,31 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于第四轮双账号 7 路 V45 实跑全量法医审计完成 V46 全部 18 项根因闭环（WS-1..WS-7 + 跨层接缝 + 对抗验真）——"
-    "【配额振荡、慢流网关与留出并发】`providers.py`/`lifecycle.py`/`gateway.py`/`agent.py`/`runner.py`/`loop.py`/"
-    "`verify.py` 将配额探活 `max_tokens` 对齐真实路由 `32,768` 预授权并引入跨宕机指数退避（`120→900s`）与原子多门并发状态"
-    "根治 132s 假活振荡（`RC-1`）；隔离本地队忙与上游饥饿、以语义 SSE delta（含 OpenAI Responses 字符串增量）防慢推理流误断"
-    "（`RC-2`）并持久化脱敏 `stderr_tail`（`RC-3`）；统一 `verify_holdout` 与外循环自适应滑窗并发调度消除慢速接口留出首波饥饿（`RC-15`）；"
-    "【Mode B 逐目标 TSFM 掩码、GPU 调度与 GBDT 元数据隔离】`client_shim.py`/`broker.py`/`worker_main.py` 原生支持逐目标 "
-    "`mask_future_columns` 映射单次 GPU 预热隔离跨目标控制泄漏（`RC-4`）；`_FairSlotQueue` 三级优先级公平调度、2s 执行底线守卫与 "
-    "`warmup_wait_seconds` 分离（`RC-5`）；规范剥离 133+ 项 EcoGym 表格元数据键阻断 `VAR_KEYWORD` (`**kwargs`) 击穿 "
-    "LightGBM/XGBoost/CatBoost/PyTabKit（`RC-13`）；钳位 Mode B 快通 GPU 并发并在 `speedup_ratio` 剔除预热等待与冷热缓存不对称（`RC-17`）；"
-    "【进化器、全套件门控与模块判重】`evolver.py`/`gates.py`/`loop.py`/`relay.py`/`suite.py` 改非破坏性文件级模块覆写并透传 "
-    "`module_load_errors`（`RC-6`）；库无关重写 `short_panel_advisory` 优先引导内置表格训练器并转向 `action_policy`/"
-    "`auto_action_monotonicity`（含已知未来 `role='environment'`）与 `blend_failed_probes` 持久化（`RC-7`/`RC-8`/`RC-14`）；"
-    "新增 `base: seed` 反伪装与近克隆拦截（`RC-9`）、模块树感知跨分支判重（`RC-10`）、有界 Mode B GPU 工具计时补偿/遥测与 "
-    "`collect()` 540–720s GPU 缩放（`RC-11`/`RC-18`）、与外循环 1:1 对齐的确定性全套件探针硬预检（`RC-16`）以及经 2,000 次/格"
-    "蒙特卡洛验真守恒 `INV-8`（假阳率 `≤ 0.0185`）的 `pareto_probe_repair` 容噪路径（`RC-12`）。"
+    "基于第五轮双账号 4 路 V46 实时实跑法医审计完成 V47 全部 13 项根因闭环"
+    "（WS-A..WS-E + 跨工作流接缝 + 对抗验真）——"
+    "【Mode B GPU 调度、异常分离计时与掩码批推理】"
+    "`broker.py`/`worker_main.py`/`judge.py` 将 `_FairSlotQueue` 升级为需求驱动预留"
+    "（无高优流量释放满槽、分块边界即时让位，`V47-RC-1`）；"
+    "全部槽位/预热锁/异常与熔断出口必回传分离 `warmup_wait_seconds` "
+    "防等待误计 `model_tool_seconds`（`V47-RC-2`）；"
+    "Chronos-2/3 与 TiRex-2 按规范因果掩码分桶走多变量/跨目标打包批推理"
+    "（含无 FP32 重载污染回退守卫），消除逐目标掩码 3× 串行降速并守恒 `0.0` 泄漏与 `INV-1`（`V47-RC-11`）；"
+    "【网关并发分桶、Discovery 合并与回合 GPU 延寿/畸形恢复】"
+    "`discovery.py`/`gateway.py` 全量合并 Discovery+Builder 限速/流式/GPU 补偿并"
+    "守恒 `600/900/1200` 解耦包络（`V47-RC-4`），`_THROUGHPUT_TRACKERS` 按活跃并发档位分桶"
+    "并以稳态中位数确认隔离进化器与回合波次（`V47-RC-7`）；"
+    "`agent.py`/`runner.py`/`tools.py` 为 Mode B 回合新增有界解耦 GPU 死线延寿"
+    "（`min(0.40*base, 900s)`，`V47-RC-5`）、对瞬态 `MALFORMED_RESPONSE` 截断 JSON 提供 `≤2` 次"
+    "原地续跑恢复并对全部 `_INFRA_INVALID_STATUSES` 跳过无效隐藏裁判（`V47-RC-10`）；"
+    "【分车道接力齐平、冷启动专席、ZVP 归因与进化器校准】"
+    "`loop.py`/`relay.py`/`evolver.py` 在混合车道中和 `feas_dom` 词典序不对称并贯通全额 "
+    "`1.0 * incumbent_voi_offset`（保留纯文档反加成与快通保护席位，`V47-RC-3`）；"
+    "冷启动前沿增设 `graduation_eligible` 专席（`V47-RC-6`）；"
+    "纯 `zvp_compute_skip` 经真实 `source_incumbent_episode_id` 归因防误锁 `auto_fast_track`（`V47-RC-12`）；"
+    "隐藏期投影剔除 `warmup_wait_seconds` 并对齐 Mode B 裁判有效预算"
+    "（守恒 `12/origin & 4000 total` IPC 硬上限，`V47-RC-8`）；"
+    "0 工件时直达 `list_model_tools()` 与 `brief()`（`≤10,000` 字符）透传库无关短面板表格训练引导"
+    "（`V47-RC-9`），对齐外循环 `0.90` 探针棘轮上限与接力 `scalar_only` 真实在任基线（`V47-RC-13`）。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
