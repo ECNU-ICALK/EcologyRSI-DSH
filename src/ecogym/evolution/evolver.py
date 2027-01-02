@@ -1192,6 +1192,59 @@ def _partition_blueprints_by_contract_coverage(
     return untested, tested
 
 
+def _needs_zero_artifact_nudge(
+    *,
+    mode_b: bool,
+    training_enabled: bool,
+    generation: int,
+    artifact_count: int,
+) -> bool:
+    """True when a Mode B training-enabled run at gen >= 2 still has zero standalone artifacts."""
+
+    return bool(mode_b and training_enabled and int(generation) >= 2 and int(artifact_count) <= 0)
+
+
+def _render_short_panel_structural_advisory(
+    max_p90_segment_len: float,
+    *,
+    max_p90_threshold: float | None = None,
+) -> str:
+    """Concise, strictly domain- and library-agnostic proactive short-panel tabular advisory."""
+
+    eff_thresh = (
+        SHORT_PANEL_MAX_P90_SEGMENT_LEN if max_p90_threshold is None else float(max_p90_threshold)
+    )
+    return (
+        f"短面板结构提示（max p90_segment_len={float(max_p90_segment_len):.1f} <= {eff_thresh:g}）："
+        "短分段面板仅警示长回看窗口深度序列架构的样本不足与过拟合风险，切勿因此跳过独立训练；"
+        "请优先调用 `train_standalone_model(..., action_policy=...)`"
+        "（或 `config={'auto_action_monotonicity': True}`）实测 `list_model_tools()` 中标有 "
+        "`short_panel_recommended=true` 的内置低上下文表格训练器（`kind='tabular'`）。"
+    )
+
+
+def _render_zero_artifact_advisory(
+    generation: int,
+    *,
+    is_short_panel: bool = False,
+    max_p90_segment_len: float | None = None,
+) -> str:
+    """Concise, strictly domain- and library-agnostic Mode B zero-artifact advisory for gen >= 2."""
+
+    sp_note = (
+        f"（当前为短面板 `p90_segment_len={float(max_p90_segment_len):.1f}`，请优先选用标有 "
+        "`short_panel_recommended=true` 的内置低上下文表格训练器）"
+        if (is_short_panel and max_p90_segment_len is not None)
+        else "（优先选用已启用的内置低上下文表格训练器）"
+    )
+    return (
+        f"Mode B 零训练制品提示（第 {int(generation)} 代，当前已训练制品数 = 0）："
+        "本运行已开启独立模型训练但尚未产出任何模型制品；请先用 1 次内置表格训练器调用 "
+        "`train_standalone_model(..., action_policy=...)`（或 `config={'auto_action_monotonicity': True}`）"
+        f"{sp_note}快速实测跨任务样本外增益，优先于退回纯 CPU 模板微调或从零编写自定义脚本。"
+    )
+
+
 def _render_mode_b_contract_and_blueprint_section(
     view: Mapping[str, Any] | None,
     *,
@@ -1215,7 +1268,12 @@ def _render_mode_b_contract_and_blueprint_section(
         artifact_store=artifact_store,
         artifacts=artifacts,
     )
-    needs_zero_artifact_nudge = bool(mode_b and training_enabled and int(generation) >= 2 and not artifacts)
+    needs_zero_artifact_nudge = _needs_zero_artifact_nudge(
+        mode_b=mode_b,
+        training_enabled=training_enabled,
+        generation=generation,
+        artifact_count=len(artifacts),
+    )
 
     if not artifacts and not blueprints and not unused_acq_pkgs and not needs_zero_artifact_nudge:
         return "", []
@@ -5464,17 +5522,6 @@ def _detect_short_panel_sequence_steering(
     falsified_seq_fams |= hidden_falsified_fams
     sorted_fams = sorted(falsified_seq_fams)
     sorted_hidden_fams = sorted(hidden_falsified_fams)
-    if len(sorted_fams) < max(1, int(min_falsified_families)):
-        return {
-            "active": False,
-            "max_p90_segment_len": round(float(max_p90_segment_len), 2) if max_p90_segment_len is not None else None,
-            "falsified_sequence_families": sorted_fams,
-            "hidden_falsified_sequence_families": sorted_hidden_fams,
-            "falsified_sequence_count": len(sorted_fams),
-            "recommended_trainer_interfaces": [],
-            "recommended_trainers": [],
-            "advisory": None,
-        }
     eff_p90 = (
         float(max_p90_segment_len)
         if max_p90_segment_len is not None and math.isfinite(float(max_p90_segment_len))
@@ -5485,6 +5532,9 @@ def _detect_short_panel_sequence_steering(
     if not is_short:
         return {
             "active": False,
+            "structural_active": False,
+            "is_short_panel": False,
+            "steering_mode": "none",
             "max_p90_segment_len": round(eff_p90, 2) if eff_p90 is not None else None,
             "falsified_sequence_families": sorted_fams,
             "hidden_falsified_sequence_families": sorted_hidden_fams,
@@ -5492,6 +5542,27 @@ def _detect_short_panel_sequence_steering(
             "recommended_trainer_interfaces": [],
             "recommended_trainers": [],
             "advisory": None,
+            "structural_advisory": None,
+        }
+    assert eff_p90 is not None
+    structural_advisory = _render_short_panel_structural_advisory(
+        eff_p90,
+        max_p90_threshold=max_p90_threshold,
+    )
+    if len(sorted_fams) < max(1, int(min_falsified_families)):
+        return {
+            "active": False,
+            "structural_active": True,
+            "is_short_panel": True,
+            "steering_mode": "proactive_short_panel",
+            "max_p90_segment_len": round(eff_p90, 2),
+            "falsified_sequence_families": sorted_fams,
+            "hidden_falsified_sequence_families": sorted_hidden_fams,
+            "falsified_sequence_count": len(sorted_fams),
+            "recommended_trainer_interfaces": ["tabular"],
+            "recommended_trainers": rec_trainers,
+            "advisory": None,
+            "structural_advisory": structural_advisory,
         }
     rec_desc = (
         f"（当前可用表格训练器：`{', '.join(rec_trainers[:6])}` 或自定义 `kind='tabular'` 脚本）"
@@ -5506,6 +5577,9 @@ def _detect_short_panel_sequence_steering(
     )
     return {
         "active": True,
+        "structural_active": True,
+        "is_short_panel": True,
+        "steering_mode": "sequence_saturation",
         "max_p90_segment_len": round(eff_p90, 2),
         "falsified_sequence_families": sorted_fams,
         "hidden_falsified_sequence_families": sorted_hidden_fams,
@@ -5513,6 +5587,7 @@ def _detect_short_panel_sequence_steering(
         "recommended_trainer_interfaces": ["tabular"],
         "recommended_trainers": rec_trainers,
         "advisory": advisory,
+        "structural_advisory": structural_advisory,
     }
 
 
@@ -6501,6 +6576,39 @@ def _smoke_is_degraded(smoke: Mapping[str, Any] | None) -> bool:
     if stats is None:
         return False
     return _is_locally_degraded_smoke(stats[0], stats[1], stats[2])
+
+
+def _effective_outer_episode_probe_target(
+    inc_ep_rate: float | None,
+    *,
+    suite_gates: Any = None,
+) -> tuple[float | None, float, float]:
+    """Compute outer episode probe target aligned with ``GatePolicy`` & ``CALIBRATED_PROBE_RATCHET_CAP``.
+
+    Returns ``(ep_req, probe_tol, ratchet_cap)`` where ``ep_req`` is ``None`` when ``inc_ep_rate``
+    is absent or non-finite.
+    """
+
+    raw_tol = finite_float(getattr(suite_gates, "probe_regression_tol", 0.02))
+    probe_tol = max(0.0, raw_tol) if raw_tol is not None else 0.02
+    raw_ratchet = finite_float(getattr(suite_gates, "probe_ratchet_cap", None))
+    eff_ratchet = CALIBRATED_PROBE_RATCHET_CAP if raw_ratchet is None else max(0.0, min(1.0, raw_ratchet))
+    min_rate = finite_float(getattr(suite_gates, "min_probe_pass_rate", None))
+    ratchet_cap = max(min_rate, eff_ratchet) if min_rate is not None else eff_ratchet
+    if inc_ep_rate is None or not math.isfinite(float(inc_ep_rate)):
+        return None, probe_tol, ratchet_cap
+    if suite_gates is not None and min_rate is not None:
+        policy = GatePolicy.from_suite_gates(suite_gates)
+        ep_req = policy.effective_probe_target(
+            incumbent_pass_rate=float(inc_ep_rate),
+            incumbent_is_naive_template=False,
+            mode="outer",
+            screen_jitter_tol=0.0,
+        )
+        if ep_req is not None:
+            return round(float(ep_req), 4), probe_tol, ratchet_cap
+    ep_req_fallback = round(max(0.0, min(ratchet_cap, float(inc_ep_rate) - probe_tol)), 4)
+    return ep_req_fallback, probe_tol, ratchet_cap
 
 
 def _calibrated_blend_probe_bar(ref_rate: float | None, *, suite_gates: Any = None) -> float:
@@ -10010,6 +10118,23 @@ def _count_declared_model_slots(
     return max(1, len(distinct_artifacts) + len(distinct_pretrained))
 
 
+def _mode_b_judge_active_budget(limits: Limits) -> tuple[float, float, float]:
+    """Compute Mode B active judge budget mirroring ``judge.py`` (total + tool extension + warmup reserve)."""
+
+    limit_total = max(1.0, float(limits.total_seconds))
+    max_tool_extension = (
+        min(limit_total, 1200.0)
+        if limit_total >= 60.0
+        else min(max(limit_total, float(DEFAULT_TOOL_CALL_SECONDS)), 1200.0)
+    )
+    stage_warmup_reserve = (
+        min(float(DEFAULT_TSFM_WARMUP_SECONDS), 300.0)
+        if limit_total >= 60.0
+        else 0.0
+    )
+    return limit_total + max_tool_extension + stage_warmup_reserve, max_tool_extension, stage_warmup_reserve
+
+
 def _project_hidden_runtime(
     reports: Mapping[str, Mapping[str, Any]],
     benches: Sequence[Bench],
@@ -10020,19 +10145,29 @@ def _project_hidden_runtime(
 ) -> dict[str, Any]:
     """Project hidden-stage runtime and IPC pressure from public protocol origin counts (zero hidden-data leakage).
 
-    Computes ``projected_hidden_s = fit_s + per_origin_s * n_hidden_origins`` using the public
+    Computes ``projected_hidden_s = fit_s + warmup_s + steady_s * n_hidden_origins`` using the public
     ``bench.stage(SCORED_STAGE).size`` protocol count and local-stage timing/IPC telemetry.
+    In Mode B, host queue wait (``warmup_wait_seconds``) is subtracted from wall time, pure-Python
+    compute (``python_seconds``) is projected against ``limits.total_seconds``, and total active Mode B
+    compute (excluding ``warmup_wait_seconds``) is projected against the actual Mode B judge extension
+    budget (``limits.total_seconds + max_tool_extension + stage_warmup_reserve``) while preserving
+    the Mode B IPC storm hard cap.
     """
 
     limit_total = max(1.0, float(limits.total_seconds))
     warn_cap = min(limit_total * PROJECTED_HIDDEN_RUNTIME_WARN_RATIO, PROJECTED_HIDDEN_HEADROOM_WARN_SECONDS)
     hard_cap = limit_total * PROJECTED_HIDDEN_RUNTIME_HARD_FACTOR
+    mode_b_active_budget, max_tool_ext_s, stage_warmup_res_s = _mode_b_judge_active_budget(limits)
+    mode_b_active_hard_cap = mode_b_active_budget * PROJECTED_HIDDEN_RUNTIME_HARD_FACTOR
+    mode_b_active_warn_cap = mode_b_active_budget * PROJECTED_HIDDEN_RUNTIME_WARN_RATIO
     eff_model_slots = max(1, int(declared_model_slots or 1))
     ipc_warn_floor = max(1.0, float(eff_model_slots)) * 1.25
     bench_map = {b.task.id: b for b in benches}
     per_task: dict[str, dict[str, Any]] = {}
     worst_proj_s = 0.0
     worst_proj_task = ""
+    worst_proj_active_s = 0.0
+    worst_proj_active_task = ""
     worst_ipc_per_origin = 0.0
     worst_ipc_task = ""
     worst_proj_ipc = 0.0
@@ -10064,23 +10199,85 @@ def _project_hidden_runtime(
         if n_local <= 0:
             continue
 
-        total_s = finite_float(rep.get("seconds"))
+        raw_total_s = finite_float(rep.get("seconds"))
         fit_s = max(0.0, finite_float(rep.get("fit_seconds")) or 0.0)
         med_ms = finite_float(rep.get("median_ms_per_origin"))
-        warmup_s = 0.0
+        warmup_wait_s = max(0.0, finite_float(rep.get("warmup_wait_seconds")) or 0.0)
+        raw_mt_s = finite_float(rep.get("model_tool_seconds"))
+        model_tool_s = max(0.0, raw_mt_s) if raw_mt_s is not None else None
+        raw_py_s = finite_float(rep.get("python_seconds"))
+        raw_fit_py_s = finite_float(rep.get("fit_python_seconds"))
+
+        if raw_total_s is not None and raw_total_s > 0.0:
+            active_total_s: float | None = max(0.0, raw_total_s - warmup_wait_s)
+        elif raw_py_s is not None and raw_py_s >= 0.0:
+            active_total_s = raw_py_s + (model_tool_s or 0.0)
+        else:
+            active_total_s = None
+
+        has_mode_b_split = bool(
+            mode_b
+            and (
+                (raw_py_s is not None and raw_py_s >= 0.0)
+                or (model_tool_s is not None and model_tool_s > 0.0)
+                or warmup_wait_s > 0.0
+            )
+        )
+
+        # 1) Active wall-clock projection (excluding host queue warmup_wait_seconds).
+        active_fit_s = min(fit_s, active_total_s) if active_total_s is not None else fit_s
+        warmup_active_s = 0.0
         if med_ms is not None and med_ms > 0.0:
-            steady_s = med_ms / 1000.0
-            per_origin_s = steady_s
-            if total_s is not None and total_s > 0.0:
-                forecast_s = max(0.0, total_s - fit_s)
-                warmup_s = max(0.0, forecast_s - steady_s * float(n_local))
-            proj_s = fit_s + warmup_s + steady_s * float(n_hidden)
-        elif total_s is not None and total_s > 0.0:
-            forecast_s = max(0.0, total_s - fit_s)
-            per_origin_s = forecast_s / float(n_local)
-            proj_s = fit_s + per_origin_s * float(n_hidden)
+            steady_active_s = med_ms / 1000.0
+            per_origin_active_s = steady_active_s
+            if active_total_s is not None and active_total_s > 0.0:
+                forecast_active_s = max(0.0, active_total_s - active_fit_s)
+                warmup_active_s = max(0.0, forecast_active_s - steady_active_s * float(n_local))
+            proj_active_s = active_fit_s + warmup_active_s + steady_active_s * float(n_hidden)
+        elif active_total_s is not None and active_total_s > 0.0:
+            forecast_active_s = max(0.0, active_total_s - active_fit_s)
+            per_origin_active_s = forecast_active_s / float(n_local)
+            proj_active_s = active_fit_s + per_origin_active_s * float(n_hidden)
         else:
             continue
+
+        # 2) Pure-Python projection (Mode B with split telemetry projects Python against limits.total_seconds;
+        #    Mode A or Mode B without split telemetry conservatively equates Python with active total).
+        if has_mode_b_split:
+            if raw_py_s is not None and raw_py_s >= 0.0:
+                py_total_s = raw_py_s
+            elif active_total_s is not None:
+                py_total_s = max(0.0, active_total_s - (model_tool_s or 0.0))
+            else:
+                py_total_s = 0.0
+            fit_py_s = (
+                min(max(0.0, raw_fit_py_s), py_total_s)
+                if (raw_fit_py_s is not None and raw_fit_py_s >= 0.0)
+                else min(fit_s, py_total_s)
+            )
+            py_forecast_s = max(0.0, py_total_s - fit_py_s)
+            py_avg_s = py_forecast_s / float(n_local)
+            warmup_s = 0.0
+            if med_ms is not None and med_ms > 0.0:
+                # When model_tool_seconds > 0, median_ms_per_origin includes GPU/RPC step latency;
+                # bound steady pure-Python per-origin cost by average pure-Python forecast time per origin.
+                steady_py_s = (
+                    min(med_ms / 1000.0, py_avg_s)
+                    if (model_tool_s is not None and model_tool_s > 0.0)
+                    else (med_ms / 1000.0)
+                )
+                per_origin_s = steady_py_s
+                warmup_s = max(0.0, py_forecast_s - steady_py_s * float(n_local))
+                proj_s = fit_py_s + warmup_s + steady_py_s * float(n_hidden)
+            else:
+                per_origin_s = py_avg_s
+                proj_s = fit_py_s + per_origin_s * float(n_hidden)
+        else:
+            fit_py_s = active_fit_s
+            warmup_s = warmup_active_s
+            per_origin_s = per_origin_active_s
+            proj_s = proj_active_s
+
         ipc_cache = int(rep.get("model_cache_hits") or 0) + int(rep.get("model_cache_misses") or 0)
         ipc_typed = (
             int(rep.get("tabular_calls") or 0)
@@ -10091,30 +10288,67 @@ def _project_hidden_runtime(
         ipc_per_origin = float(ipc_total) / float(n_local) if ipc_total > 0 else 0.0
         proj_ipc = ipc_per_origin * float(n_hidden)
 
-        per_task[tid] = {
+        task_row: dict[str, Any] = {
             "local_origins": n_local,
             "hidden_origins": n_hidden,
-            "fit_seconds": round(fit_s, 3),
+            "fit_seconds": round(fit_py_s if has_mode_b_split else fit_s, 3),
             **({"warmup_seconds": round(warmup_s, 3)} if warmup_s > 0.0 else {}),
             "per_origin_ms": round(per_origin_s * 1000.0, 2),
             "projected_hidden_seconds": round(proj_s, 1),
-            **({"ipc_calls_per_origin": round(ipc_per_origin, 2), "projected_hidden_ipc": round(proj_ipc)}
-               if ipc_total > 0 else {}),
+            **(
+                {
+                    "projected_hidden_python_seconds": round(proj_s, 1),
+                    "projected_hidden_active_seconds": round(proj_active_s, 1),
+                    "mode_b_active_budget_seconds": round(mode_b_active_budget, 1),
+                }
+                if has_mode_b_split
+                else {}
+            ),
+            **({"warmup_wait_seconds": round(warmup_wait_s, 3)} if warmup_wait_s > 0.0 else {}),
+            **(
+                {"model_tool_seconds": round(model_tool_s, 3)}
+                if (model_tool_s is not None and model_tool_s > 0.0)
+                else {}
+            ),
+            **(
+                {"ipc_calls_per_origin": round(ipc_per_origin, 2), "projected_hidden_ipc": round(proj_ipc)}
+                if ipc_total > 0
+                else {}
+            ),
         }
+        per_task[tid] = task_row
         if proj_s > worst_proj_s:
             worst_proj_s = proj_s
             worst_proj_task = tid
+        if proj_active_s > worst_proj_active_s:
+            worst_proj_active_s = proj_active_s
+            worst_proj_active_task = tid
         if ipc_per_origin > worst_ipc_per_origin:
             worst_ipc_per_origin = ipc_per_origin
             worst_ipc_task = tid
             worst_proj_ipc = proj_ipc
 
+        py_blocked = False
         if proj_s > hard_cap + 1e-6 and (n_hidden > n_local or proj_s > limit_total + 1e-6):
+            py_blocked = True
+            py_label = "纯 Python " if has_mode_b_split else ""
             blockers.append(
-                f"模板隐藏期投影耗时硬拦截：任务 `{tid}` 本地 {n_local} 起点（fit {fit_s:.1f}s + "
+                f"模板隐藏期投影耗时硬拦截：任务 `{tid}` 本地 {n_local} 起点（{py_label}fit {fit_py_s:.1f}s + "
                 f"{per_origin_s * 1000.0:.1f}ms/起点）投影至公开隐藏协议 {n_hidden} 起点需 "
                 f"{proj_s:.1f}s（> 裁判总时限 {limit_total:.0f}s）；"
                 "高并发下极易触发隐藏期超时归零，请先减少逐起点重算/批量合并 IPC 调用后再提交。"
+            )
+        elif (
+            has_mode_b_split
+            and proj_active_s > mode_b_active_hard_cap + 1e-6
+            and (n_hidden > n_local or proj_active_s > mode_b_active_budget + 1e-6)
+        ):
+            blockers.append(
+                f"模板隐藏期投影耗时硬拦截（Mode B 活跃计算）：任务 `{tid}` 扣除排队等待（{warmup_wait_s:.1f}s）后，"
+                f"本地 {n_local} 起点活跃耗时投影至公开隐藏协议 {n_hidden} 起点需 {proj_active_s:.1f}s"
+                f"（> Mode B 裁判有效上限 {mode_b_active_budget:.0f}s = "
+                f"Python {limit_total:.0f}s + 工具扩展 {max_tool_ext_s:.0f}s + 预热预留 {stage_warmup_res_s:.0f}s）；"
+                "请改用可命中密集缓存的批量预热或降低逐起点模型推理开销后再提交。"
             )
         elif proj_s > warn_cap + 1e-6 and (
             n_hidden > n_local or proj_s > PROJECTED_HIDDEN_HEADROOM_WARN_SECONDS + 1e-6
@@ -10133,6 +10367,18 @@ def _project_hidden_runtime(
             warnings.append(
                 f"⚠ 隐藏期投影耗时余量预警：任务 `{tid}` 投影至 {n_hidden} 起点约需 {proj_s:.1f}s"
                 f"{headroom_hint}{mode_b_hint}建议向量化 forecast()、缩减树模型规模或减少逐起点开销以防触及超时。"
+            )
+        if (
+            not py_blocked
+            and has_mode_b_split
+            and proj_active_s <= mode_b_active_hard_cap + 1e-6
+            and proj_active_s > mode_b_active_warn_cap + 1e-6
+            and (n_hidden > n_local or proj_active_s > mode_b_active_warn_cap + 1e-6)
+        ):
+            warnings.append(
+                f"⚠ Mode B 隐藏期活跃耗时余量预警：任务 `{tid}` 扣除排队等待后投影至 {n_hidden} 起点约需 "
+                f"{proj_active_s:.1f}s（已达 Mode B 裁判有效上限 {mode_b_active_budget:.0f}s 的 "
+                f"{proj_active_s / mode_b_active_budget:.0%}）；建议提高缓存命中率或合并批量推理以防高并发超时。"
             )
 
         if (
@@ -10165,6 +10411,17 @@ def _project_hidden_runtime(
         "tasks": per_task,
         "worst_projected_hidden_seconds": round(worst_proj_s, 1) if worst_proj_task else None,
         "worst_projected_hidden_task": worst_proj_task or None,
+        **(
+            {
+                "worst_projected_hidden_active_seconds": (
+                    round(worst_proj_active_s, 1) if worst_proj_active_task else None
+                ),
+                "worst_projected_hidden_active_task": worst_proj_active_task or None,
+                "mode_b_active_budget_seconds": round(mode_b_active_budget, 1),
+            }
+            if mode_b
+            else {}
+        ),
         "worst_ipc_calls_per_origin": round(worst_ipc_per_origin, 2) if worst_ipc_task else None,
         "worst_ipc_task": worst_ipc_task or None,
         "worst_projected_hidden_ipc": round(worst_proj_ipc) if worst_ipc_task else None,
@@ -13786,6 +14043,20 @@ class EvolverTools:
         self._cold_start_prose_pivot_slots.clear()
         self.checks.clear()
 
+    def _is_relay_stage_refinement(self, base_label: str | None) -> bool:
+        """True when evaluating a relay stage >= 2 branch or an intra-round relay base (e.g., ``g3r1c``)."""
+
+        if self.relay_stage is not None and int(self.relay_stage) >= 2:
+            return True
+        m_stage = re.match(r"^-?r(\d+)(?:$|-)", str(self.stage_prefix or "").strip())
+        if m_stage and int(m_stage.group(1)) >= 2:
+            return True
+        if base_label:
+            m_base = re.match(rf"^g{int(self.generation)}r(\d+)", str(base_label).strip())
+            if m_base and int(m_base.group(1)) >= 1:
+                return True
+        return False
+
     def _cold_start_empirical_pivot_eligible(self) -> bool:
         """True when Relay Stage >= 2 or a same-run outer ``agent_episode`` template loss unlocks 1 pivot slot."""
 
@@ -16719,20 +16990,22 @@ class EvolverTools:
             if not isinstance(t_rep, Mapping):
                 continue
             tot_sec_raw = finite_float(t_rep.get("seconds"))
+            ww_sec = max(0.0, finite_float(t_rep.get("warmup_wait_seconds")) or 0.0)
+            active_tot_sec = max(0.0, tot_sec_raw - ww_sec) if tot_sec_raw is not None else None
             if (
                 slow_no_warmup_cap is not None
-                and tot_sec_raw is not None
-                and tot_sec_raw > slow_no_warmup_cap
+                and active_tot_sec is not None
+                and active_tot_sec > slow_no_warmup_cap
                 and _report_has_model_tool_latency(t_rep)
                 and not _report_has_dense_warmup_hit(t_rep)
             ):
-                slow_no_warmup_tasks.append(f"`{t_id}`({tot_sec_raw:.1f}s>{slow_no_warmup_cap:.0f}s)")
+                slow_no_warmup_tasks.append(f"`{t_id}`({active_tot_sec:.1f}s>{slow_no_warmup_cap:.0f}s)")
             if mode_b:
                 py_sec = finite_float(t_rep.get("python_seconds"))
                 if py_sec is None:
                     tot_sec = tot_sec_raw or 0.0
                     mt_sec = finite_float(t_rep.get("model_tool_seconds")) or 0.0
-                    py_sec = max(0.0, tot_sec - mt_sec)
+                    py_sec = max(0.0, tot_sec - mt_sec - ww_sec)
                 sec_val: float | None = py_sec
             else:
                 raw_sec = t_rep.get("seconds")
@@ -17361,11 +17634,16 @@ class EvolverTools:
         else:
             ref_template = baseline / "template"
         effective_non_template_changed = diff_cls.effective_non_template_changed
+        scalar_ref_template = (
+            (baseline / "template")
+            if (self._is_relay_stage_refinement(base_label) and (baseline / "template").is_dir())
+            else ref_template
+        )
         scalar_only = (
             template_changed
             and not modules_changed
             and not effective_non_template_changed
-            and is_scalar_only_template_diff(ref_template, staging / "template")
+            and is_scalar_only_template_diff(scalar_ref_template, staging / "template")
         )
         cand_tpl_digest_full = (
             _effective_template_digest(staging / "template")
@@ -18123,23 +18401,29 @@ class EvolverTools:
                         )
                     elif probe_verdict is not None:
                         inc_ep_rate = finite_float(getattr(self, "incumbent_episode_probe_rate", None))
-                        probe_tol = finite_float(getattr(self.suite_gates, "probe_regression_tol", 0.02))
-                        if probe_tol is None:
-                            probe_tol = 0.02
+                        ep_req, probe_tol, ep_ratchet_cap = _effective_outer_episode_probe_target(
+                            inc_ep_rate,
+                            suite_gates=self.suite_gates,
+                        )
                         cand_r_ok = finite_float(probe_verdict.candidate_pass_rate)
                         if (
                             not bool(getattr(self, "fast_track_active", False))
                             and not self._incumbent_is_naive_template(ref_reports=reference)
                             and inc_ep_rate is not None
+                            and ep_req is not None
                             and cand_r_ok is not None
-                            and cand_r_ok + 1e-9 < inc_ep_rate - probe_tol
+                            and cand_r_ok + 1e-9 < ep_req
                         ):
-                            ep_req = max(0.0, inc_ep_rate - probe_tol)
+                            cap_note = (
+                                f"，封顶棘轮上限 {ep_ratchet_cap:.1%}"
+                                if (inc_ep_rate - probe_tol) > ep_ratchet_cap + 1e-9
+                                else ""
+                            )
                             warnings.append(
                                 f"⚠ 反事实探针回合参考提醒：模板通过率 {cand_r_ok:.1%} 已通过预筛硬门控"
                                 f"（≥ {float(probe_verdict.required_pass_rate or 0.0):.1%}），"
                                 f"但仍低于在任回合历史探针门槛 {ep_req:.1%}"
-                                f"（在任回合均值 {inc_ep_rate:.1%} − 容差 {probe_tol:.1%}）；"
+                                f"（在任回合均值 {inc_ep_rate:.1%} − 容差 {probe_tol:.1%}{cap_note}）；"
                                 "已放行进入内循环回合，但终审回合比较仍按在任回合门槛门控，建议同步补强控制响应。"
                             )
                         below_outer_warn = next(
@@ -19817,13 +20101,18 @@ class EvolverTools:
                 slow_no_warmup_cap_stage is not None
                 and isinstance(report, Mapping)
                 and (rep_sec := finite_float(report.get("seconds"))) is not None
-                and rep_sec > slow_no_warmup_cap_stage
+                and max(0.0, rep_sec - max(0.0, finite_float(report.get("warmup_wait_seconds")) or 0.0))
+                > slow_no_warmup_cap_stage
                 and _report_has_model_tool_latency(report)
                 and not _report_has_dense_warmup_hit(report)
             ):
+                active_rep_sec = max(
+                    0.0,
+                    rep_sec - max(0.0, finite_float(report.get("warmup_wait_seconds")) or 0.0),
+                )
                 if not slow_fast_fail_reason:
                     slow_fast_fail_reason.append(
-                        f"task {bench_i.task.id} took {rep_sec:.1f}s > {slow_no_warmup_cap_stage:.0f}s "
+                        f"task {bench_i.task.id} took {active_rep_sec:.1f}s > {slow_no_warmup_cap_stage:.0f}s "
                         "without dense warmup hit"
                     )
                 slow_fast_fail_ev.set()
@@ -29861,13 +30150,28 @@ class EvolverTools:
             attribution_records=self._attribution_records,
             archived=self.archived,
         )
-        if sp_steering.get("active"):
+        if sp_steering.get("active") or sp_steering.get("structural_active"):
             for tr_row in trainers:
                 iface = str(tr_row.get("interface") or "")
-                if iface == "sequence":
+                if iface == "sequence" and sp_steering.get("active"):
                     tr_row["short_panel_discouraged"] = True
                 elif iface == "tabular":
                     tr_row["short_panel_recommended"] = True
+        needs_zero_art = _needs_zero_artifact_nudge(
+            mode_b=True,
+            training_enabled=bool(cfg.model_training_enabled),
+            generation=self.generation,
+            artifact_count=len(artifacts),
+        )
+        zero_art_advisory = (
+            _render_zero_artifact_advisory(
+                self.generation,
+                is_short_panel=bool(sp_steering.get("is_short_panel")),
+                max_p90_segment_len=sp_steering.get("max_p90_segment_len"),
+            )
+            if needs_zero_art
+            else None
+        )
         return {
             "enabled": True,
             "acquire_enabled": self._model_acquire_enabled(),
@@ -29913,9 +30217,26 @@ class EvolverTools:
             **(
                 {
                     "short_panel_sequence_steering": sp_steering,
-                    "short_panel_steering_advisory": sp_steering["advisory"],
+                    **(
+                        {"short_panel_advisory": sp_steering["structural_advisory"]}
+                        if sp_steering.get("structural_advisory")
+                        else {}
+                    ),
+                    **(
+                        {"short_panel_steering_advisory": sp_steering["advisory"]}
+                        if sp_steering.get("active") and sp_steering.get("advisory")
+                        else {}
+                    ),
                 }
-                if sp_steering.get("active")
+                if (sp_steering.get("active") or sp_steering.get("structural_active"))
+                else {}
+            ),
+            **(
+                {
+                    "needs_zero_artifact_nudge": True,
+                    "zero_artifact_advisory": zero_art_advisory,
+                }
+                if needs_zero_art and zero_art_advisory
                 else {}
             ),
             **self._clock_hint(with_reminders=True),
@@ -36907,18 +37228,28 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         cadence_lines: list[str] = []
         if training_on and brief_cadence.get("heterogeneous") and brief_cadence.get("multi_scale_warning"):
             cadence_lines.append(f"- **多尺度异质采样/步长预警**：{brief_cadence['multi_scale_warning']}")
-        if training_on and benches:
+        if training_on:
             art_store_brief = getattr(model_context, "artifacts", None)
             brief_arts = (
                 art_store_brief.list()
                 if (art_store_brief is not None and callable(getattr(art_store_brief, "list", None)))
                 else ()
             )
-            if (
-                brief_arts
-                or (isinstance(view, Mapping) and (view.get("model_artifacts") or view.get("rounds")))
-                or attribution_records
-            ):
+            eff_brief_art_count = (
+                int(model_artifact_count)
+                if model_artifact_count is not None
+                else (
+                    len(brief_arts)
+                    if brief_arts
+                    else (
+                        len(_collect_all_view_artifacts(view, artifact_store=None))
+                        if isinstance(view, Mapping)
+                        else (1 if has_model_artifacts else 0)
+                    )
+                )
+            )
+            sp_brief: dict[str, Any] = {}
+            if benches:
                 enabled_tab_brief = [
                     mid for mid in enabled_tr
                     if mid in TRAINER_CATALOG and TRAINER_CATALOG[mid].interface == "tabular"
@@ -36931,17 +37262,43 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                     attribution_records=attribution_records,
                     archived=archived,
                 )
-                if sp_brief.get("active"):
-                    tab_hint = (
-                        f"`{', '.join(enabled_tab_brief[:4])}`"
-                        if enabled_tab_brief
-                        else "`kind='tabular'`"
-                    )
-                    cadence_lines.append(
-                        f"- **短面板转向**：`p90_segment_len={sp_brief['max_p90_segment_len']}` 且 "
-                        f"`{sp_brief['falsified_sequence_count']}` 类序列模型已证伪，"
-                        f"优先表格训练器（{tab_hint}/自定义表格残差）勿再试第 3/4 个序列架构。"
-                    )
+            else:
+                enabled_tab_brief = []
+            needs_zero_art_brief = _needs_zero_artifact_nudge(
+                mode_b=mode_b,
+                training_enabled=training_on,
+                generation=generation,
+                artifact_count=eff_brief_art_count,
+            )
+            if sp_brief.get("active"):
+                tab_hint = (
+                    f"`{', '.join(enabled_tab_brief[:4])}`"
+                    if enabled_tab_brief
+                    else "`kind='tabular'`"
+                )
+                cadence_lines.append(
+                    f"- **短面板转向**：`p90_segment_len={sp_brief['max_p90_segment_len']}` 且 "
+                    f"`{sp_brief['falsified_sequence_count']}` 类序列模型已证伪，"
+                    f"优先表格训练器（{tab_hint}/自定义表格残差）勿再试第 3/4 个序列架构。"
+                )
+            elif sp_brief.get("structural_active") and needs_zero_art_brief:
+                cadence_lines.append(
+                    f"- **短面板零制品提示（G{int(generation)}，制品=0，`p90={sp_brief['max_p90_segment_len']}`）**："
+                    "勿跳过独立训练，先用 1 次 `train_standalone_model(..., action_policy=...)` "
+                    "实测内置低上下文表格训练器（`kind='tabular'`）。"
+                )
+            elif sp_brief.get("structural_active"):
+                cadence_lines.append(
+                    f"- **短面板提示（`p90={sp_brief['max_p90_segment_len']}`）**："
+                    "长回看序列易过拟合，优先用 `train_standalone_model(..., action_policy=...)` "
+                    "实测内置低上下文表格训练器（`kind='tabular'`）。"
+                )
+            elif needs_zero_art_brief:
+                cadence_lines.append(
+                    f"- **Mode B 零制品提示（G{int(generation)}，制品=0）**："
+                    "先用 1 次 `train_standalone_model(..., action_policy=...)` "
+                    "实测内置表格/序列训练器跨任务增益，勿仅做纯 CPU 微调。"
+                )
 
         mode_b_section = [
             "## 预测模型工具与独立训练（Mode B）",
