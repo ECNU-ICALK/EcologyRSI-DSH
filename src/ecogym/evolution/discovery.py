@@ -16,7 +16,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, Session
-from ..episodes.gateway import SLOW_WAIT_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_MAX_SECONDS
+from ..episodes.gateway import (
+    COMBINED_COMPENSATION_MAX_SECONDS,
+    HARD_STALL_COMPENSATION_MAX_SECONDS,
+    SLOW_WAIT_COMPENSATION_MAX_SECONDS,
+    STALL_COMPENSATION_MAX_SECONDS,
+    THROTTLE_COMPENSATION_MAX_SECONDS,
+    THROTTLE_SATURATED_RATIO,
+)
 from ..episodes.judge import Limits
 from ..episodes.mcp import Tool, ToolError
 from ..episodes.sandbox import Runtime
@@ -69,6 +76,7 @@ AUTONOMOUS_MODE_B_NO_ACQUIRE_DISCOVERY_PROMPT = (
     "随后再独立发起第 2 次 web_search 寻找结构正交的轻量/物理约束路线并调用 record_discovery 记录其蓝图。"
 )
 STAGNATION_DISCOVERY_ROUNDS = 2
+GPU_TOOL_EXTENSION_MAX_SECONDS = 900.0
 QUERY_SAID = re.compile(r"(?:query|for)\s*[:：]\s*(\S.*)", re.IGNORECASE | re.DOTALL)
 _AUTH_ERROR_RE = re.compile(
     r"\b(?:401|403)\b|authentication[_\s]+(?:error|fails)|invalid[_\s]+api[_\s]*key",
@@ -1486,42 +1494,200 @@ def include_discovery(
     discovery: Session,
     *,
     max_extended_seconds: float | None = STALL_COMPENSATION_MAX_SECONDS,
+    max_combined_extended_seconds: float | None = None,
+    max_gpu_extended_seconds: float | None = GPU_TOOL_EXTENSION_MAX_SECONDS,
 ) -> None:
     """Keep one round-level spending record and both independently archived trajectories,
-    enforcing a joint hard cap on Discovery + Builder combined ``extended_seconds``."""
+    merging all budget/throttle/stream/GPU telemetry and enforcing the canonical decoupled
+    hard-stall / slow-wait / active-throttle (600/900/1200) and GPU-tool extension caps."""
 
     had_split = any(
         float(getattr(src, f, 0.0) or 0.0) > 0.0
         for src in (session, discovery)
-        for f in ("hard_stall_compensated_seconds", "slow_wait_compensated_seconds")
+        for f in (
+            "hard_stall_compensated_seconds",
+            "slow_wait_compensated_seconds",
+            "throttle_compensated_seconds",
+        )
     )
-    for field in ("tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls", "refused_calls",
-                  "unsettled", "budget_hints_emitted", "noop_hints_emitted", "slow_call_count"):
-        setattr(session, field, getattr(session, field, 0) + getattr(discovery, field, 0))
-    for field in ("seconds", "asleep_seconds", "stalled_seconds", "queued_seconds", "lost_seconds", "extended_seconds",
-                  "hard_stall_compensated_seconds", "slow_wait_compensated_seconds",
-                  "ttfb_excess_seconds", "stream_pause_seconds",
-                  "excess_slow_wait_seconds", "llm_wait_seconds"):
+    for field in (
+        "tokens",
+        "metered_tokens",
+        "output_tokens",
+        "qualifying_output_tokens",
+        "llm_calls",
+        "answered_calls",
+        "failed_calls",
+        "refused_calls",
+        "local_queue_timeouts",
+        "quota_exhausted_calls",
+        "unsettled",
+        "degenerate_aborts",
+        "sse_degenerate_aborts",
+        "main_sse_degenerate_aborts",
+        "sse_degenerate_retries",
+        "sse_degenerate_graceful_stops",
+        "budget_hints_emitted",
+        "zero_eval_checkpoints_emitted",
+        "token_budget_hints_emitted",
+        "pacing_hints_emitted",
+        "noop_hints_emitted",
+        "noop_hard_errors_emitted",
+        "slow_call_count",
+    ):
         if hasattr(session, field):
-            setattr(session, field, round(getattr(session, field, 0.0) + getattr(discovery, field, 0.0), 1))
+            setattr(
+                session,
+                field,
+                int(getattr(session, field, 0) or 0) + int(getattr(discovery, field, 0) or 0),
+            )
+    for field in (
+        "seconds",
+        "asleep_seconds",
+        "stalled_seconds",
+        "queued_seconds",
+        "lost_seconds",
+        "extended_seconds",
+        "hard_stall_compensated_seconds",
+        "slow_wait_compensated_seconds",
+        "ttfb_excess_seconds",
+        "stream_pause_seconds",
+        "throttle_excess_seconds",
+        "throttle_compensated_seconds",
+        "excess_slow_wait_seconds",
+        "llm_wait_seconds",
+        "active_stream_seconds",
+        "outage_pause_seconds",
+        "local_queue_timeout_seconds",
+    ):
+        if hasattr(session, field):
+            setattr(
+                session,
+                field,
+                round(
+                    float(getattr(session, field, 0.0) or 0.0)
+                    + float(getattr(discovery, field, 0.0) or 0.0),
+                    1,
+                ),
+            )
+    for field in (
+        "model_tool_seconds",
+        "gpu_tool_seconds",
+        "warmup_wait_seconds",
+        "warmup_wait_extended_seconds",
+    ):
+        if hasattr(session, field):
+            setattr(
+                session,
+                field,
+                round(
+                    max(
+                        0.0,
+                        float(getattr(session, field, 0.0) or 0.0)
+                        + float(getattr(discovery, field, 0.0) or 0.0),
+                    ),
+                    3,
+                ),
+            )
+    if hasattr(session, "gpu_tool_extended_seconds"):
+        raw_gpu_ext = max(
+            0.0,
+            float(getattr(session, "gpu_tool_extended_seconds", 0.0) or 0.0)
+            + float(getattr(discovery, "gpu_tool_extended_seconds", 0.0) or 0.0),
+        )
+        if max_gpu_extended_seconds is not None:
+            raw_gpu_ext = min(max(0.0, float(max_gpu_extended_seconds)), raw_gpu_ext)
+        session.gpu_tool_extended_seconds = round(raw_gpu_ext, 3)
+
+    throttle_base_cap = 0.0
+    eff_throttle_cap: float | None = None
     if max_extended_seconds is not None:
-        joint_cap = max(0.0, float(max_extended_seconds))
-        if had_split and hasattr(session, "hard_stall_compensated_seconds") and hasattr(
-            session, "slow_wait_compensated_seconds"
-        ):
-            hard_capped = round(min(joint_cap, max(0.0, float(session.hard_stall_compensated_seconds))), 1)
-            slow_limit = min(SLOW_WAIT_COMPENSATION_MAX_SECONDS, max(0.0, joint_cap - hard_capped))
-            slow_capped = round(min(slow_limit, max(0.0, float(session.slow_wait_compensated_seconds))), 1)
-            session.hard_stall_compensated_seconds = hard_capped
-            session.slow_wait_compensated_seconds = slow_capped
-            session.extended_seconds = round(min(joint_cap, hard_capped + slow_capped), 1)
+        stall_cap = max(0.0, float(max_extended_seconds))
+        if max_combined_extended_seconds is not None:
+            combined_cap = max(0.0, float(max_combined_extended_seconds))
+        elif stall_cap <= 0.0:
+            combined_cap = 0.0
+        elif abs(stall_cap - STALL_COMPENSATION_MAX_SECONDS) <= 1e-9:
+            combined_cap = COMBINED_COMPENSATION_MAX_SECONDS
         else:
-            session.extended_seconds = round(min(joint_cap, max(0.0, float(session.extended_seconds))), 1)
+            combined_cap = stall_cap
+        if had_split and (
+            hasattr(session, "hard_stall_compensated_seconds")
+            or hasattr(session, "slow_wait_compensated_seconds")
+            or hasattr(session, "throttle_compensated_seconds")
+        ):
+            hard_cap = min(HARD_STALL_COMPENSATION_MAX_SECONDS, stall_cap, combined_cap)
+            raw_hard = max(0.0, float(getattr(session, "hard_stall_compensated_seconds", 0.0) or 0.0))
+            hard_capped = round(min(hard_cap, raw_hard), 1)
+
+            sse_rem = min(stall_cap, max(0.0, combined_cap - hard_capped))
+            slow_cap = min(SLOW_WAIT_COMPENSATION_MAX_SECONDS, sse_rem)
+            raw_slow = max(0.0, float(getattr(session, "slow_wait_compensated_seconds", 0.0) or 0.0))
+            slow_capped = round(min(slow_cap, raw_slow), 1)
+
+            throttle_base_cap = min(THROTTLE_COMPENSATION_MAX_SECONDS, stall_cap)
+            eff_throttle_cap = min(throttle_base_cap, max(0.0, sse_rem - slow_capped))
+            raw_throttle = max(0.0, float(getattr(session, "throttle_compensated_seconds", 0.0) or 0.0))
+            throttle_capped = round(min(eff_throttle_cap, raw_throttle), 1)
+
+            if hasattr(session, "hard_stall_compensated_seconds"):
+                session.hard_stall_compensated_seconds = hard_capped
+            if hasattr(session, "slow_wait_compensated_seconds"):
+                session.slow_wait_compensated_seconds = slow_capped
+            if hasattr(session, "throttle_compensated_seconds"):
+                session.throttle_compensated_seconds = throttle_capped
+            session.extended_seconds = round(min(combined_cap, hard_capped + slow_capped + throttle_capped), 1)
+        else:
+            session.extended_seconds = round(min(stall_cap, max(0.0, float(session.extended_seconds))), 1)
+    elif had_split:
+        raw_hard = max(0.0, float(getattr(session, "hard_stall_compensated_seconds", 0.0) or 0.0))
+        raw_slow = max(0.0, float(getattr(session, "slow_wait_compensated_seconds", 0.0) or 0.0))
+        raw_throttle = max(0.0, float(getattr(session, "throttle_compensated_seconds", 0.0) or 0.0))
+        session.extended_seconds = round(raw_hard + raw_slow + raw_throttle, 1)
+
+    if hasattr(session, "throttle_cap_saturated"):
+        saturated = bool(getattr(session, "throttle_cap_saturated", False)) or bool(
+            getattr(discovery, "throttle_cap_saturated", False)
+        )
+        if not saturated and had_split and throttle_base_cap > 0.0 and eff_throttle_cap is not None:
+            sat_threshold = THROTTLE_SATURATED_RATIO * throttle_base_cap
+            thr_comp = max(0.0, float(getattr(session, "throttle_compensated_seconds", 0.0) or 0.0))
+            thr_excess = max(0.0, float(getattr(session, "throttle_excess_seconds", 0.0) or 0.0))
+            if thr_comp >= sat_threshold - 1e-9 or (
+                thr_excess >= sat_threshold - 1e-9 and thr_excess > eff_throttle_cap + 1e-9
+            ):
+                saturated = True
+        session.throttle_cap_saturated = saturated
+    if hasattr(session, "baseline_stream_tps") and getattr(session, "baseline_stream_tps", None) is None:
+        disc_tps = getattr(discovery, "baseline_stream_tps", None)
+        if isinstance(disc_tps, (int, float)) and not isinstance(disc_tps, bool) and disc_tps > 0.0:
+            session.baseline_stream_tps = round(float(disc_tps), 2)
+    if hasattr(session, "quota_exhausted") and getattr(discovery, "quota_exhausted", False):
+        session.quota_exhausted = True
+        if hasattr(session, "quota_exhausted_error") and not getattr(session, "quota_exhausted_error", ""):
+            session.quota_exhausted_error = str(getattr(discovery, "quota_exhausted_error", "") or "")
+
     session.trajectory["discovery"] = discovery.trajectory
     for key in ("sessions", "subagents"):
         session.activity[key] = session.activity.get(key, 0) + discovery.activity.get(key, 0)
     for key in ("tool_calls", "usage"):
         session.activity[key] = dict(Counter(session.activity.get(key, {})) + Counter(discovery.activity.get(key, {})))
+    for key in ("model_tool_seconds", "gpu_tool_seconds", "warmup_wait_seconds", "warmup_wait_extended_seconds"):
+        if key in session.activity or key in discovery.activity:
+            merged_val = max(
+                0.0,
+                float(session.activity.get(key, 0.0) or 0.0) + float(discovery.activity.get(key, 0.0) or 0.0),
+            )
+            session.activity[key] = round(merged_val, 3)
+    if "gpu_tool_extended_seconds" in session.activity or "gpu_tool_extended_seconds" in discovery.activity:
+        raw_act_gpu = max(
+            0.0,
+            float(session.activity.get("gpu_tool_extended_seconds", 0.0) or 0.0)
+            + float(discovery.activity.get("gpu_tool_extended_seconds", 0.0) or 0.0),
+        )
+        if max_gpu_extended_seconds is not None:
+            raw_act_gpu = min(max(0.0, float(max_gpu_extended_seconds)), raw_act_gpu)
+        session.activity["gpu_tool_extended_seconds"] = round(raw_act_gpu, 3)
     session.activity["web_queries"] = (discovery.activity.get("web_queries", []) +
                                        session.activity.get("web_queries", []))[:200]
 
@@ -1616,6 +1782,7 @@ __all__ = [
     "DISCOVERY_LANES",
     "DISCOVERY_PROMPT",
     "DISCOVERY_SHARE",
+    "GPU_TOOL_EXTENSION_MAX_SECONDS",
     "STAGNATION_DISCOVERY_ROUNDS",
     "DiscoveryStop",
     "discover_methods",

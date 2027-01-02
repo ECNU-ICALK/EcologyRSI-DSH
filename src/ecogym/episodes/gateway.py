@@ -103,6 +103,12 @@ THROUGHPUT_MIN_ACTIVE_SECONDS = 2.0  # minimum active streaming seconds per call
 THROUGHPUT_REF_MIN_TPS = 10.0  # legacy lower clamp on tracker-calibrated nominal reference tok/s
 THROUGHPUT_NOMINAL_FLOOR_TPS = 16.0  # nominal floor (0.75 * 16 = 12 tok/s) for globally degraded endpoints
 THROUGHPUT_REF_MAX_TPS = 120.0  # upper clamp on tracker-calibrated nominal reference tok/s
+THROUGHPUT_TIER_LOW = "low"  # active upstream concurrency <= 2 (solo/beam evolvers, discovery)
+THROUGHPUT_TIER_MED = "med"  # active upstream concurrency 3..6 (moderate parallel waves)
+THROUGHPUT_TIER_HIGH = "high"  # active upstream concurrency >= 7 (high-concurrency episode waves)
+THROUGHPUT_TIER_LOW_MAX = 2
+THROUGHPUT_TIER_MED_MAX = 6
+_THROUGHPUT_TIERS = (THROUGHPUT_TIER_LOW, THROUGHPUT_TIER_MED, THROUGHPUT_TIER_HIGH)
 THROTTLE_TRIGGER_RATIO = 0.75  # call_tps < 0.75 * ref_tps activates active-stream throttle compensation
 THROTTLE_TARGET_RATIO = 0.85  # nominal speed fraction used to compute excess throttle delay per call
 THROTTLE_COMPENSATION_SHARE = 0.50  # sibling throttle cap share of base budget (bounded by stall_compensation_cap)
@@ -657,6 +663,7 @@ class _UpstreamLimiter:
         self._slow_wait_window_seconds = UPSTREAM_SLOW_WAIT_WINDOW_SECONDS
         self._fast_call_streak = 0
         self._recent_call_durations: collections.deque[float] = collections.deque(maxlen=24)
+        self._inflight_history: collections.deque[tuple[float, int]] = collections.deque(maxlen=512)
         self._aimd_429 = AimdConcurrencyController(
             max_concurrency=self.max_inflight,
             min_concurrency=self.rate_limit_min_inflight,
@@ -768,6 +775,46 @@ class _UpstreamLimiter:
         with self._lock:
             return len(self._waiters)
 
+    def active_inflight(self) -> int:
+        with self._lock:
+            return int(self.inflight)
+
+    def _record_inflight_locked(self, ts: float) -> None:
+        self._inflight_history.append((float(ts), int(self.inflight)))
+
+    def mean_inflight_during(self, start_ts: float, end_ts: float) -> float:
+        """Time-weighted mean active ``inflight`` count observed across ``[start_ts, end_ts]``."""
+
+        s = float(start_ts)
+        e = float(end_ts)
+        with self._lock:
+            cur = int(self.inflight)
+            if e <= s or not self._inflight_history:
+                return float(max(1, cur))
+            hist = list(self._inflight_history)
+        level = cur
+        idx = 0
+        for i, (ts, val) in enumerate(hist):
+            if ts <= s:
+                level = val
+                idx = i + 1
+            else:
+                if i == 0:
+                    level = val
+                break
+        cursor = s
+        weighted = 0.0
+        for ts, val in hist[idx:]:
+            if ts >= e:
+                break
+            if ts > cursor:
+                weighted += float(level) * (ts - cursor)
+                cursor = ts
+            level = val
+        if e > cursor:
+            weighted += float(level) * (e - cursor)
+        return max(1.0, weighted / (e - s))
+
     def _wake_head(self) -> None:
         if self._waiters:
             self._waiters[0].event.set()
@@ -806,6 +853,7 @@ class _UpstreamLimiter:
             eff_lim = self._effective_limit_locked()
             if not self._waiters and self.inflight < eff_lim and now_ts >= self.next_dispatch_at:
                 self.inflight += 1
+                self._record_inflight_locked(now_ts)
                 if self._pace_step > 0.0:
                     self.next_dispatch_at = max(self.next_dispatch_at, now_ts + self._pace_step)
                 return "acquired"
@@ -830,6 +878,7 @@ class _UpstreamLimiter:
                             self._waiters.popleft()
                             in_queue = False
                             self.inflight += 1
+                            self._record_inflight_locked(now_ts)
                             if self._pace_step > 0.0 and self._waiters:
                                 self.next_dispatch_at = max(self.next_dispatch_at, now_ts + self._pace_step)
                             if self.inflight < eff_lim:
@@ -845,6 +894,7 @@ class _UpstreamLimiter:
                     if aborted():
                         with self._lock:
                             self.inflight = max(0, self.inflight - 1)
+                            self._record_inflight_locked(self._clock())
                             if self.inflight < self._effective_limit_locked():
                                 self._wake_head()
                         return "aborted"
@@ -876,6 +926,7 @@ class _UpstreamLimiter:
         is_429 = bool(rate_limited or status_code == 429 or (ok is False and retry_after is not None))
         with self._lock:
             self.inflight = max(0, self.inflight - 1)
+            self._record_inflight_locked(ts)
             self._aimd_429.record_outcome(
                 status_code=status_code,
                 ok=ok,
@@ -1089,14 +1140,68 @@ def _env_baseline_stream_tps() -> float | None:
     return val if (math.isfinite(val) and val > 0.0) else None
 
 
+def _concurrency_tier(concurrency: float | int | str | None) -> str:
+    """Map live active upstream concurrency to a calibration tier (``low`` <=2, ``med`` 3..6, ``high`` >=7)."""
+
+    if isinstance(concurrency, str):
+        norm = concurrency.strip().lower()
+        if norm in _THROUGHPUT_TIERS:
+            return norm
+        try:
+            concurrency = float(norm)
+        except ValueError:
+            return THROUGHPUT_TIER_LOW
+    if concurrency is None or isinstance(concurrency, bool):
+        return THROUGHPUT_TIER_LOW
+    try:
+        val = float(concurrency)
+    except (TypeError, ValueError):
+        return THROUGHPUT_TIER_LOW
+    if not math.isfinite(val) or val <= 0.0:
+        return THROUGHPUT_TIER_LOW
+    eff = max(1, math.floor(val + 0.5))
+    if eff <= THROUGHPUT_TIER_LOW_MAX:
+        return THROUGHPUT_TIER_LOW
+    if eff <= THROUGHPUT_TIER_MED_MAX:
+        return THROUGHPUT_TIER_MED
+    return THROUGHPUT_TIER_HIGH
+
+
+def _resolve_active_concurrency(
+    explicit: float | int | str | None,
+    entry_val: Any,
+    pool_key: tuple[str, str, int, str],
+) -> float | int | str:
+    """Resolve active upstream concurrency for throughput tiering from explicit arg, entry, or live limiter."""
+
+    for cand in (explicit, entry_val):
+        if isinstance(cand, str) and cand.strip().lower() in _THROUGHPUT_TIERS:
+            return cand.strip().lower()
+        if (
+            isinstance(cand, (int, float))
+            and not isinstance(cand, bool)
+            and math.isfinite(float(cand))
+            and float(cand) > 0.0
+        ):
+            return float(cand)
+    with _LIMITERS_LOCK:
+        lim = _UPSTREAM_LIMITERS.get(pool_key)
+    if lim is not None:
+        live = lim.active_inflight()
+        if live > 0:
+            return live
+    return THROUGHPUT_TIER_LOW
+
+
 class _ThroughputTracker:
-    """Process-global run-lifetime streaming throughput calibrator keyed by ``(pool_key, model)``.
+    """Process-global run-lifetime streaming throughput calibrator keyed by ``(pool_key, model, tier)``.
 
     Maintains a recent sliding window (maxlen=60), a run-lifetime reservoir (maxlen=2,000,
-    deterministic Algorithm-R retention once full), and a monotonic rolling-window P75
-    high-water anchor (``_high_water_tps``) floored at ``THROUGHPUT_NOMINAL_FLOOR_TPS`` so
-    multi-hour or globally degraded provider slowdowns never drag ``ref_tps`` down and zero
-    out active slow-stream throttle compensation.
+    deterministic Algorithm-R retention once full), and a steady-state confirmed median high-water
+    anchor (``_high_water_tps``) floored at ``THROUGHPUT_NOMINAL_FLOOR_TPS`` so multi-hour or
+    globally degraded provider slowdowns never drag ``ref_tps`` down and zero out active
+    slow-stream throttle compensation, while lucky single-call outliers or brief bursts within
+    a tier never permanently ratchet ``ref_tps`` above sustained tier speed.
     """
 
     def __init__(
@@ -1130,19 +1235,18 @@ class _ThroughputTracker:
                 slot = self._rng.randrange(self._seen)
                 if slot < self._reservoir_max:
                     self._reservoir[slot] = val
-            # Require a steady-state confirmation window (>=12 samples) and cap P75 by 1.35*P50
-            # so a brief early startup burst cannot permanently freeze high_water_tps above sustained speed.
-            confirm_min = max(self._min_samples, 12)
+            # Require a steady-state confirmation window (>=12 samples) where BOTH the full recent
+            # median and the trailing 12-sample core (P50 and 1.20*P25) confirm elevated speed so
+            # neither startup bursts nor brief lucky outlier pockets latch high_water_tps forever.
+            confirm_min = min(self._recent.maxlen or 12, max(self._min_samples, 12))
             if len(self._recent) >= confirm_min:
                 recent_vals = list(self._recent)
-                p75_recent = _percentile(recent_vals, 0.75)
+                tail_vals = recent_vals[-confirm_min:]
                 p50_recent = _percentile(recent_vals, 0.50)
-                if p75_recent is not None:
-                    confirmed = (
-                        min(float(p75_recent), float(p50_recent) * 1.35)
-                        if p50_recent is not None
-                        else float(p75_recent)
-                    )
+                p50_tail = _percentile(tail_vals, 0.50)
+                p25_tail = _percentile(tail_vals, 0.25)
+                if p50_recent is not None and p50_tail is not None and p25_tail is not None:
+                    confirmed = min(float(p50_recent), float(p50_tail), float(p25_tail) * 1.20)
                     if self._high_water_tps is None or confirmed > self._high_water_tps:
                         self._high_water_tps = confirmed
 
@@ -1177,10 +1281,12 @@ class _ThroughputTracker:
         with self._lock:
             if self._seen < self._min_samples:
                 return None
-            p75_recent = _percentile(list(self._recent), 0.75)
-            p80_reservoir = _percentile(self._reservoir, 0.80)
+            recent_vals = list(self._recent)
+            reservoir_vals = list(self._reservoir)
             high_water = self._high_water_tps
-        candidates = [v for v in (p75_recent, p80_reservoir, high_water) if v is not None]
+        p50_recent = _percentile(recent_vals, 0.50)
+        p50_reservoir = _percentile(reservoir_vals, 0.50)
+        candidates = [v for v in (p50_recent, p50_reservoir, high_water) if v is not None]
         if not candidates:
             return None
         floor_tps = max(THROUGHPUT_REF_MIN_TPS, THROUGHPUT_NOMINAL_FLOOR_TPS)
@@ -1189,7 +1295,7 @@ class _ThroughputTracker:
 
 
 _THROUGHPUT_LOCK = threading.Lock()
-_THROUGHPUT_TRACKERS: dict[tuple[tuple[str, str, int, str], str], _ThroughputTracker] = {}
+_THROUGHPUT_TRACKERS: dict[tuple[Any, ...], _ThroughputTracker] = {}
 
 
 def _canonical_throughput_model(model: Any) -> str:
@@ -1208,8 +1314,10 @@ def _canonical_throughput_model(model: Any) -> str:
 def _throughput_tracker_for(
     pool_key: tuple[str, str, int, str],
     model: str,
+    concurrency: float | int | str | None = None,
 ) -> _ThroughputTracker:
-    key = (pool_key, _canonical_throughput_model(model))
+    tier = _concurrency_tier(concurrency)
+    key = (pool_key, _canonical_throughput_model(model), tier)
     with _THROUGHPUT_LOCK:
         tracker = _THROUGHPUT_TRACKERS.get(key)
         if tracker is None:
@@ -3566,7 +3674,8 @@ class Gateway:
         self._compensated_slow_wait_events: list[tuple[float, float]] = []  # (completed_at, net_excess_seconds)
         # Sibling active-stream throttle excess events (call_tps < 0.75 * ref_tps), never choking slow_wait cap.
         self._throttle_events: list[tuple[float, float]] = []  # (completed_at, throttle_delta_seconds)
-        self._last_throughput_key: tuple[tuple[str, str, int, str], str] | None = None
+        self._last_throughput_key: tuple[tuple[str, str, int, str], str, str] | None = None
+        self._throughput_tier_seconds: dict[tuple[tuple[str, str, int, str], str, str], float] = {}
         self.llm_wait_seconds = 0.0
         self._outage_pause_spans: list[tuple[float, float]] = []
         self._active_outage_pauses: dict[int, float] = {}
@@ -3829,33 +3938,72 @@ class Gateway:
             return self.pool_key(first_up)
         return ("local", "", 0, "")
 
+    def _lookup_throughput_tracker(self) -> tuple[_ThroughputTracker | None, str | None]:
+        """Resolve the dominant concurrency-tiered throughput tracker for this session."""
+
+        with self._lock:
+            tier_secs = dict(self._throughput_tier_seconds)
+            last_key = self._last_throughput_key
+        key: tuple[Any, ...] | None = None
+        if tier_secs:
+            key = max(
+                tier_secs.keys(),
+                key=lambda k: (tier_secs[k], 1 if k == last_key else 0),
+            )
+        elif last_key is not None:
+            key = last_key
+
+        candidates: list[tuple[tuple[Any, ...], str | None]] = []
+        if key is not None:
+            if len(key) >= 3:
+                k_pool, k_model, k_tier = key[0], str(key[1]), str(key[2])
+                candidates.append(((k_pool, k_model, k_tier), k_tier))
+                canon_k = _canonical_throughput_model(k_model)
+                if canon_k and canon_k != k_model:
+                    candidates.append(((k_pool, canon_k, k_tier), k_tier))
+            else:
+                k_pool, k_model = key[0], str(key[1])
+                canon_k = _canonical_throughput_model(k_model)
+                candidates.append(((k_pool, canon_k or k_model, THROUGHPUT_TIER_LOW), THROUGHPUT_TIER_LOW))
+                candidates.append(((k_pool, k_model), THROUGHPUT_TIER_LOW))
+                if canon_k and canon_k != k_model:
+                    candidates.append(((k_pool, canon_k), THROUGHPUT_TIER_LOW))
+        else:
+            raw_hint = str(self.model_ref or "").strip().lower()
+            canon_hint = _canonical_throughput_model(raw_hint)
+            pool = self._default_pool_key()
+            cur_tier = _concurrency_tier(_resolve_active_concurrency(None, None, pool))
+            if canon_hint:
+                candidates.append(((pool, canon_hint, cur_tier), cur_tier))
+            if raw_hint and raw_hint != canon_hint:
+                candidates.append(((pool, raw_hint, cur_tier), cur_tier))
+            # Legacy 2-tuple compatibility for direct test injections into _THROUGHPUT_TRACKERS
+            if cur_tier == THROUGHPUT_TIER_LOW:
+                if canon_hint:
+                    candidates.append(((pool, canon_hint), THROUGHPUT_TIER_LOW))
+                if raw_hint and raw_hint != canon_hint:
+                    candidates.append(((pool, raw_hint), THROUGHPUT_TIER_LOW))
+
+        with _THROUGHPUT_LOCK:
+            for cand_key, cand_tier in candidates:
+                tracker = _THROUGHPUT_TRACKERS.get(cand_key)
+                if tracker is not None:
+                    return tracker, cand_tier
+        return None, (candidates[0][1] if (key is not None and candidates) else None)
+
+    @property
+    def throughput_concurrency_tier(self) -> str | None:
+        """Dominant active concurrency tier (``low``/``med``/``high``) observed for this session."""
+
+        _tracker, tier = self._lookup_throughput_tracker()
+        return tier
+
     @property
     def baseline_stream_tps(self) -> float | None:
         override = _env_baseline_stream_tps()
         if override is not None:
             return round(override, 2)
-        with self._lock:
-            key = self._last_throughput_key
-        candidates: list[tuple[tuple[str, str, int, str], str]] = []
-        if key is not None:
-            candidates.append(key)
-            canon_k = _canonical_throughput_model(key[1])
-            if canon_k and canon_k != key[1]:
-                candidates.append((key[0], canon_k))
-        else:
-            raw_hint = str(self.model_ref or "").strip().lower()
-            canon_hint = _canonical_throughput_model(raw_hint)
-            pool = self._default_pool_key()
-            if canon_hint:
-                candidates.append((pool, canon_hint))
-            if raw_hint and raw_hint != canon_hint:
-                candidates.append((pool, raw_hint))
-        tracker = None
-        with _THROUGHPUT_LOCK:
-            for cand in candidates:
-                tracker = _THROUGHPUT_TRACKERS.get(cand)
-                if tracker is not None:
-                    break
+        tracker, _tier = self._lookup_throughput_tracker()
         if tracker is None:
             return None
         ref = tracker.reference_tps()
@@ -3863,30 +4011,9 @@ class Gateway:
 
     @property
     def recent_stream_tps(self) -> float | None:
-        """Recency-aware median streaming tok/s on the active (pool_key, model) tracker."""
+        """Recency-aware median streaming tok/s on the active ``(pool_key, model, tier)`` tracker."""
 
-        with self._lock:
-            key = self._last_throughput_key
-        candidates: list[tuple[tuple[str, str, int, str], str]] = []
-        if key is not None:
-            candidates.append(key)
-            canon_k = _canonical_throughput_model(key[1])
-            if canon_k and canon_k != key[1]:
-                candidates.append((key[0], canon_k))
-        else:
-            raw_hint = str(self.model_ref or "").strip().lower()
-            canon_hint = _canonical_throughput_model(raw_hint)
-            pool = self._default_pool_key()
-            if canon_hint:
-                candidates.append((pool, canon_hint))
-            if raw_hint and raw_hint != canon_hint:
-                candidates.append((pool, raw_hint))
-        tracker = None
-        with _THROUGHPUT_LOCK:
-            for cand in candidates:
-                tracker = _THROUGHPUT_TRACKERS.get(cand)
-                if tracker is not None:
-                    break
+        tracker, _tier = self._lookup_throughput_tracker()
         if tracker is None:
             return None
         recent = tracker.recent_tps()
@@ -4098,6 +4225,7 @@ class Gateway:
         local_q_timeout_s = self.local_queue_timeout_seconds()
         ref_tps = self.baseline_stream_tps
         recent_tps = self.recent_stream_tps
+        tps_tier = self.throughput_concurrency_tier
         with self._lock:
             rolling_fails = self._prune_rolling_hard_failures_locked(now)
             excess_slow = max(0.0, float(self.excess_slow_wait_seconds))
@@ -4146,6 +4274,7 @@ class Gateway:
                 "stream_pause_seconds": round(float(self.stream_pause_seconds), 1),
                 "baseline_stream_tps": ref_tps,
                 **({"recent_stream_tps": recent_tps} if recent_tps is not None else {}),
+                **({"throughput_concurrency_tier": tps_tier} if tps_tier is not None else {}),
                 "throttle_excess_seconds": round(throttle_excess, 1),
                 "throttle_compensated_seconds": round(float(throttle_comp), 1),
                 "throttle_cap_saturated": bool(throttle_saturated),
@@ -4614,6 +4743,7 @@ class Gateway:
         content_type: str = "",
         pool_key: tuple[str, str, int, str] | None = None,
         retry_stalled_spans: Sequence[tuple[float, float]] = (),
+        active_concurrency: float | int | str | None = None,
     ) -> None:
         """Count and log one call; ``started`` and ``ended`` are on the awake clock (default: now)."""
 
@@ -4773,12 +4903,23 @@ class Gateway:
                             or ""
                         )
                         eff_model = _canonical_throughput_model(raw_model)
+                        eff_concurrency = _resolve_active_concurrency(
+                            active_concurrency,
+                            entry.get("active_concurrency"),
+                            eff_pool_key,
+                        )
+                        eff_tier = _concurrency_tier(eff_concurrency)
+                        entry["throughput_concurrency_tier"] = eff_tier
                         call_tps = float(call_out_tokens) / active_stream_s
-                        tracker = _throughput_tracker_for(eff_pool_key, eff_model)
+                        tracker = _throughput_tracker_for(eff_pool_key, eff_model, eff_tier)
                         if qualifying_stream:
                             self.active_stream_seconds += active_stream_s
                             self.qualifying_output_tokens += call_out_tokens
-                            self._last_throughput_key = (eff_pool_key, eff_model)
+                            tkey = (eff_pool_key, eff_model, eff_tier)
+                            self._last_throughput_key = tkey
+                            self._throughput_tier_seconds[tkey] = (
+                                self._throughput_tier_seconds.get(tkey, 0.0) + active_stream_s
+                            )
                             tracker.observe(call_tps)
                         ref_tps = tracker.reference_tps()
                         if ref_tps is not None and ref_tps > 0.0:
@@ -5397,12 +5538,23 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             limiter_held = False
             recorded = False
             retry_after_seconds: float | None = None
+            limiter_acq_ts: float | None = None
+            first_chunk_limiter_ts: float | None = None
+            observed_active_concurrency: float | None = None
 
             def _release_limiter() -> None:
-                nonlocal limiter_held
+                nonlocal limiter_held, observed_active_concurrency
                 if not limiter_held:
                     return
                 limiter_held = False
+                release_ts = limiter._clock()
+                if limiter_acq_ts is not None:
+                    stream_start_ts = (
+                        first_chunk_limiter_ts
+                        if (first_chunk_limiter_ts is not None and (release_ts - first_chunk_limiter_ts) >= 0.5)
+                        else limiter_acq_ts
+                    )
+                    observed_active_concurrency = limiter.mean_inflight_during(stream_start_ts, release_ts)
                 # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
                 # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
                 status_val = entry.get("status")
@@ -5445,6 +5597,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 entry["queued_seconds"] = round(total_queued_seconds, 3)
                 entry["seconds"] = round(time.monotonic() - started, 3)
                 entry["upstream_seconds"] = round(max(0.0, time.monotonic() - upstream_started), 3)
+                if observed_active_concurrency is not None:
+                    entry["active_concurrency"] = round(float(observed_active_concurrency), 2)
                 if retry_attempt > 0:
                     entry["upstream_retries"] = retry_attempt
                     entry["upstream_retry_statuses"] = list(retry_statuses_seen)
@@ -5478,6 +5632,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     )
                     if acq_status == "acquired":
                         limiter_held = True
+                        limiter_acq_ts = limiter._clock()
+                        first_chunk_limiter_ts = None
                         with gateway._lock:
                             gateway._retry_queue_since = None
                     else:
@@ -5803,6 +5959,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     if prefetched_body:
                         now_mono = time.monotonic()
                         first_chunk_at = now_mono
+                        if first_chunk_limiter_ts is None:
+                            first_chunk_limiter_ts = limiter._clock()
                         last_chunk_at = now_mono
                         entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
                         stream_bytes += len(prefetched_body)
@@ -5937,6 +6095,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     if added_bytes > 0:
                         if stream_bytes == 0:
                             first_chunk_at = now_mono
+                            if first_chunk_limiter_ts is None:
+                                first_chunk_limiter_ts = limiter._clock()
                             entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
                             if active_sock is not None:
                                 with contextlib.suppress(OSError, ValueError):
@@ -6201,7 +6361,9 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "COMBINED_
            "THROUGHPUT_MIN_ACTIVE_SECONDS", "THROUGHPUT_MIN_OUTPUT_TOKENS", "THROUGHPUT_MIN_SAMPLES",
            "THROUGHPUT_NOMINAL_FLOOR_TPS",
            "THROUGHPUT_RECENT_WINDOW", "THROUGHPUT_REF_MAX_TPS", "THROUGHPUT_REF_MIN_TPS",
-           "THROUGHPUT_RESERVOIR_MAX", "UPSTREAM_429_RATE_THRESHOLD",
+           "THROUGHPUT_RESERVOIR_MAX", "THROUGHPUT_TIER_HIGH", "THROUGHPUT_TIER_LOW",
+           "THROUGHPUT_TIER_LOW_MAX", "THROUGHPUT_TIER_MED", "THROUGHPUT_TIER_MED_MAX",
+           "UPSTREAM_429_RATE_THRESHOLD",
            "UPSTREAM_AIMD_BURST_THRESHOLD", "UPSTREAM_AIMD_CLEAN_WINDOW",
            "UPSTREAM_AIMD_DECREASE_COOLDOWN_SECONDS", "UPSTREAM_AIMD_DECREASE_FACTOR",
            "UPSTREAM_AIMD_INCREASE_COOLDOWN_SECONDS", "UPSTREAM_AIMD_LOW_FLOOR_CLEAN_WINDOW",
@@ -6213,7 +6375,7 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "COMBINED_
            "UPSTREAM_TRANSIENT_RETRY_MAX_DELAY", "UPSTREAM_TRANSIENT_RETRY_STATUSES",
            "WRAP_UP_GRACE", "ZERO_PROGRESS_SHELL_ABORT_TURNS", "ZERO_PROGRESS_SHELL_HARD_WARN_TURNS",
            "ZERO_PROGRESS_SHELL_WARN_TURNS", "AimdConcurrencyController", "Gateway", "GatewayTimeouts",
-           "_ThroughputTracker", "_UpstreamLimiter", "_inject_hard_tool_error", "_is_noop_bash",
+           "_ThroughputTracker", "_UpstreamLimiter", "_concurrency_tier", "_inject_hard_tool_error", "_is_noop_bash",
            "_is_valid_model_reply", "_parse_retry_after",
            "_throughput_tracker_for", "assemble", "effective_dispatch_concurrency", "get_model_health",
            "is_quota_exhausted_error", "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
