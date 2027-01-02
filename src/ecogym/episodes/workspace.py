@@ -961,10 +961,13 @@ def _model_tools_section(model_context: Any) -> str:
     if pretrained_on:
         api_lines.append(
             "  - `ecogym_models.forecast_tsfm(model_id, history, spec, use_raw_history=True, "
-            "use_known_future=None, covariates=None, future_covariates=None, "
+            "use_known_future=None, mask_future_columns=None, mask_future_roles=None, "
+            "covariates=None, future_covariates=None, "
             "future_to_past_col_map=None, context_length=512, max_covariates=32, **params)`：调用时序预训练基座；"
             "`use_raw_history=True` 触发全阶段因果预热缓存（第 1 步在 GPU 批量预热，第 2..N 步命中内存缓存；"
             "回退仅使用 `try/except Exception`，勿按第 1 步延迟熔断）；"
+            "`mask_future_columns` 支持全局列名列表或按目标字典 `{target_col: [col, ...], '*': [...]}`"
+            "（保持 `raw_history` 密集预热缓存、零 batch-1 退化）；"
             "含 `known_future_columns` 的任务在裁判期默认或设 `use_known_future=True` 自动注入未来协变量，"
             "自定义输入（`use_raw_history=False`）时传 `future_covariates=future`。"
         )
@@ -974,7 +977,8 @@ def _model_tools_section(model_context: Any) -> str:
             "context_length=512, max_covariates=None, return_dict=False, **params)`："
             "**`fit()` 折外（OOF）因果批量推理**。将多个 0-based `origins` 合并为单次 GPU 批处理"
             "（每起点严格仅见 `history[:o+1]`，复用 `forecast_tsfm` 逐起点缓存；`future` 可直传 `fit()` 收到的 "
-            "dict/3D/列表，配合 `mask_future_roles=['action']` 可做控制盲 OOF 校准），"
+            "dict/3D/列表，`mask_future_columns` 支持全局列表或按目标映射 `{target_col: [col, ...]}`，"
+            "配合 `mask_future_roles=['action']` 可做精确反事实/控制盲 OOF 校准），"
             "切勿在 `fit()` 中循环串行调用 `forecast_tsfm`。"
         )
     if training_on:

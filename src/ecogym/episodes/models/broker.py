@@ -5365,8 +5365,9 @@ class ModelBroker:
     @contextlib.contextmanager
     def _session_scope(self, session_id: str | None) -> Iterator[None]:
         prev_sid = getattr(_BROKER_THREAD_STATE, "session_id", None)
-        prev_wait = getattr(_BROKER_THREAD_STATE, "gpu_slot_wait_seconds", None)
-        is_outer = prev_wait is None
+        prev_depth = int(getattr(_BROKER_THREAD_STATE, "session_scope_depth", 0) or 0)
+        is_outer = prev_depth == 0
+        _BROKER_THREAD_STATE.session_scope_depth = prev_depth + 1
         if session_id is not None:
             _BROKER_THREAD_STATE.session_id = str(session_id)
         if is_outer:
@@ -5376,6 +5377,11 @@ class ModelBroker:
         try:
             yield
         finally:
+            if prev_depth <= 0:
+                with contextlib.suppress(AttributeError):
+                    delattr(_BROKER_THREAD_STATE, "session_scope_depth")
+            else:
+                _BROKER_THREAD_STATE.session_scope_depth = prev_depth
             if prev_sid is None:
                 with contextlib.suppress(AttributeError):
                     delattr(_BROKER_THREAD_STATE, "session_id")
@@ -14114,14 +14120,23 @@ class ModelBroker:
             rkind, val, hit = shared
             dev_used = _extract_device_used(call_meta)
             dev_extra: dict[str, Any] = {"device": dev_used, "device_used": dev_used} if dev_used else {}
+            sh_gpu_wait, sh_lock_wait, sh_gpu_comp = _thread_gpu_timing_snapshot()
+            sh_warmup_wait = sh_gpu_wait + sh_lock_wait
+            timing_extra: dict[str, Any] = {
+                "warmup_wait_seconds": round(sh_warmup_wait, 4),
+                "gpu_compute_seconds": round(sh_gpu_comp, 4),
+                **({"gpu_slot_wait_seconds": round(sh_gpu_wait, 4)} if sh_gpu_wait > 0.0 else {}),
+                **({"warmup_lock_wait_seconds": round(sh_lock_wait, 4)} if sh_lock_wait > 0.0 else {}),
+            }
             if rkind == "json":
-                return {"ok": True, "result": val, "error": None, "cache_hit": hit, **dev_extra}
+                return {"ok": True, "result": val, "error": None, "cache_hit": hit, **timing_extra, **dev_extra}
             if rkind == "pred_array":
                 return {
                     "ok": True,
                     "result": _serialize_judge_prediction(val, ipc_path),
                     "error": None,
                     "cache_hit": hit,
+                    **timing_extra,
                     **dev_extra,
                 }
             if rkind == "pred_batch":
@@ -14130,6 +14145,7 @@ class ModelBroker:
                     "result": _serialize_judge_prediction_batch(val, ipc_path),
                     "error": None,
                     "cache_hit": hit,
+                    **timing_extra,
                     **dev_extra,
                 }
             if rkind == "artifact_out":
@@ -14148,6 +14164,7 @@ class ModelBroker:
                         },
                         "error": None,
                         "cache_hit": hit,
+                        **timing_extra,
                         **miss_extra,
                         **dev_extra,
                     }
@@ -14158,6 +14175,7 @@ class ModelBroker:
                     ),
                     "error": None,
                     "cache_hit": hit,
+                    **timing_extra,
                     **miss_extra,
                     **dev_extra,
                 }
@@ -14173,6 +14191,7 @@ class ModelBroker:
                         },
                         "error": None,
                         "cache_hit": hit,
+                        **timing_extra,
                         **dev_extra,
                     }
                 return {
@@ -14183,12 +14202,20 @@ class ModelBroker:
                     },
                     "error": None,
                     "cache_hit": hit,
+                    **timing_extra,
                     **dev_extra,
                 }
             # rkind == "tensors"
             resp_name = f"resp_{uuid.uuid4().hex[:12]}.npz"
             _save_npz_safe(ipc_path / resp_name, val)
-            return {"ok": True, "result": {"result_ipc": resp_name}, "error": None, "cache_hit": True, **dev_extra}
+            return {
+                "ok": True,
+                "result": {"result_ipc": resp_name},
+                "error": None,
+                "cache_hit": True,
+                **timing_extra,
+                **dev_extra,
+            }
         except WarmupCircuitBreakerOpen as exc:
             return {
                 "ok": False,

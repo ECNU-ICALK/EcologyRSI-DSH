@@ -1051,9 +1051,14 @@ class TestV21FrontierOverlapErrCorrSeedingAndBlackBoxWarnings(unittest.TestCase)
         s1, s2 = b1.stage("calibration_uq"), b2.stage("calibration_uq")
         inc_e1 = Evaluation(Genome("inc"), s1, s1.baseline.copy(), np.zeros(len(s1.cells), dtype=int))
         inc_e2 = Evaluation(Genome("inc"), s2, s2.baseline.copy(), np.zeros(len(s2.cells), dtype=int))
-        # Virtually identical error vector (err_corr >= 0.992)
-        c_e1 = Evaluation(Genome("c"), s1, s1.baseline + 1e-4, np.zeros(len(s1.cells), dtype=int))
-        c_e2 = Evaluation(Genome("c"), s2, s2.baseline + 1e-4, np.zeros(len(s2.cells), dtype=int))
+        # High error correlation in the V31 0.992..0.998 soft-warning band (distinct from V46 RC-9 0.999 near-clones)
+        rng_v21 = np.random.default_rng(21)
+        err1_inc = s1.observed - inc_e1.predicted
+        err2_inc = s2.observed - inc_e2.predicted
+        n1 = rng_v21.normal(0.0, float(np.nanstd(err1_inc)) * 0.09, size=s1.baseline.shape)
+        n2 = rng_v21.normal(0.0, float(np.nanstd(err2_inc)) * 0.09, size=s2.baseline.shape)
+        c_e1 = Evaluation(Genome("c"), s1, s1.baseline + n1, np.zeros(len(s1.cells), dtype=int))
+        c_e2 = Evaluation(Genome("c"), s2, s2.baseline + n2, np.zeros(len(s2.cells), dtype=int))
 
         def _reps(s1_v: float, s2_v: float, fd: str) -> dict:
             return {

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -391,6 +392,41 @@ def modules_dir(harness_root: Path) -> Path:
     """Return the canonical ``modules/`` directory under ``harness_root``."""
 
     return Path(harness_root) / "modules"
+
+
+def modules_tree_digest(harness_root: Path | None) -> str | None:
+    """Deterministic SHA-256 digest of regular files under ``harness_root / 'modules'``, or ``None`` if absent/empty."""
+
+    if not isinstance(harness_root, Path):
+        return None
+    mod_dir = harness_root / "modules"
+    if mod_dir.is_symlink() or not mod_dir.is_dir():
+        return None
+    entries: list[tuple[str, Path]] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(mod_dir, topdown=True, followlinks=False):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".") and d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if fname.startswith(".") or fname.endswith(".pyc"):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                entries.append((fpath.relative_to(harness_root).as_posix(), fpath))
+        if not entries:
+            return None
+        sha = hashlib.sha256(b"ecogym.harness-modules/1\n")
+        for rel, fpath in sorted(entries, key=lambda item: item[0]):
+            data = fpath.read_bytes()
+            sha.update(f"{rel}\n{len(data)}\n".encode())
+            sha.update(data)
+        return sha.hexdigest()
+    except OSError:
+        return None
 
 
 def load_module_spec(module_dir: Path) -> ModuleSpec:
@@ -2387,6 +2423,7 @@ __all__ = [
     "module_summary_markdown",
     "modules_dir",
     "modules_metadata_dicts",
+    "modules_tree_digest",
     "scaffold_starter_impl",
     "scan_predictor_module_usage",
     "validate_modules",

@@ -181,7 +181,11 @@ from ..harness import (
     term_problems,
 )
 from ..harness import modules as harness_modules_mod
-from ..harness.modules import load_modules_isolated_from_dir, scan_predictor_module_usage
+from ..harness.modules import (
+    load_modules_isolated_from_dir,
+    modules_tree_digest,
+    scan_predictor_module_usage,
+)
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
 from ..kernel.ledger import Ledger, LedgerConflict, RunWriterLease, writer_lease
@@ -2912,6 +2916,7 @@ def _extract_fast_track_model_telemetry(
 
     py_sec = finite_float(report.get("python_seconds"))
     sec = finite_float(report.get("model_tool_seconds"))
+    ww_sec = finite_float(report.get("warmup_wait_seconds"))
     raw_hits = report.get("model_cache_hits") if "model_cache_hits" in report else report.get("model_tool_cache_hits")
     raw_misses = (
         report.get("model_cache_misses") if "model_cache_misses" in report else report.get("model_tool_cache_misses")
@@ -2936,6 +2941,7 @@ def _extract_fast_track_model_telemetry(
     active = bool(
         model_context_active
         or (sec is not None and sec > 0.0)
+        or (ww_sec is not None and ww_sec > 0.0)
         or (hits is not None and hits > 0)
         or (misses is not None and misses > 0)
         or (err_cnt is not None and err_cnt > 0)
@@ -2951,6 +2957,8 @@ def _extract_fast_track_model_telemetry(
         out["python_seconds"] = round(float(py_sec), 3)
     if sec is not None:
         out["model_tool_seconds"] = round(float(sec), 3)
+    if ww_sec is not None and ww_sec > 0.0:
+        out["warmup_wait_seconds"] = round(float(ww_sec), 3)
     if hits is not None:
         out["model_cache_hits"] = hits
         out["model_tool_cache_hits"] = hits
@@ -2983,7 +2991,12 @@ def _extract_episode_model_tool_seconds(
     p_stats = p_map.get("stats") if isinstance(p_map.get("stats"), Mapping) else {}
     f_stats = f_map.get("stats") if isinstance(f_map.get("stats"), Mapping) else {}
 
-    for key in ("model_tool_seconds", "local_model_tool_seconds", "scored_model_tool_seconds"):
+    for key in (
+        "model_tool_seconds",
+        "local_model_tool_seconds",
+        "scored_model_tool_seconds",
+        "warmup_wait_seconds",
+    ):
         val: float | None = None
         for src in (p_map, p_stats, f_map, f_stats):
             cand = finite_float(src.get(key))
@@ -2995,6 +3008,8 @@ def _extract_episode_model_tool_seconds(
             if sc_cand is not None and sc_cand >= 0.0:
                 val = sc_cand
         if val is not None:
+            if key == "warmup_wait_seconds" and val <= 0.0:
+                continue
             out[key] = round(float(val), 3)
     return out
 
@@ -3006,6 +3021,7 @@ def _aggregate_entries_model_tool_seconds(entries: Sequence[Mapping[str, Any]]) 
         "model_tool_seconds": 0.0,
         "local_model_tool_seconds": 0.0,
         "scored_model_tool_seconds": 0.0,
+        "warmup_wait_seconds": 0.0,
     }
     seen = {k: False for k in totals}
     for entry in entries:
@@ -3022,7 +3038,11 @@ def _aggregate_entries_model_tool_seconds(entries: Sequence[Mapping[str, Any]]) 
             if val is not None and val >= 0.0:
                 totals[key] += float(val)
                 seen[key] = True
-    return {key: round(totals[key], 3) for key in totals if seen[key]}
+    return {
+        key: round(totals[key], 3)
+        for key in totals
+        if seen[key] and (key != "warmup_wait_seconds" or totals[key] > 0.0)
+    }
 
 
 def _is_verified_runtime_speedup(candidate: Mapping[str, Any] | None) -> bool:
@@ -3279,36 +3299,7 @@ def _safe_modules_digest(harness: Any) -> str | None:
     """Deterministic SHA-256 digest of regular files under ``harness.root / 'modules'``, or ``None`` if absent/empty."""
 
     root = getattr(harness, "root", None)
-    if not isinstance(root, Path):
-        return None
-    mod_dir = _harness_modules_dir_of(root)
-    if mod_dir is None:
-        return None
-    entries: list[tuple[str, Path]] = []
-    try:
-        for dirpath, dirnames, filenames in os.walk(mod_dir, topdown=True, followlinks=False):
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if not d.startswith(".") and d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
-            )
-            for fname in sorted(filenames):
-                if fname.startswith(".") or fname.endswith(".pyc"):
-                    continue
-                fpath = Path(dirpath) / fname
-                if fpath.is_symlink() or not fpath.is_file():
-                    continue
-                entries.append((fpath.relative_to(root).as_posix(), fpath))
-        if not entries:
-            return None
-        sha = hashlib.sha256(b"ecogym.harness-modules/1\n")
-        for rel, fpath in sorted(entries, key=lambda item: item[0]):
-            data = fpath.read_bytes()
-            sha.update(f"{rel}\n{len(data)}\n".encode())
-            sha.update(data)
-        return sha.hexdigest()
-    except OSError:
-        return None
+    return modules_tree_digest(root) if isinstance(root, Path) else None
 
 
 def _candidate_has_module_changes(cand: Mapping[str, Any]) -> bool:
@@ -14345,6 +14336,11 @@ class Evolution:
         body["trivial_doc_edit"] = bool(trivial_doc_edit)
         if _candidate_has_module_changes(candidate):
             body["modules_changed"] = True
+        raw_mod_errs = candidate.get("module_load_errors")
+        if isinstance(raw_mod_errs, Sequence) and not isinstance(raw_mod_errs, (str, bytes)):
+            clean_mod_errs = [str(e).strip() for e in raw_mod_errs if str(e).strip()][:5]
+            if clean_mod_errs:
+                body["module_load_errors"] = clean_mod_errs
         if isinstance(candidate.get("runtime_speedup"), Mapping):
             body["runtime_speedup"] = dict(candidate["runtime_speedup"])
         return body, template_only
@@ -14408,6 +14404,10 @@ class Evolution:
         raw_supp = session.get("timeout_retry_suppressed_reason") or outcome.get("timeout_retry_suppressed_reason")
         if isinstance(raw_supp, str) and raw_supp.strip():
             ev_tel["timeout_retry_suppressed_reason"] = raw_supp.strip()
+
+        raw_stderr_tail = session.get("stderr_tail") or outcome.get("stderr_tail")
+        if isinstance(raw_stderr_tail, str) and raw_stderr_tail.strip():
+            ev_tel["stderr_tail"] = raw_stderr_tail.strip()[:1024]
 
         for dev_key in ("device_used", "model_tool_device_used"):
             d_val = _normalize_device_name(outcome.get(dev_key)) or _normalize_device_name(session.get(dev_key))
@@ -18299,7 +18299,12 @@ class Evolution:
                           "score_limits_match": True,
                           "attempt": attempt, "tokens": result["tokens"], "metered_tokens": result["metered_tokens"],
                           "seconds": result["seconds"]})
-            for mt_k in ("model_tool_seconds", "local_model_tool_seconds", "scored_model_tool_seconds"):
+            for mt_k in (
+                "model_tool_seconds",
+                "local_model_tool_seconds",
+                "scored_model_tool_seconds",
+                "warmup_wait_seconds",
+            ):
                 if mt_k not in ep_mt_secs:
                     entry.pop(mt_k, None)
             if ep_dev:

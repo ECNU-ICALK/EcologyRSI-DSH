@@ -528,6 +528,7 @@ def run_local_counterfactual_probes(
     probe_exc_asked = 0
     probe_exc_samples: list[str] = []
     probe_model_tool_seconds = 0.0
+    probe_warmup_wait_seconds = 0.0
 
     base_predicted_by_pos: dict[int, np.ndarray] | None = None
     if (
@@ -598,8 +599,9 @@ def run_local_counterfactual_probes(
                         base_predicted=base_predicted_by_pos,
                         **scen_opt,
                     )
-                nonlocal probe_model_tool_seconds
+                nonlocal probe_model_tool_seconds, probe_warmup_wait_seconds
                 batch_mtool = 0.0
+                batch_ww = 0.0
                 for _run_item in runs:
                     _raw_mt = getattr(_run_item, "model_tool_seconds", None)
                     if (
@@ -609,7 +611,16 @@ def run_local_counterfactual_probes(
                         and float(_raw_mt) > 0.0
                     ):
                         batch_mtool = max(batch_mtool, float(_raw_mt))
+                    _raw_ww = getattr(_run_item, "warmup_wait_seconds", None)
+                    if (
+                        isinstance(_raw_ww, (int, float))
+                        and not isinstance(_raw_ww, bool)
+                        and math.isfinite(float(_raw_ww))
+                        and float(_raw_ww) > 0.0
+                    ):
+                        batch_ww = max(batch_ww, float(_raw_ww))
                 probe_model_tool_seconds += batch_mtool
+                probe_warmup_wait_seconds += batch_ww
                 for (orig_idx, _sc), run in zip(pending, runs, strict=True):
                     nonlocal probe_exc_count, probe_exc_asked
                     if run.status != "ok":
@@ -648,11 +659,10 @@ def run_local_counterfactual_probes(
             "probe_exception_rate": round(float(probe_exc_count) / float(max(1, probe_exc_asked)), 4),
             **({"probe_exception_samples": list(probe_exc_samples)} if probe_exc_samples else {}),
         }
-    mtool_meta: dict[str, Any] = (
-        {"model_tool_seconds": round(probe_model_tool_seconds, 3)}
-        if probe_model_tool_seconds > 0.0
-        else {}
-    )
+    mtool_meta: dict[str, Any] = {
+        **({"model_tool_seconds": round(probe_model_tool_seconds, 3)} if probe_model_tool_seconds > 0.0 else {}),
+        **({"warmup_wait_seconds": round(probe_warmup_wait_seconds, 3)} if probe_warmup_wait_seconds > 0.0 else {}),
+    }
     if run_failures:
         err_tag = ",".join(sorted(set(run_failures)))
         if compact is None:
@@ -4810,6 +4820,7 @@ class EpisodeTools:
         self.last_ratchet_upgrade_outcome: str | None = None
         self._model_tool_devices_used: set[str] = set()
         self.model_tool_seconds: float = 0.0
+        self.warmup_wait_seconds: float = 0.0
         self.last_se_uq_paired: float | None = None
         self.kept_start: dict[str, Any] | None = None
         self._start_pre_failures = 0
@@ -5024,6 +5035,13 @@ class EpisodeTools:
                 with self._lock:
                     self.model_tool_seconds += val
 
+    def _record_warmup_wait_seconds(self, seconds: Any) -> None:
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            val = float(seconds)
+            if math.isfinite(val) and val > 0.0:
+                with self._lock:
+                    self.warmup_wait_seconds += val
+
     def _wall_deadline(
         self,
         *,
@@ -5129,6 +5147,7 @@ class EpisodeTools:
                 report, evaluation = raw
             self._record_report_devices(report)
             self._record_model_tool_seconds(report.get("model_tool_seconds"))
+            self._record_warmup_wait_seconds(report.get("warmup_wait_seconds"))
             if stage == LOCAL_STAGE and report.get("status") == "ok":
                 rf, rfc, _rt = _extract_observed_fit_forecast_seconds(report)
                 if rf > 0.0 or rfc > 0.0:
@@ -5146,7 +5165,7 @@ class EpisodeTools:
                     self._local_cache[(digest, stage)] = (report, evaluation)
             if inline_runs is not None and _healthy(report) and digest:
                 eff_inline_runs = (
-                    [replace(r, model_tool_seconds=0.0) for r in inline_runs]
+                    [replace(r, model_tool_seconds=0.0, warmup_wait_seconds=0.0) for r in inline_runs]
                     if _is_unexecuted_inline_probe_stub_batch(inline_runs, report)
                     else inline_runs
                 )
@@ -5186,6 +5205,7 @@ class EpisodeTools:
                     }
                 if probe_res is not None:
                     self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
+                    self._record_warmup_wait_seconds(probe_res.get("warmup_wait_seconds"))
                     res_n = _probe_summary_sample_size(probe_res, default=req_probe_n)
                     with self._lock:
                         # Always record the just-computed inline result (including status="error") in
@@ -5233,6 +5253,7 @@ class EpisodeTools:
                 report, evaluation = raw_pre[0], raw_pre[1]
             self._record_report_devices(report)
             self._record_model_tool_seconds(report.get("model_tool_seconds"))
+            self._record_warmup_wait_seconds(report.get("warmup_wait_seconds"))
             if not _healthy(report):
                 status = str(report.get("status") or "").strip().lower()
                 was_cancelled = status == "cancelled" or (stop_event is not None and stop_event.is_set())
@@ -5640,6 +5661,7 @@ class EpisodeTools:
             }
         if isinstance(probe_res, Mapping):
             self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
+            self._record_warmup_wait_seconds(probe_res.get("warmup_wait_seconds"))
         if probe_res is not None and not _is_transient_local_probe(probe_res):
             res_n = _probe_summary_sample_size(probe_res, default=req_n)
             with self._lock:
@@ -6041,6 +6063,7 @@ class EpisodeTools:
                 **sanity_opt,
             )
             self._record_model_tool_seconds(getattr(sanity_run, "model_tool_seconds", 0.0))
+            self._record_warmup_wait_seconds(getattr(sanity_run, "warmup_wait_seconds", 0.0))
         except Cancelled:
             raise
         except SandboxUnavailable:

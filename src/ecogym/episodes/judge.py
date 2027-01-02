@@ -369,6 +369,7 @@ def _should_trigger_quadratic_probe(run: Run, *, models_active: bool) -> bool:
         models_active
         and (
             float(run.model_tool_seconds or 0.0) > 0.0
+            or float(getattr(run, "warmup_wait_seconds", 0.0) or 0.0) > 0.0
             or int(run.model_cache_hits or 0) > 0
             or int(run.model_cache_misses or 0) > 0
         )
@@ -382,7 +383,12 @@ def _should_trigger_quadratic_probe(run: Run, *, models_active: bool) -> bool:
             else (
                 float(run.python_seconds)
                 if run.python_seconds is not None
-                else max(0.0, float(run.seconds) - float(run.model_tool_seconds or 0.0))
+                else max(
+                    0.0,
+                    float(run.seconds)
+                    - float(run.model_tool_seconds or 0.0)
+                    - float(getattr(run, "warmup_wait_seconds", 0.0) or 0.0),
+                )
             )
         )
         py_ms_per_origin = (max(0.0, py_sec) / float(n_origins)) * 1000.0
@@ -1155,6 +1161,7 @@ class Run:
     stderr: str
     protocol: str = JUDGE_PROTOCOL
     model_tool_seconds: float = 0.0
+    warmup_wait_seconds: float = 0.0
     python_seconds: float | None = None
     stage_python_seconds: float | None = None
     model_cache_hits: int = 0
@@ -1187,7 +1194,10 @@ class Run:
 
     def __post_init__(self) -> None:
         if self.python_seconds is None:
-            self.python_seconds = max(0.0, float(self.seconds) - float(self.model_tool_seconds))
+            self.python_seconds = max(
+                0.0,
+                float(self.seconds) - float(self.model_tool_seconds) - float(self.warmup_wait_seconds),
+            )
 
 
 class _Program:
@@ -1755,6 +1765,8 @@ class _JudgeSession:
 
         self.status = "ok"
         self.model_tool_seconds = 0.0
+        self.warmup_wait_seconds = 0.0
+        self.rpc_wall_seconds = 0.0
         self.slot_wait_seconds = 0.0
         self.model_cache_hits = 0
         self.model_cache_misses = 0
@@ -1880,7 +1892,7 @@ class _JudgeSession:
         if self.status == "cancelled":
             raise Cancelled("judging was cancelled")
         total_seconds = max(0.0, (time.monotonic() - self.started) - self.slot_wait_seconds)
-        python_seconds = max(0.0, total_seconds - self.model_tool_seconds)
+        python_seconds = max(0.0, total_seconds - self.rpc_wall_seconds)
         return total_seconds, python_seconds, _tail(self.stderr)
 
 
@@ -2115,7 +2127,22 @@ def _await_predictor_reply(
             tc_end = finished_at if call_done is None else call_done
             tc_elapsed = max(0.0, tc_end - tc_started)
             slot_wait = max(0.0, finished_at - tc_end)
-            session.model_tool_seconds += tc_elapsed
+            rpc_wait_s = 0.0
+            if isinstance(response, dict):
+                raw_ww = response.get("warmup_wait_seconds")
+                if (
+                    isinstance(raw_ww, (int, float))
+                    and not isinstance(raw_ww, bool)
+                    and math.isfinite(float(raw_ww))
+                    and float(raw_ww) > 0.0
+                ):
+                    rpc_wait_s = min(tc_elapsed, float(raw_ww))
+            active_tool_elapsed = max(0.0, tc_elapsed - rpc_wait_s)
+            session.rpc_wall_seconds = float(getattr(session, "rpc_wall_seconds", 0.0) or 0.0) + tc_elapsed
+            session.model_tool_seconds = (
+                float(getattr(session, "model_tool_seconds", 0.0) or 0.0) + active_tool_elapsed
+            )
+            session.warmup_wait_seconds = float(getattr(session, "warmup_wait_seconds", 0.0) or 0.0) + rpc_wait_s
             session.slot_wait_seconds = float(getattr(session, "slot_wait_seconds", 0.0)) + slot_wait
             granted_base = min(tc_elapsed, max(0.0, session.max_tool_extension - session.tool_extension_used))
             session.tool_extension_used += granted_base
@@ -2539,7 +2566,7 @@ def _probe_quadratic_scaling_in_slot(
             phase_ms: list[float] = []
             for pos in range(len(stage_rows)):
                 session.stop_if_cancelled()
-                tool_before = session.model_tool_seconds
+                tool_before = session.rpc_wall_seconds
                 slot_wait_before = session.slot_wait_seconds
                 step_t0 = time.monotonic()
                 if not session.program.send(_build_step_msg(pos)):
@@ -2549,7 +2576,7 @@ def _probe_quadratic_scaling_in_slot(
                 step_py_ms = max(
                     0.0,
                     (time.monotonic() - step_t0)
-                    - (session.model_tool_seconds - tool_before)
+                    - (session.rpc_wall_seconds - tool_before)
                     - (session.slot_wait_seconds - slot_wait_before),
                 ) * 1000.0
                 if rep is None:
@@ -2622,7 +2649,7 @@ def _probe_quadratic_scaling_in_slot(
                 out_ms: list[float] = []
                 for idx in range(lo, min(len(s_rows), lo + count)):
                     session.stop_if_cancelled()
-                    tool_before = session.model_tool_seconds
+                    tool_before = session.rpc_wall_seconds
                     slot_wait_before = session.slot_wait_seconds
                     step_t0 = time.monotonic()
                     if not session.program.send(_step_msg_at(idx)):
@@ -2632,7 +2659,7 @@ def _probe_quadratic_scaling_in_slot(
                     step_py_ms = max(
                         0.0,
                         (time.monotonic() - step_t0)
-                        - (session.model_tool_seconds - tool_before)
+                        - (session.rpc_wall_seconds - tool_before)
                         - (session.slot_wait_seconds - slot_wait_before),
                     ) * 1000.0
                     if rep is None:
@@ -2703,7 +2730,7 @@ def _probe_quadratic_scaling_in_slot(
         fit_error: str | None = None
         probe_mode = "forecast"
         try:
-            fit_tool_before = session.model_tool_seconds
+            fit_tool_before = session.rpc_wall_seconds
             fit_slot_before = session.slot_wait_seconds
             session.program.send(session.build_start_msg(keep_fit_snapshot=True))
             reply = session.await_reply(probe_limits.fit_seconds, None)
@@ -2723,7 +2750,7 @@ def _probe_quadratic_scaling_in_slot(
                 long_status = fit_status
             else:
                 fit_seconds = float(reply.get("seconds", 0.0))
-                fit_tool_s = max(0.0, session.model_tool_seconds - fit_tool_before)
+                fit_tool_s = max(0.0, session.rpc_wall_seconds - fit_tool_before)
                 fit_slot_s = max(0.0, session.slot_wait_seconds - fit_slot_before)
                 fit_python_seconds = max(0.0, fit_seconds - fit_tool_s - fit_slot_s)
                 has_step = bool(reply.get("has_step"))
@@ -3449,6 +3476,7 @@ def _run_in(
     main_python_seconds: float | None = None
     main_stage_python_seconds: float | None = None
     main_model_tool_seconds: float | None = None
+    main_warmup_wait_seconds: float | None = None
     main_model_cache_hits: int | None = None
     main_model_cache_misses: int | None = None
     main_model_tool_error_count: int | None = None
@@ -3466,6 +3494,7 @@ def _run_in(
     probe_total_seconds: float | None = None
     probe_python_seconds: float | None = None
     probe_model_tool_seconds: float | None = None
+    probe_warmup_wait_seconds: float | None = None
     probe_model_cache_hits: int | None = None
     probe_model_cache_misses: int | None = None
     probe_model_tool_error_count: int | None = None
@@ -3503,7 +3532,7 @@ def _run_in(
             )
             has_stage_future = bool(stream.future_columns and stream.stage_future is not None)
             stage_t0 = time.monotonic()
-            stage_tool_before = session.model_tool_seconds
+            stage_rpc_before = session.rpc_wall_seconds
             stage_slot_wait_before = session.slot_wait_seconds
             for position, row in enumerate(rows):
                 session.stop_if_cancelled()
@@ -3513,7 +3542,7 @@ def _run_in(
                 if has_stage_future:
                     assert stream.stage_future is not None
                     step_msg["future"] = _rows(stream.stage_future[position])
-                tool_before = session.model_tool_seconds
+                rpc_before = session.rpc_wall_seconds
                 slot_wait_before = session.slot_wait_seconds
                 step_t0 = time.monotonic()
                 if not session.program.send(step_msg):
@@ -3523,7 +3552,7 @@ def _run_in(
                 step_py_ms = max(
                     0.0,
                     (time.monotonic() - step_t0)
-                    - (session.model_tool_seconds - tool_before)
+                    - (session.rpc_wall_seconds - rpc_before)
                     - (session.slot_wait_seconds - slot_wait_before),
                 ) * 1000.0
                 if reply is None:
@@ -3555,11 +3584,12 @@ def _run_in(
                 0.0, (time.monotonic() - session.started) - snapshot_seconds - session.slot_wait_seconds
             )
             main_model_tool_seconds = session.model_tool_seconds
-            main_python_seconds = max(0.0, main_total_seconds - main_model_tool_seconds)
+            main_warmup_wait_seconds = session.warmup_wait_seconds
+            main_python_seconds = max(0.0, main_total_seconds - session.rpc_wall_seconds)
             main_stage_python_seconds = max(
                 0.0,
                 (time.monotonic() - stage_t0)
-                - (session.model_tool_seconds - stage_tool_before)
+                - (session.rpc_wall_seconds - stage_rpc_before)
                 - (session.slot_wait_seconds - stage_slot_wait_before),
             )
             main_model_cache_hits = session.model_cache_hits
@@ -3623,6 +3653,8 @@ def _run_in(
                             session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
                         probe_t0 = time.monotonic()
                         probe_tool_before = session.model_tool_seconds
+                        probe_wait_before = session.warmup_wait_seconds
+                        probe_rpc_before = session.rpc_wall_seconds
                         probe_slot_wait_before = session.slot_wait_seconds
                         probe_hits_before = session.model_cache_hits
                         probe_misses_before = session.model_cache_misses
@@ -3656,7 +3688,10 @@ def _run_in(
                             0.0, (time.monotonic() - probe_t0) - (session.slot_wait_seconds - probe_slot_wait_before)
                         )
                         probe_model_tool_seconds = max(0.0, session.model_tool_seconds - probe_tool_before)
-                        probe_python_seconds = max(0.0, probe_total_seconds - probe_model_tool_seconds)
+                        probe_warmup_wait_seconds = max(0.0, session.warmup_wait_seconds - probe_wait_before)
+                        probe_python_seconds = max(
+                            0.0, probe_total_seconds - max(0.0, session.rpc_wall_seconds - probe_rpc_before)
+                        )
                         probe_model_cache_hits = max(0, session.model_cache_hits - probe_hits_before)
                         probe_model_cache_misses = max(0, session.model_cache_misses - probe_misses_before)
                         probe_model_tool_error_count = max(0, session.model_tool_error_count - probe_err_count_before)
@@ -3727,6 +3762,9 @@ def _run_in(
     model_tool_seconds = (
         main_model_tool_seconds if main_model_tool_seconds is not None else session.model_tool_seconds
     )
+    warmup_wait_seconds = (
+        main_warmup_wait_seconds if main_warmup_wait_seconds is not None else session.warmup_wait_seconds
+    )
     python_seconds = main_python_seconds if main_python_seconds is not None else session_python_seconds
     model_cache_hits = (
         main_model_cache_hits if main_model_cache_hits is not None else session.model_cache_hits
@@ -3779,6 +3817,7 @@ def _run_in(
                     stderr_tail,
                     protocol=session.protocol,
                     model_tool_seconds=model_tool_seconds,
+                    warmup_wait_seconds=warmup_wait_seconds,
                     python_seconds=python_seconds,
                     model_cache_hits=model_cache_hits,
                     model_cache_misses=model_cache_misses,
@@ -3794,6 +3833,7 @@ def _run_in(
         else:
             p_total = probe_total_seconds if probe_total_seconds is not None else total_seconds
             p_tool = probe_model_tool_seconds if probe_model_tool_seconds is not None else model_tool_seconds
+            p_wait = probe_warmup_wait_seconds if probe_warmup_wait_seconds is not None else warmup_wait_seconds
             p_py = probe_python_seconds if probe_python_seconds is not None else python_seconds
             p_hits = probe_model_cache_hits if probe_model_cache_hits is not None else model_cache_hits
             p_misses = probe_model_cache_misses if probe_model_cache_misses is not None else model_cache_misses
@@ -3828,6 +3868,7 @@ def _run_in(
                     stderr_tail,
                     protocol=session.protocol,
                     model_tool_seconds=p_tool,
+                    warmup_wait_seconds=p_wait,
                     python_seconds=p_py,
                     model_cache_hits=p_hits,
                     model_cache_misses=p_misses,
@@ -3871,6 +3912,7 @@ def _run_in(
         stderr_tail,
         protocol=session.protocol,
         model_tool_seconds=model_tool_seconds,
+        warmup_wait_seconds=warmup_wait_seconds,
         python_seconds=python_seconds,
         stage_python_seconds=main_stage_python_seconds,
         model_cache_hits=model_cache_hits,
@@ -4092,6 +4134,7 @@ def _run_scenarios_in(
             stderr_tail,
             protocol=session.protocol,
             model_tool_seconds=session.model_tool_seconds,
+            warmup_wait_seconds=session.warmup_wait_seconds,
             python_seconds=python_seconds,
             model_cache_hits=session.model_cache_hits,
             model_cache_misses=session.model_cache_misses,
@@ -4183,10 +4226,18 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
     resolved_protocol = protocol if protocol is not None else (run.protocol if run is not None else JUDGE_PROTOCOL)
     total_seconds = round(run.seconds, 3) if run is not None else 0.0
     tool_seconds = round(run.model_tool_seconds, 3) if run is not None else 0.0
+    warmup_wait_seconds = (
+        round(float(getattr(run, "warmup_wait_seconds", 0.0) or 0.0), 3) if run is not None else 0.0
+    )
     py_seconds = round(
         run.python_seconds
         if (run is not None and run.python_seconds is not None)
-        else max(0.0, (run.seconds - run.model_tool_seconds) if run is not None else 0.0),
+        else max(
+            0.0,
+            (run.seconds - run.model_tool_seconds - float(getattr(run, "warmup_wait_seconds", 0.0) or 0.0))
+            if run is not None
+            else 0.0,
+        ),
         3,
     )
     run_devs = sorted({
@@ -4228,6 +4279,7 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         "seconds": total_seconds,
         "python_seconds": py_seconds,
         "model_tool_seconds": tool_seconds,
+        **({"warmup_wait_seconds": warmup_wait_seconds} if warmup_wait_seconds > 0.0 else {}),
         "model_cache_hits": int(run.model_cache_hits) if run is not None else 0,
         "model_cache_misses": int(run.model_cache_misses) if run is not None else 0,
         "model_tool_error_count": int(run.model_tool_error_count) if run is not None else 0,

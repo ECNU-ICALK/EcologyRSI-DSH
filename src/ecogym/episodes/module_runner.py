@@ -437,13 +437,56 @@ def _install_mode_b_stub():
             return arr.reshape(-1, arr.shape[-1]), cols
         return arr, cols
 
+    def _iter_mask_col_names(raw):
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            s = raw.strip()
+            return [s] if s else []
+        if isinstance(raw, (list, tuple, set)):
+            return [str(c).strip() for c in raw if str(c).strip()]
+        return []
+
+    def _merge_mask_specs(*sources):
+        global_cols = []
+        per_target = {}
+        for src in sources:
+            if src is None:
+                continue
+            if isinstance(src, dict):
+                for tk, cols in src.items():
+                    tk_s = str(tk).strip()
+                    if not tk_s:
+                        continue
+                    c_list = _iter_mask_col_names(cols)
+                    if tk_s == "*":
+                        global_cols.extend(c_list)
+                    else:
+                        per_target.setdefault(tk_s, []).extend(c_list)
+            else:
+                global_cols.extend(_iter_mask_col_names(src))
+        if per_target:
+            merged = {tk: sorted(set(v)) for tk, v in per_target.items()}
+            if global_cols:
+                merged["*"] = sorted(set(global_cols))
+            return merged
+        return sorted(set(global_cols)) if global_cols else None
+
     def _resolve_mask_indices(spec, fut_cols, mask_future_columns=None, mask_future_roles=None):
         _record_keys(mask_future_columns)
         masked = set()
+        per_target_masked = {}
         f_idx = {c: i for i, c in enumerate(fut_cols)}
-        if mask_future_columns:
-            for col in mask_future_columns:
-                sc = str(col)
+        if isinstance(mask_future_columns, dict):
+            for tk, cols in mask_future_columns.items():
+                tk_s = str(tk).strip()
+                idx_set = {f_idx[sc] for sc in _iter_mask_col_names(cols) if sc in f_idx}
+                if tk_s == "*":
+                    masked.update(idx_set)
+                elif tk_s:
+                    per_target_masked.setdefault(tk_s, set()).update(idx_set)
+        elif mask_future_columns:
+            for sc in _iter_mask_col_names(mask_future_columns):
                 if sc in f_idx:
                     masked.add(f_idx[sc])
         if mask_future_roles and isinstance(spec, dict):
@@ -454,7 +497,7 @@ def _install_mode_b_stub():
                     fr = str(fspec.get("role") or "").strip().lower()
                     if fn in f_idx and fr in role_set:
                         masked.add(f_idx[fn])
-        return masked
+        return masked, per_target_masked
 
     def _positional_forecast(
         hist_mat,
@@ -474,14 +517,14 @@ def _install_mode_b_stub():
         horizons = [int(h) for h in (spec.get("horizons") or (1,))] if isinstance(spec, dict) else [1]
         h_idx = {c: i for i, c in enumerate(hist_cols)}
         f_idx = {c: i for i, c in enumerate(fut_cols)}
-        global_masked = _resolve_mask_indices(
+        global_masked, per_target_fut_masked = _resolve_mask_indices(
             spec, fut_cols, mask_future_columns=mask_future_columns, mask_future_roles=mask_future_roles
         )
         ctrl_mask_map = {}
         if isinstance(control_mask, dict):
             for tk, cols in control_mask.items():
                 ctrl_mask_map[str(tk)] = {
-                    f_idx[str(c)] for c in (cols or ()) if str(c) in f_idx
+                    f_idx[str(c)] for c in _iter_mask_col_names(cols) if str(c) in f_idx
                 }
         wildcard_ctrl = ctrl_mask_map.get("*", set())
 
@@ -499,7 +542,12 @@ def _install_mode_b_stub():
             y_last = float(fin[-1]) if fin.size else 0.0
             y_mean = float(np.mean(fin[-min(len(fin), 12):])) if fin.size else y_last
             y_prev = float(fin[-2]) if fin.size >= 2 else y_last
-            t_masked = global_masked | wildcard_ctrl | ctrl_mask_map.get(tname, set())
+            t_masked = (
+                global_masked
+                | per_target_fut_masked.get(tname, set())
+                | wildcard_ctrl
+                | ctrl_mask_map.get(tname, set())
+            )
             preds_t = []
             for hi, _h in enumerate(horizons):
                 val = 0.72 * y_last + 0.28 * y_mean + 0.05 * (y_last - y_prev) / float(hi + 1)
@@ -542,11 +590,11 @@ def _install_mode_b_stub():
         eff_fut = future if future is not None else future_covariates
         hist_mat, hist_cols = _extract_hist(history, spec=spec)
         fut_mat, fut_cols = _extract_fut(eff_fut)
-        m_cols = list(mask_future_columns or ())
-        for alt_k in ("masked_future_columns", "mask_future_columns"):
-            alt_v = params.get(alt_k)
-            if isinstance(alt_v, (list, tuple)):
-                m_cols.extend(alt_v)
+        m_cols = _merge_mask_specs(
+            mask_future_columns,
+            params.get("masked_future_columns"),
+            params.get("mask_future_columns"),
+        )
         m_roles = mask_future_roles if mask_future_roles is not None else params.get("mask_future_roles")
         return _positional_forecast(
             hist_mat,
@@ -554,7 +602,7 @@ def _install_mode_b_stub():
             fut_mat,
             fut_cols,
             spec,
-            mask_future_columns=m_cols or None,
+            mask_future_columns=m_cols,
             mask_future_roles=m_roles,
             use_known_future=use_known_future,
         )
@@ -595,11 +643,11 @@ def _install_mode_b_stub():
             raise IndexError(
                 f"origin indices out of bounds for history length {n_rows}: min={min_o}, max={max_o}"
             )
-        m_cols = list(mask_future_columns or ())
-        for alt_k in ("masked_future_columns", "mask_future_columns"):
-            alt_v = params.get(alt_k)
-            if isinstance(alt_v, (list, tuple)):
-                m_cols.extend(alt_v)
+        m_cols = _merge_mask_specs(
+            mask_future_columns,
+            params.get("masked_future_columns"),
+            params.get("mask_future_columns"),
+        )
         m_roles = mask_future_roles if mask_future_roles is not None else params.get("mask_future_roles")
         req_fcols = [str(c) for c in (spec.get("known_future_columns") or ())] if isinstance(spec, dict) else []
         eff_fut = future_covariates if future_covariates is not None else future
@@ -668,7 +716,7 @@ def _install_mode_b_stub():
                     f_mat_i,
                     f_cols_i,
                     spec,
-                    mask_future_columns=m_cols or None,
+                    mask_future_columns=m_cols,
                     mask_future_roles=m_roles,
                     use_known_future=use_known_future,
                 )

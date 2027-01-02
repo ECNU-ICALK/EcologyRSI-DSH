@@ -205,6 +205,7 @@ from ..harness.modules import (
     is_scaffold_boilerplate_impl,
     load_modules_isolated_from_dir,
     materialize_modules_package_isolated,
+    modules_tree_digest,
     scaffold_starter_impl,
     scan_predictor_module_usage,
     validate_modules,
@@ -1239,6 +1240,15 @@ def _render_mode_b_contract_and_blueprint_section(
         "",
         "> 负向结果与证伪记录严格限定在 `(trainer, feature_schema_version, action_policy_enforced)` 内，"
         "单次误配或旧契约失败绝不永久封禁 Mode B GPU 建模。",
+        *(
+            [
+                "> 提示：调用 `forecast_tsfm` / `forecast_tsfm_batch` 或 `probe_pretrained_model` 时，"
+                "`mask_future_columns` 支持全局列名列表或按目标字典 `{target_col: [col, ...], '*': [...]}`"
+                "（保留 `raw_history` 密集预热缓存、零 batch-1 退化），可用于精确每目标控制屏蔽与反事实对齐。"
+            ]
+            if mode_b
+            else []
+        ),
         "",
         "### 1. 当前契约制品（Current Contract · 含 `action_policy` / L2 校准融合曲线）",
         "",
@@ -10321,6 +10331,7 @@ def _aggregate_smoke_model_telemetry(reports: Mapping[str, Any]) -> dict[str, An
         for r in valid_reports
         for k in (
             "model_tool_seconds",
+            "warmup_wait_seconds",
             "model_cache_hits",
             "model_cache_misses",
             "model_tool_error_count",
@@ -10329,10 +10340,12 @@ def _aggregate_smoke_model_telemetry(reports: Mapping[str, Any]) -> dict[str, An
         )
     ):
         return {}
+    tot_ww = round(sum(finite_float(r.get("warmup_wait_seconds")) or 0.0 for r in valid_reports), 3)
     out: dict[str, Any] = {
         "model_tool_seconds": round(
             sum(finite_float(r.get("model_tool_seconds")) or 0.0 for r in valid_reports), 3
         ),
+        **({"warmup_wait_seconds": tot_ww} if tot_ww > 0.0 else {}),
         "model_cache_hits": sum(int(r.get("model_cache_hits") or 0) for r in valid_reports),
         "model_cache_misses": sum(int(r.get("model_cache_misses") or 0) for r in valid_reports),
     }
@@ -12977,7 +12990,13 @@ class EvolverTools:
                             "required": ["model_id"],
                             "properties": {
                                 "model_id": {"type": "string", "description": "已启用或已动态获取的开源预训练模型 ID"},
-                                "params": {"type": "object", "description": "可选模型推理参数字典"},
+                                "params": {
+                                    "type": "object",
+                                    "description": (
+                                        "可选模型推理参数字典（如 mask_future_columns 支持全局列表或按目标字典 "
+                                        "{target_col: [col, ...], '*': [...]}，以及 mask_future_roles）"
+                                    ),
+                                },
                                 "scope": {
                                     "type": "string",
                                     "enum": ["fast", "full"],
@@ -16889,6 +16908,8 @@ class EvolverTools:
             if (staging / "template").is_dir()
             else None
         )
+        cand_modules_digest = modules_tree_digest(staging)
+        check_mod_load_errs: list[str] = []
         cand_tpl_families = (
             self._extract_families(
                 staging / "template",
@@ -17094,6 +17115,19 @@ class EvolverTools:
                 warnings.append(
                     f"⚠ 模型工具 RPC 错误警告：本地检验期间共有 {mt_err_count} 次 `ecogym_models` 调用失败"
                     f"（若模板用 try/except 静默回退，GPU/制品桥接可能完全未生效）；代表错误：{err_preview}"
+                )
+            for t_rep_m in reports.values():
+                if not isinstance(t_rep_m, Mapping):
+                    continue
+                for m_err_c in t_rep_m.get("module_load_errors") or ():
+                    m_err_s = str(m_err_c).strip()
+                    if m_err_s and m_err_s not in check_mod_load_errs:
+                        check_mod_load_errs.append(m_err_s)
+            if check_mod_load_errs:
+                check_mod_load_errs = check_mod_load_errs[:5]
+                smoke["module_load_errors"] = list(check_mod_load_errs)
+                warnings.append(
+                    "⚠ 模块加载失败（module_load_errors）：" + "；".join(check_mod_load_errs[:3])
                 )
             smoke["template_digest"] = cand_tpl_digest[:16]
             smoke["cache_hit"] = bool(cache_hit_check)
@@ -18420,7 +18454,6 @@ class EvolverTools:
                     )
                     if stale_seed_msg is not None:
                         problems.append(stale_seed_msg)
-                        blocked_sig = True
                 if (
                     not blocked_sig
                     and self.stagnant_rounds >= 1
@@ -18568,6 +18601,8 @@ class EvolverTools:
                       if modules_changed
                       else {}
                   ),
+                  **({"modules_digest": cand_modules_digest} if cand_modules_digest else {}),
+                  **({"module_load_errors": list(check_mod_load_errs)} if check_mod_load_errs else {}),
                   **({"runtime_speedup": dict(runtime_speedup_meta)} if runtime_speedup_meta is not None else {}),
                   **({"pareto_modularize": dict(pareto_modularize_meta)} if pareto_modularize_meta is not None else {}),
                   **({"trivial_doc_edit": True} if trivial_doc_edit else {}),
@@ -36267,9 +36302,10 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         if pretrained_on:
             api_lines.append(
                 "  - `forecast_tsfm(model_id, history, spec, *, use_raw_history=True, use_known_future=None, "
-                "context_length=512, max_covariates=32)`（首步预热、后续 `<1ms`）；"
-                "`forecast_tsfm_batch(model_id, history, spec, origins, *, future=None, mask_future_roles=None)`"
-                "（`fit()` 折外 OOF 单次 GPU 批推，禁循环单调）；"
+                "mask_future_columns=None, context_length=512, max_covariates=32)`"
+                "（首步预热、后续 `<1ms`；`mask_future_columns` 支列表或 `{target:[col]}`）；"
+                "`forecast_tsfm_batch(..., origins, *, future=None, mask_future_roles=None)`"
+                "（`fit()` 折外 GPU 批推，禁循环单调）；"
             )
         if pretrained_on or training_on:
             api_lines.append(
@@ -38383,6 +38419,41 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 ev_agent_model_ctx.release_http_session()
         tools.close()
 
+    def _attach_evolver_tool_telemetry(sess_obj: Any) -> None:
+        if sess_obj is None:
+            return
+        raw_mt = (
+            tools.model_telemetry_summary() if callable(getattr(tools, "model_telemetry_summary", None)) else {}
+        )
+        m_tel: dict[str, Any] = dict(raw_mt) if isinstance(raw_mt, Mapping) else {}
+        t_secs = finite_float(m_tel.get("model_tool_seconds")) or 0.0
+        g_secs = finite_float(m_tel.get("gpu_tool_seconds")) or 0.0
+        g_ext = finite_float(m_tel.get("gpu_tool_extended_seconds")) or 0.0
+        sc_secs = (
+            finite_float(tools.screen_seconds_total())
+            if callable(getattr(tools, "screen_seconds_total", None))
+            else 0.0
+        ) or 0.0
+        t_dev = str(m_tel.get("device_used") or "").strip() or None
+        t_devs = list(m_tel.get("devices_used") or []) if isinstance(m_tel.get("devices_used"), list) else []
+        act_obj = getattr(sess_obj, "activity", None)
+        if not isinstance(act_obj, dict):
+            return
+        if sc_secs > 0.0:
+            act_obj["screen_seconds"] = round(float(sc_secs), 2)
+        if bool(mode_b or t_secs > 0.0 or t_dev):
+            act_obj["model_tool_seconds"] = t_secs
+            if g_secs > 0.0:
+                act_obj["gpu_tool_seconds"] = g_secs
+            if g_ext > 0.0:
+                act_obj["gpu_tool_extended_seconds"] = g_ext
+            if t_dev:
+                act_obj["device_used"] = t_dev
+                act_obj["model_tool_device_used"] = t_dev
+            if t_devs:
+                act_obj["devices_used"] = t_devs
+                act_obj["model_tool_devices_used"] = t_devs
+
     session = None
     try:
         if discovery is not None:
@@ -38420,10 +38491,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 session.status = "interrupted"
                 include_discovery(session, discovery_session)
                 error.session = session
+        _attach_evolver_tool_telemetry(error.session if error.session is not None else session)
         raise
     except AgentCrashed as error:  # the loop reviews once more, then stops the run (``_run_evolver_session``)
         if discovery_session is not None:
             include_discovery(error.session, discovery_session)
+        _attach_evolver_tool_telemetry(error.session)
         raise
     finally:
         ev_http_cancel.set()
@@ -38437,6 +38510,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     if discovery_session is not None:
         include_discovery(session, discovery_session)
     session_dict = session.to_dict()
+    session_dict["budget_seconds"] = round(float(base_budget), 1)
     if selected_widest and int(session_dict.get("continuations") or 0) > 0:
         act_dict_fu = dict(session_dict.get("activity") or {})
         act_dict_fu["follow_up_widest"] = list(selected_widest)
@@ -38496,6 +38570,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         "candidates": candidates,
         "cold_start_draft": best_draft_out,
         "drafts": drafts_out,
+        "budget_seconds": round(float(base_budget), 1),
         **({"screen_seconds": round(float(screen_secs), 2)} if screen_secs > 0.0 else {}),
         **(
             {

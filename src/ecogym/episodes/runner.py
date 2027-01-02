@@ -456,10 +456,14 @@ def _episode_model_tool_telemetry(
 
     local_s = _extract_model_tool_seconds(tools)
     scored_s = _extract_model_tool_seconds(report)
+    local_ww = _extract_model_tool_seconds(tools, key="warmup_wait_seconds")
+    scored_ww = _extract_model_tool_seconds(report, key="warmup_wait_seconds")
+    total_ww = round(local_ww + scored_ww, 3)
     return {
         "model_tool_seconds": round(local_s + scored_s, 3),
         "local_model_tool_seconds": local_s,
         "scored_model_tool_seconds": scored_s,
+        **({"warmup_wait_seconds": total_ww} if total_ww > 0.0 else {}),
     }
 
 
@@ -2549,6 +2553,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 for extra_key in (
                     "python_seconds",
                     "model_tool_seconds",
+                    "warmup_wait_seconds",
                     "model_cache_hits",
                     "model_cache_misses",
                     "model_tool_error_count",
