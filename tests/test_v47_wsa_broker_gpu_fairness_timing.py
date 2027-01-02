@@ -1301,6 +1301,111 @@ class TestV47RC11MaskedTsfmBatchingZeroLeakage(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(fc_fb)))
         self.assertEqual(pipe_fb.calls[-1]["n_items"], 12)
 
+    def test_chronos_fp16_multivar_rejection_preserves_fp16_and_tirex2_fallback_restores_guard_state(self) -> None:
+        """[V47-P2-2] Univariate-only Chronos rejecting 2D target under FP16 never forces FP32 reload;
+        multivar fallback restores guard_updated state cleanly on both Chronos and TiRex-2."""
+
+        spec = _make_three_target_spec()
+        windows, base_fut, f2p = _make_three_target_arrays(n_items=4, seq_len=20)
+        params = {
+            "batch_size": 32,
+            "history_columns": ["y0", "y1", "y2", "u_a", "u_b", "u_c", "env_x"],
+            "future_columns": ["u_a", "u_b", "u_c", "env_x"],
+            "masked_future_columns": ["u_c"],
+        }
+
+        class _ValueErrorOn2DChronosPipe(_StrictUnivarOnlyChronosPipe):
+            def predict_quantiles(self, inputs: list[dict[str, Any]], *, prediction_length: int, **kw: Any):
+                for item in inputs:
+                    if np.asarray(item["target"]).ndim >= 2:
+                        raise ValueError("univariate pipeline rejects 2D multivariate target")
+                return super().predict_quantiles(inputs, prediction_length=prediction_length, **kw)
+
+        repo_id = "amazon/chronos-3-small"
+        cache_key = f"chronos::{repo_id}::cuda"
+        pipe_fp16 = _ValueErrorOn2DChronosPipe()
+        load_calls = [0]
+
+        def _fake_load(_repo: str, _dev: str):
+            load_calls[0] += 1
+            return pipe_fp16
+
+        with (
+            mock.patch.dict(wm_mod._MODEL_DTYPE_USED, {cache_key: "float16"}, clear=False),
+            mock.patch.object(wm_mod, "_load_chronos", side_effect=_fake_load),
+        ):
+            wm_mod._CHRONOS_FORCE_FP32_KEYS.discard(cache_key)
+            try:
+                fc_c, g_c = wm_mod._run_tsfm_batch(
+                    "chronos3_cov",
+                    windows,
+                    spec,
+                    device="cuda",
+                    params=params,
+                    future_covariates=base_fut,
+                    future_to_past_col_map=f2p,
+                )
+                self.assertNotIn(cache_key, wm_mod._CHRONOS_FORCE_FP32_KEYS)
+            finally:
+                wm_mod._CHRONOS_FORCE_FP32_KEYS.discard(cache_key)
+
+        self.assertEqual(load_calls[0], 1, "Must NOT evict/reload FP32 when 2D multivar raises ValueError")
+        self.assertFalse(g_c.get("fp16_fallback_fp32", False))
+        self.assertEqual(g_c.get("dtype_used"), "float16")
+        self.assertEqual(g_c.get("chronos_mode"), "batched_univar")
+        self.assertGreaterEqual(int(g_c.get("batch_size_used") or 0), 2)
+        self.assertEqual(g_c.get("cross_batch_max_diff"), 0.0)
+        self.assertTrue(np.all(np.isfinite(fc_c)))
+
+        # TiRex-2: partial multivar failure after a first sig-group updated guard_updated_tx must restore
+        # guard_updated_tx so univariate fallback sets fresh batch_size_used / cross_batch_max_diff!
+        fake_torch = types.SimpleNamespace(from_numpy=lambda a: _FakeTensor(a))
+
+        class _PartialFailMultivarTiRex(_CountingTiRexModel):
+            def forecast(self, items: list[Any], *, prediction_length: int, output_type: str = "numpy"):
+                first_tgt = (
+                    items[0].target.numpy() if hasattr(items[0].target, "numpy") else np.asarray(items[0].target)
+                )
+                if first_tgt.ndim == 2 and first_tgt.shape[0] >= 2:
+                    fcov = getattr(items[0], "future_covariates", None)
+                    fcov_arr = (
+                        fcov.numpy() if hasattr(fcov, "numpy") else (np.asarray(fcov) if fcov is not None else None)
+                    )
+                    n_fut = int(fcov_arr.shape[0]) if fcov_arr is not None else 0
+                    # Second sig-group (fewer future covariates) raises RuntimeError -> falls back to clean univariate!
+                    if n_fut < 3:
+                        raise RuntimeError("multivar second sig group unsupported")
+                    out = super().forecast(items, prediction_length=prediction_length, output_type=output_type)
+                    # Perturb batched call on first sig-group so multivar sets safe_bs=1 & guard_updated_tx=True!
+                    if len(items) > 1:
+                        out = [np.asarray(arr) + 5.0 for arr in out]
+                    return out
+                return super().forecast(items, prediction_length=prediction_length, output_type=output_type)
+
+        # Distinct future_covariates channel counts force 2 sig_groups in TiRex-2 multivar loop
+        tx_windows = windows.copy()
+        tx_windows[2:, :, 6] = np.nan
+        tx_fut = base_fut.copy()
+        tx_fut[2:, :, 3] = np.nan
+        tx_model = _PartialFailMultivarTiRex()
+        with (
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch.object(wm_mod, "_load_tirex2", return_value=(tx_model, _FakeTiRexTS)),
+        ):
+            fc_tx, g_tx = wm_mod._run_tsfm_batch(
+                "tirex2",
+                tx_windows,
+                spec,
+                device="cpu",
+                params=params,
+                future_covariates=tx_fut,
+                future_to_past_col_map=f2p,
+            )
+        self.assertIn("tirex2_joint_fallback_reason", g_tx)
+        self.assertEqual(g_tx.get("batch_size_used"), 32)
+        self.assertEqual(g_tx.get("cross_batch_max_diff"), 0.0)
+        self.assertTrue(np.all(np.isfinite(fc_tx)))
+
     def test_tirex2_grouped_multivar_and_distinct_mask_cross_target_batching_with_zero_leakage(self) -> None:
         spec = _make_three_target_spec()
         windows, base_fut, f2p = _make_three_target_arrays(n_items=4, seq_len=20)

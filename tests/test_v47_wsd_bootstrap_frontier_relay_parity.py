@@ -1428,6 +1428,65 @@ class TestV47RC12ZvpComputeSkipAttribution(unittest.TestCase):
             ft_pos_ok, _ = _auto_fast_track_status(view_pos, min_delta=0.005, task_cap=0.03)
             self.assertFalse(ft_pos_ok)
 
+    def test_episode_attribution_rejects_fast_and_zvp_prefixed_paired_incumbent_episode(self) -> None:
+        """[V47-P2-1] _episode_attribution delegates to source_incumbent_episode_id() so synthetic
+        'fast:' or 'zvp:' paired_incumbent_episode IDs are strictly rejected (never attributed)."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite = SimpleNamespace(
+                id="s_zvp_prefix",
+                title="s_zvp_prefix",
+                train=[self.task.id],
+                holdout=[],
+                digest="sd_zvp_prefix",
+                gates=SuiteGates(),
+                tasks=lambda _: [self.task],
+            )
+            cfg = EvolveConfig(suite="s_zvp_prefix", generations=2, repeats=1, concurrency=1)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, root / "ledger.sqlite3")
+            evo.benches = {self.task.id: self.bench}
+
+            ev_fake = _make_stage_eval(self.stage, 0.25, seed=9)
+            evo._evaluations["fast:inc0"] = ev_fake
+            evo._evaluations["zvp:inc0"] = ev_fake
+
+            inc_base = self._make_ep("ep:real_base", self.task.id, 0.25, replicate=0)
+            zvp_base = build_zvp_compute_skip_entry(
+                cand_name="a",
+                cand_digest="cand_a",
+                task_id=self.task.id,
+                rep_idx=0,
+                incumbent_entry=inc_base,
+                provenance={"candidate_program_digest": "prog_c"},
+                guidance="g0",
+                default_score_stage=SCORED_STAGE,
+                default_judge_protocol=JUDGE_PROTOCOL,
+            )
+            zvp_fast_paired = {
+                **zvp_base,
+                "paired_incumbent_episode": "fast:inc0",
+                "source_incumbent_episode": "fast:inc0",
+            }
+            zvp_nested_paired = {
+                **zvp_base,
+                "paired_incumbent_episode": "zvp:inc0",
+                "source_incumbent_episode": "zvp:inc0",
+            }
+
+            row_fast, starts_fast = evo._episode_attribution([zvp_fast_paired], "prog_c", expected_repeats=1)
+            self.assertEqual(row_fast["episode_count"], 0)
+            self.assertIsNone(row_fast["episode_mean"])
+            self.assertFalse(row_fast.get("zvp_attributed", False))
+            self.assertEqual(starts_fast, [])
+
+            row_nested, starts_nested = evo._episode_attribution([zvp_nested_paired], "prog_c", expected_repeats=1)
+            self.assertEqual(row_nested["episode_count"], 0)
+            self.assertIsNone(row_nested["episode_mean"])
+            self.assertFalse(row_nested.get("zvp_attributed", False))
+            self.assertEqual(starts_nested, [])
+
 
 class TestV47WSDCorePurity(unittest.TestCase):
     def test_validate_core_purity_clean(self) -> None:

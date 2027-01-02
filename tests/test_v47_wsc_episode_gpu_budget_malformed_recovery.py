@@ -857,6 +857,50 @@ class TestV47RC10MalformedResponseRecoveryAndSkipJudge(unittest.TestCase):
             self.assertEqual(res_fin["status"], "finished")
             self.assertTrue(res_fin["scored"]["start"])
 
+    def test_follow_up_preserves_explicit_deadline_and_adds_gpu_extension_delta_only(self) -> None:
+        """[V47-P1-1] When deadline_fn is None, _follow_up honors its explicit deadline arg
+        (never clobbered by a shorter tools.deadline) while adding accrued GPU extension delta."""
+
+        bench = synthetic_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "work").mkdir(parents=True)
+            mctx = ModelToolsContext(
+                config=ModelToolsConfig(model_tools_enabled=True, model_device="cuda"),
+                broker=SimpleNamespace(effective_device="cuda"),
+            )
+            now = clock.now()
+            tools = EpisodeTools(
+                bench=bench,
+                root=root,
+                runtime=None,  # type: ignore[arg-type]
+                limits=Limits(),
+                deadline=now + 100.0,
+                usage=dict,
+                event=lambda *_: None,
+                budget_minutes=10.0,
+                model_context=mctx,
+            )
+            tools.fresh_evaluations = 0
+            tools.evaluations = 2
+
+            # 1) Explicit deadline=now+300s must NOT be clobbered by tools.deadline=now+100s!
+            ask_explicit = runner_mod._follow_up(tools, deadline=now + 300.0, minutes=10.0)
+            msg_explicit = ask_explicit(1, "stopped early")
+            self.assertIsNotNone(msg_explicit)
+            assert msg_explicit is not None
+            self.assertIn("5.0 分钟", msg_explicit)
+
+            # 2) Explicit deadline=now+100s (< 0.25*600s=150s) starts below threshold,
+            #    then accruing +120s Mode B GPU warmup extension unlocks continuation!
+            ask_gpu = runner_mod._follow_up(tools, deadline=now + 100.0, minutes=10.0)
+            self.assertIsNone(ask_gpu(1, "short"))
+            tools._record_warmup_wait_seconds(120.0)
+            msg_after_gpu = ask_gpu(1, "after gpu wait")
+            self.assertIsNotNone(msg_after_gpu)
+            assert msg_after_gpu is not None
+            self.assertIn("3.7 分钟", msg_after_gpu)
+
     def test_validate_core_purity_clean(self) -> None:
         from scripts.build_colab_release import validate_core_purity
 

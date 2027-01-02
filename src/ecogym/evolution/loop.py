@@ -12822,11 +12822,7 @@ class Evolution:
         if not scores and zvp_entries:
             seen_zvp_inc_eps: set[str] = set()
             for entry in zvp_entries:
-                paired_inc_ep = str(
-                    entry.get("paired_incumbent_episode")
-                    or source_incumbent_episode_id(entry)
-                    or ""
-                ).strip()
+                paired_inc_ep = str(source_incumbent_episode_id(entry) or "").strip()
                 if not paired_inc_ep:
                     continue
                 if (

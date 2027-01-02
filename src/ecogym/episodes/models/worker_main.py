@@ -3434,6 +3434,8 @@ def _run_tsfm_batch(
         items_arg: Sequence[Any],
         req_bs_arg: int,
         make_runner: Callable[[Any], Callable[[Sequence[Any], int], np.ndarray]],
+        *,
+        allow_fp16_exception_fallback: bool = True,
     ) -> tuple[Any, np.ndarray, int, float]:
         """Run Chronos target batch; automatically reload in FP32 and retry if FP16 yields non-finite values."""
 
@@ -3457,7 +3459,7 @@ def _run_tsfm_batch(
                 if cur_dtype == "float16" and fc_mat_out.size > 0 and not np.all(np.isfinite(fc_mat_out)):
                     need_fp32_fallback = True
         except (RuntimeError, ValueError) as exc:
-            if cur_dtype == "float16" and not _is_oom_error(exc):
+            if allow_fp16_exception_fallback and cur_dtype == "float16" and not _is_oom_error(exc):
                 need_fp32_fallback = True
             else:
                 raise
@@ -3818,6 +3820,7 @@ def _run_tsfm_batch(
                 prev_guard_bs = guard_info.get("batch_size_used")
                 prev_guard_diff = guard_info.get("cross_batch_max_diff")
                 prev_guard_nf = guard_info.get("cross_batch_nonfinite")
+                prev_guard_updated_c = guard_updated_c
                 try:
                     sig_groups_jc: dict[tuple[tuple[str, ...], tuple[str, ...]], list[int]] = {}
                     for i_idx, it_jc in enumerate(joint_items_c):
@@ -3832,6 +3835,7 @@ def _run_tsfm_batch(
                             grp_items_jc,
                             req_bs,
                             lambda p_obj, _ntg=n_tg: _make_chronos_runner(p_obj, n_targets_g=_ntg),
+                            allow_fp16_exception_fallback=False,
                         )
                         if len(grp_items_jc) >= 2 or not any_multi_jc:
                             _update_guard_info(safe_bs_jc, max_diff_jc, first=(not guard_updated_c))
@@ -3855,6 +3859,7 @@ def _run_tsfm_batch(
                         guard_info.pop("cross_batch_nonfinite", None)
                     else:
                         guard_info["cross_batch_nonfinite"] = prev_guard_nf
+                    guard_updated_c = prev_guard_updated_c
                     univar_targets_c.extend(grp_targets)
             else:
                 univar_targets_c.extend(grp_targets)
@@ -4376,6 +4381,7 @@ def _run_tsfm_batch(
                 prev_tx_bs = guard_info.get("batch_size_used")
                 prev_tx_diff = guard_info.get("cross_batch_max_diff")
                 prev_tx_nf = guard_info.get("cross_batch_nonfinite")
+                prev_guard_updated_tx = guard_updated_tx
                 try:
                     sig_groups_j: dict[tuple[int, int], list[int]] = {}
                     for i_idx, it_j in enumerate(joint_items):
@@ -4407,6 +4413,7 @@ def _run_tsfm_batch(
                         guard_info.pop("cross_batch_nonfinite", None)
                     else:
                         guard_info["cross_batch_nonfinite"] = prev_tx_nf
+                    guard_updated_tx = prev_guard_updated_tx
                     univar_targets_tx.extend(grp_targets)
             else:
                 univar_targets_tx.extend(grp_targets)

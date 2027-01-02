@@ -1344,20 +1344,29 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
 
     started_at = [-1]  # local evaluations + submissions when the latest follow-up started
     last_best: list[float | None] = [None]  # best local score at previous continuation (diminishing-returns guard)
+    raw_base_gpu_ext = getattr(tools, "gpu_tool_extended_seconds", 0.0)
+    base_gpu_ext = (
+        max(0.0, float(raw_base_gpu_ext))
+        if isinstance(raw_base_gpu_ext, (int, float))
+        and not isinstance(raw_base_gpu_ext, bool)
+        and math.isfinite(float(raw_base_gpu_ext))
+        else 0.0
+    )
 
     def ask(n: int, reply: str) -> str | None:
         resolved_dl = deadline_fn() if deadline_fn is not None else None
         if resolved_dl is not None:
             current_dl = float(resolved_dl)
         else:
-            tools_dl = getattr(tools, "deadline", None)
-            current_dl = (
-                float(tools_dl)
-                if isinstance(tools_dl, (int, float))
-                and not isinstance(tools_dl, bool)
-                and math.isfinite(float(tools_dl))
-                else deadline
+            raw_cur_gpu_ext = getattr(tools, "gpu_tool_extended_seconds", 0.0)
+            cur_gpu_ext = (
+                max(0.0, float(raw_cur_gpu_ext))
+                if isinstance(raw_cur_gpu_ext, (int, float))
+                and not isinstance(raw_cur_gpu_ext, bool)
+                and math.isfinite(float(raw_cur_gpu_ext))
+                else base_gpu_ext
             )
+            current_dl = float(deadline) + max(0.0, cur_gpu_ext - base_gpu_ext)
         left = current_dl - clock.now()
         fresh = getattr(tools, "fresh_evaluations", tools.evaluations)
         work = fresh + len(tools.submissions)
