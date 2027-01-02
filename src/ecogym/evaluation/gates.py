@@ -884,6 +884,7 @@ def evaluate_candidate_gates(
     mode: str = "outer",
     screen_jitter_tol: float = 0.0,
     ac_screen_jitter_tol: float | None = None,
+    deterministic_full_suite: bool = False,
     speedup_ratio: float | None = None,
     incumbent_runtime_seconds: float | None = None,
     mean_delta: float | None = None,
@@ -1258,7 +1259,15 @@ def evaluate_candidate_gates(
     else:
         probe_mode = "calibrated"
         eff_mode = str(mode or "outer").strip().lower()
-        eff_jitter_tol = max(0.0, _finite_float(screen_jitter_tol) or 0.0)
+        # Full-suite deterministic screening evaluates every training task deterministically (zero LLM
+        # sampling variance): eliminate the stochastic 0.10 screen jitter slack against non-naive incumbents
+        # so locally regressed templates are blocked before burning outer evaluation.
+        eff_det_full = bool(
+            deterministic_full_suite
+            and eff_mode == "screen"
+            and not incumbent_is_naive_template
+        )
+        eff_jitter_tol = 0.0 if eff_det_full else max(0.0, _finite_float(screen_jitter_tol) or 0.0)
         unjittered_target = policy.effective_probe_target(
             incumbent_pass_rate=inc_agg,
             incumbent_is_naive_template=incumbent_is_naive_template,
@@ -1292,9 +1301,13 @@ def evaluate_candidate_gates(
         unknown_auto_floor = round(min(required_rate, AUTO_MIN_GROUP_PROBE_FLOOR), 4)
         screen_jitter = eff_jitter_tol if (eff_mode == "screen" and eff_jitter_tol > 0.0) else 0.0
         eff_ac_jitter_tol = (
-            max(0.0, _finite_float(ac_screen_jitter_tol) or 0.0)
-            if ac_screen_jitter_tol is not None
-            else eff_jitter_tol
+            0.0
+            if eff_det_full
+            else (
+                max(0.0, _finite_float(ac_screen_jitter_tol) or 0.0)
+                if ac_screen_jitter_tol is not None
+                else eff_jitter_tol
+            )
         )
         ac_screen_jitter = eff_ac_jitter_tol if (eff_mode == "screen" and eff_ac_jitter_tol > 0.0) else 0.0
 
@@ -1325,11 +1338,23 @@ def evaluate_candidate_gates(
         elif len(group_rates) >= 2:
             for gname in group_rates:
                 inc_g = inc_group_rates.get(gname)
-                req_group_rates[gname] = (
-                    round(max(0.0, min(inc_g - eff_tol, base_auto_floor)), 4)
-                    if inc_g is not None
-                    else unknown_auto_floor
-                )
+                if inc_g is not None:
+                    if eff_det_full:
+                        # Deterministic full-suite check enforces per-group non-regression up to
+                        # min_rate so groups near/below the suite target cannot regress silently
+                        # without over-ratcheting healthy groups above min_rate.
+                        g_cap = min_rate if min_rate is not None else required_rate
+                        g_nonreg = max(0.0, min(g_cap, inc_g - eff_tol))
+                        req_group_rates[gname] = round(
+                            max(base_auto_floor, g_nonreg)
+                            if inc_g + _RATE_EPS >= base_auto_floor
+                            else g_nonreg,
+                            4,
+                        )
+                    else:
+                        req_group_rates[gname] = round(max(0.0, min(inc_g - eff_tol, base_auto_floor)), 4)
+                else:
+                    req_group_rates[gname] = unknown_auto_floor
             req_group_rate = round(min(req_group_rates.values()), 4) if req_group_rates else unknown_auto_floor
 
         # Active-control directional non-regression & explicit floor (closing single-group hole when
@@ -1458,8 +1483,19 @@ def evaluate_candidate_gates(
                 probe_passed = False
                 below_failures: dict[str, list[str]] = {}
                 if not overall_ok:
+                    if eff_det_full:
+                        blockers.append(
+                            f"probe_outer_target_regression:{cand_agg:.4f}<{required_rate:.4f}"
+                        )
                     for task_id, rate in active_rates.items():
-                        if rate + _RATE_EPS < required_rate:
+                        inc_task_r = inc_rates_by_task.get(task_id)
+                        task_regressed = bool(
+                            eff_det_full
+                            and inc_task_r is not None
+                            and rate + _RATE_EPS < inc_task_r
+                            and active_failed_names.get(task_id)
+                        )
+                        if rate + _RATE_EPS < required_rate or task_regressed:
                             below_failures[task_id] = active_failed_names.get(task_id) or [
                                 f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"
                             ]
@@ -1480,7 +1516,17 @@ def evaluate_candidate_gates(
                     for gname, (g_rate, g_req) in sorted(failing_groups.items()):
                         blockers.append(f"probe_group_floor_failed:{gname}={g_rate:.2f}<{g_req:.2f}")
                         g_tids = group_task_ids.get(gname, [])
-                        bad_in_g = [t for t in g_tids if active_rates[t] + _RATE_EPS < g_req] or g_tids
+                        bad_in_g = [
+                            t
+                            for t in g_tids
+                            if active_rates[t] + _RATE_EPS < g_req
+                            or (
+                                eff_det_full
+                                and t in inc_rates_by_task
+                                and active_rates[t] + _RATE_EPS < inc_rates_by_task[t]
+                                and active_failed_names.get(t)
+                            )
+                        ] or g_tids
                         for tid in bad_in_g:
                             below_failures.setdefault(
                                 tid,

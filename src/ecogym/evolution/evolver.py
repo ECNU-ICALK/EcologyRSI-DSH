@@ -1228,11 +1228,21 @@ def _render_mode_b_contract_and_blueprint_section(
         metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
         buq = finite_float(metrics.get("blend_uq_gain"))
         uq_m = finite_float(metrics.get("calibration_uq_mean", art.get("uq_mean")))
+        b_pr = finite_float(metrics.get("blend_probe_pass_rate"))
+        bfp = _extract_blend_failed_probes(metrics)
         bits = [f"g{gen}", f"`{name}`", f"trainer=`{trainer}`", f"digest=`{dig}`"]
         if uq_m is not None:
             bits.append(f"uq=`{uq_m:+.4f}`")
         if buq is not None:
             bits.append(f"blend_uq=`{buq:+.4f}`")
+        if b_pr is not None and (b_pr < 1.0 - 1e-9 or bfp):
+            bits.append(f"blend_probe=`{b_pr:.4f}`")
+        if bfp:
+            bfp_txt = ", ".join(f"{k}={v:.2%}" for k, v in list(bfp.items())[:6])
+            bits.append(
+                f"blend_failed_probes=`{bfp_txt}`"
+                "（`action_policy` 同时支持 `role='action'` 与已知未来 `role='environment'` 列约束）"
+            )
         return "- " + "，".join(bits)
 
     lines: list[str] = [
@@ -2565,6 +2575,9 @@ COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS = 360.0  # per-candidate post-session col
 COLLECT_INSPECT_LOW_CPU_THRESHOLD = 4  # scale post-session final check cap gently when host has <= 4 vCPUs
 COLLECT_INSPECT_LOW_CPU_SCALE = 1.5  # 360s -> 540s (Mode B) / 240s -> 360s (Mode A) when screen runtime warrants it
 COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS = 90.0  # single screen_templates runtime proving slow low-vCPU host
+COLLECT_INSPECT_GPU_MIN_TASKS = 4  # multi-task Mode B GPU cold-warmup wave scaling threshold
+COLLECT_INSPECT_GPU_WARMUP_PER_WAVE_SECONDS = 120.0  # cold GPU stage warmup allowance per serial wave
+COLLECT_INSPECT_GPU_MAX_SECONDS = 720.0  # bounded Mode B GPU cold-warmup collect() hard cap (still prevents hangs)
 CHECK_CANDIDATE_RESERVE_SECONDS = 15.0  # wall-clock reserve kept for check_candidate finalization
 
 
@@ -2573,11 +2586,18 @@ def resolve_collect_inspect_timeout_seconds(
     model_tools_enabled: bool,
     cpu_count: int | None = None,
     observed_screen_seconds: float | None = None,
+    gpu_enabled: bool | None = None,
+    n_tasks: int | None = None,
+    gpu_capacity: int | None = None,
+    observed_gpu_seconds: float | None = None,
 ) -> float:
-    """Resolve post-session final ``check_candidate`` timeout cap with low-vCPU scaling when warranted.
+    """Resolve post-session final ``check_candidate`` timeout cap with Mode B GPU warmup & low-vCPU scaling.
 
-    Preserves fast-test budgets (no scaling unless ``cpu_count <= 4`` AND observed ``screen_templates``
-    runtime >= 90s proves a slow CPU host, e.g. 2-vCPU Colab VM -> 540s in Mode B / 360s in Mode A).
+    - Mode A (``model_tools_enabled=False``): preserves fast CPU bounds (scales 240s -> 360s only when
+      ``cpu_count <= 4`` AND ``observed_screen_seconds >= 90s``).
+    - Mode B (``model_tools_enabled=True``): scales cleanly for GPU cold-warmup latency across multi-task
+      suites regardless of host ``cpu_count > 4`` (e.g., 12-vCPU L4 VMs with 8 tasks / 2 GPU slots -> up to
+      ``720s``), while keeping fast single-task tests and CPU-only high-vCPU baselines at ``360s``.
     """
 
     base = float(
@@ -2585,15 +2605,59 @@ def resolve_collect_inspect_timeout_seconds(
         if model_tools_enabled
         else COLLECT_INSPECT_TIMEOUT_SECONDS
     )
-    eff_cpus = os.cpu_count() if cpu_count is None else cpu_count
-    if not isinstance(eff_cpus, int) or isinstance(eff_cpus, bool) or eff_cpus <= 0:
-        return base
-    if eff_cpus > COLLECT_INSPECT_LOW_CPU_THRESHOLD:
-        return base
+    cap = base
     scr = finite_float(observed_screen_seconds)
-    if scr is not None and scr >= COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS:
-        return round(base * COLLECT_INSPECT_LOW_CPU_SCALE, 3)
-    return base
+    eff_cpus = os.cpu_count() if cpu_count is None else cpu_count
+    if (
+        isinstance(eff_cpus, int)
+        and not isinstance(eff_cpus, bool)
+        and 0 < eff_cpus <= COLLECT_INSPECT_LOW_CPU_THRESHOLD
+        and scr is not None
+        and scr >= COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS
+    ):
+        cap = max(cap, round(base * COLLECT_INSPECT_LOW_CPU_SCALE, 3))
+
+    if model_tools_enabled:
+        gpu_sec = finite_float(observed_gpu_seconds)
+        has_gpu_signal = bool(gpu_enabled) or (gpu_sec is not None and gpu_sec > 0.0)
+        nt = (
+            int(n_tasks)
+            if isinstance(n_tasks, int) and not isinstance(n_tasks, bool) and n_tasks > 0
+            else None
+        )
+        gcap = (
+            int(gpu_capacity)
+            if isinstance(gpu_capacity, int) and not isinstance(gpu_capacity, bool) and gpu_capacity > 0
+            else None
+        )
+        trigger_gpu_warmup = bool(
+            (
+                has_gpu_signal
+                and (
+                    (nt is not None and nt >= COLLECT_INSPECT_GPU_MIN_TASKS)
+                    or (scr is not None and scr >= COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS)
+                    or (gpu_sec is not None and gpu_sec >= COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS)
+                )
+            )
+            or (
+                nt is not None
+                and nt >= COLLECT_INSPECT_GPU_MIN_TASKS
+                and (
+                    gcap is not None
+                    or (scr is not None and scr >= COLLECT_INSPECT_SLOW_SCREEN_TRIGGER_SECONDS)
+                )
+            )
+        )
+        if trigger_gpu_warmup:
+            eff_gcap = max(1, gcap if gcap is not None else 2)
+            waves = max(2, math.ceil(nt / eff_gcap)) if nt is not None else 2
+            wave_cap = base + float(waves - 1) * COLLECT_INSPECT_GPU_WARMUP_PER_WAVE_SECONDS
+            gpu_scaled = min(
+                COLLECT_INSPECT_GPU_MAX_SECONDS,
+                max(base * COLLECT_INSPECT_LOW_CPU_SCALE, wave_cap),
+            )
+            cap = max(cap, round(gpu_scaled, 3))
+    return cap
 SCREEN_VARIANT_TIMEOUT_FAST_SECONDS = 180.0  # per-variant screen_templates(scope="fast") cap in Mode A
 SCREEN_VARIANT_TIMEOUT_FAST_SECONDS_MODELS = 300.0  # per-variant screen_templates(scope="fast") cap in Mode B
 SCREEN_VARIANT_TIMEOUT_FULL_SECONDS = 300.0  # per-variant screen_templates(scope="full") cap in Mode A
@@ -8258,6 +8322,34 @@ def run_program_counterfactual_probes(
         sample_size=sample_size,
     )
     summary = summarize_probes(raw_report)
+    if summary is not None and isinstance(raw_report, Mapping):
+        raw_p_items = raw_report.get("probes")
+        if isinstance(raw_p_items, Sequence) and not isinstance(raw_p_items, (str, bytes)):
+            failed_p_rates: dict[str, float] = {}
+            for p_idx, p_item in enumerate(raw_p_items):
+                if not isinstance(p_item, Mapping):
+                    continue
+                p_st = str(p_item.get("status") or "").strip().lower()
+                if p_st.startswith("skipped"):
+                    continue
+                if p_item.get("passed") is not False:
+                    continue
+                pname = str(
+                    p_item.get("name")
+                    or f"{p_item.get('column', '')}->{p_item.get('target', '')}".strip("->")
+                    or f"probe_{p_idx}"
+                ).strip()
+                if not pname:
+                    continue
+                comp = finite_float(p_item.get("compliance_rate"))
+                if comp is None:
+                    comp = finite_float(p_item.get("active_compliance_rate"))
+                if comp is not None:
+                    c_clamped = round(max(0.0, min(1.0, comp)), 4)
+                    prev_c = failed_p_rates.get(pname)
+                    failed_p_rates[pname] = c_clamped if prev_c is None else min(prev_c, c_clamped)
+            if failed_p_rates:
+                summary = {**summary, "failed_probe_rates": dict(sorted(failed_p_rates.items()))}
     if run_failures:
         fail_tags = sorted(set(run_failures))
         if summary is None:
@@ -8308,6 +8400,9 @@ def _aggregate_probe_summaries(
     error_tasks: dict[str, list[str]] = {}
     diagnostic_hints: dict[str, list[dict[str, Any]]] = {}
     rates: list[float] = []
+    task_rate_map: dict[str, float] = {}
+    explicit_failed_probe_rates: dict[str, list[float]] = {}
+    failed_probe_task_counts: dict[str, int] = {}
     pre_borderline: list[dict[str, Any]] = []
     pre_min_margins: list[float] = []
     pre_mean_comps: list[float] = []
@@ -8332,17 +8427,48 @@ def _aggregate_probe_summaries(
             continue
         evaluated_tasks += 1
         if pr is not None:
-            rates.append(max(0.0, min(1.0, pr)))
+            clamped_pr = max(0.0, min(1.0, pr))
+            rates.append(clamped_pr)
+            task_rate_map[tid] = clamped_pr
         elif isinstance(pp, bool):
-            rates.append(1.0 if pp else 0.0)
+            clamped_pr = 1.0 if pp else 0.0
+            rates.append(clamped_pr)
+            task_rate_map[tid] = clamped_pr
         if pp is False or status == "failed" or (pr is not None and pr < 1.0 - 1e-9):
-            failed_tasks[tid] = list(psum.get("failed_probes") or ())
+            f_list = [str(x).strip() for x in (psum.get("failed_probes") or ()) if str(x).strip()]
+            failed_tasks[tid] = f_list
+            for fname in dict.fromkeys(f_list):
+                failed_probe_task_counts[fname] = failed_probe_task_counts.get(fname, 0) + 1
+        raw_fpr = psum.get("failed_probe_rates")
+        if isinstance(raw_fpr, Mapping):
+            for fp_k, fp_v in raw_fpr.items():
+                fp_name = str(fp_k or "").strip()
+                fp_rate = finite_float(fp_v)
+                if fp_name and fp_rate is not None:
+                    explicit_failed_probe_rates.setdefault(fp_name, []).append(
+                        round(max(0.0, min(1.0, fp_rate)), 4)
+                    )
         raw_probes_list = psum.get("probes")
         has_raw_probes = (
             isinstance(raw_probes_list, Sequence)
             and not isinstance(raw_probes_list, (str, bytes))
             and bool(raw_probes_list)
         )
+        if has_raw_probes:
+            for p_item in raw_probes_list:
+                if not isinstance(p_item, Mapping) or p_item.get("passed") is not False:
+                    continue
+                fp_name = str(
+                    p_item.get("name")
+                    or f"{p_item.get('column', '')}->{p_item.get('target', '')}".strip("->")
+                ).strip()
+                fp_rate = finite_float(p_item.get("compliance_rate"))
+                if fp_rate is None:
+                    fp_rate = finite_float(p_item.get("active_compliance_rate"))
+                if fp_name and fp_rate is not None:
+                    explicit_failed_probe_rates.setdefault(fp_name, []).append(
+                        round(max(0.0, min(1.0, fp_rate)), 4)
+                    )
         if not has_raw_probes:
             raw_mm = (
                 psum.get("min_compliance_margin")
@@ -8433,6 +8559,32 @@ def _aggregate_probe_summaries(
             calibrated_passed = bool(pass_rate >= float(calibrated_floor) - 1e-9)
         else:
             calibrated_passed = len(failed_tasks) == 0
+    failed_probe_rates_out: dict[str, float] = {}
+    all_failed_probe_names = sorted(
+        set(explicit_failed_probe_rates) | set(failed_probe_task_counts)
+    )
+    for fp_name in all_failed_probe_names:
+        exp_vals = explicit_failed_probe_rates.get(fp_name)
+        if exp_vals:
+            failed_probe_rates_out[fp_name] = round(min(exp_vals), 4)
+        elif evaluated_tasks > 1:
+            n_fail_t = failed_probe_task_counts.get(fp_name, 1)
+            failed_probe_rates_out[fp_name] = round(
+                max(0.0, min(1.0, float(evaluated_tasks - n_fail_t) / float(evaluated_tasks))), 4
+            )
+        else:
+            only_rates = [
+                task_rate_map[tid]
+                for tid, flist in failed_tasks.items()
+                if fp_name in flist and tid in task_rate_map
+            ]
+            fallback_r = min(only_rates) if only_rates else 0.0
+            failed_probe_rates_out[fp_name] = round(max(0.0, min(1.0, fallback_r)), 4)
+    if failed_probe_rates_out:
+        failed_probe_rates_out = dict(
+            sorted(failed_probe_rates_out.items(), key=lambda kv: (kv[1], kv[0]))
+        )
+
     return {
         "tasks": len(by_task),
         "evaluated_tasks": evaluated_tasks,
@@ -8442,6 +8594,7 @@ def _aggregate_probe_summaries(
         "probe_errors": probe_errors,
         **({"error_tasks": error_tasks} if error_tasks else {}),
         "failed_tasks": failed_tasks,
+        **({"failed_probe_rates": failed_probe_rates_out} if failed_probe_rates_out else {}),
         **({"diagnostic_hints": diagnostic_hints} if diagnostic_hints else {}),
         **({"mean_compliance_rate": eff_mean_comp} if eff_mean_comp is not None else {}),
         **({"active_control_mean_compliance_rate": eff_ac_comp} if eff_ac_comp is not None else {}),
@@ -8454,6 +8607,76 @@ def _aggregate_probe_summaries(
         **({"borderline_probes": merged_borderline[:12]} if merged_borderline else {}),
         **({"group_active_control_counts": grp_ac_counts} if grp_ac_counts else {}),
     }
+
+
+def _extract_blend_failed_probes(source: Mapping[str, Any] | None) -> dict[str, float]:
+    """Extract normalized ``{probe_name: pass_rate}`` for failing blend probes (worst pass rate first)."""
+
+    if not isinstance(source, Mapping):
+        return {}
+
+    def _normalize_rate_map(raw: Any) -> dict[str, float]:
+        out: dict[str, float] = {}
+        if isinstance(raw, Mapping):
+            for k, v in raw.items():
+                name = str(k or "").strip()
+                rv = finite_float(v)
+                if name and rv is not None:
+                    out[name] = round(max(0.0, min(1.0, rv)), 4)
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            for item in raw:
+                if isinstance(item, Mapping):
+                    name = str(item.get("name") or item.get("probe") or "").strip()
+                    rv = finite_float(
+                        item.get("pass_rate")
+                        if item.get("pass_rate") is not None
+                        else item.get("compliance_rate")
+                    )
+                    if name:
+                        out[name] = round(max(0.0, min(1.0, rv)), 4) if rv is not None else 0.0
+                else:
+                    name = str(item or "").strip()
+                    if name:
+                        out.setdefault(name, 0.0)
+        return dict(sorted(out.items(), key=lambda kv: (kv[1], kv[0])))
+
+    direct = _normalize_rate_map(source.get("blend_failed_probes"))
+    if direct:
+        return direct
+    agg = source.get("blend_probes") if isinstance(source.get("blend_probes"), Mapping) else source
+    if not isinstance(agg, Mapping):
+        return {}
+    by_rate = _normalize_rate_map(agg.get("failed_probe_rates"))
+    if by_rate:
+        return by_rate
+    raw_failed_tasks = agg.get("failed_tasks") if isinstance(agg.get("failed_tasks"), Mapping) else {}
+    raw_error_tasks = agg.get("error_tasks") if isinstance(agg.get("error_tasks"), Mapping) else {}
+    if not raw_failed_tasks and not raw_error_tasks:
+        return {}
+    eval_tasks_raw = agg.get("evaluated_tasks")
+    eval_tasks = (
+        int(eval_tasks_raw)
+        if isinstance(eval_tasks_raw, int) and not isinstance(eval_tasks_raw, bool) and eval_tasks_raw > 0
+        else max(len(raw_failed_tasks), 1)
+    )
+    overall_pr = finite_float(agg.get("pass_rate"))
+    counts: dict[str, int] = {}
+    for fmap in (raw_failed_tasks, raw_error_tasks):
+        for names in fmap.values():
+            if not isinstance(names, Sequence) or isinstance(names, (str, bytes)):
+                continue
+            for nm in dict.fromkeys(str(x).strip() for x in names if str(x).strip()):
+                counts[nm] = counts.get(nm, 0) + 1
+    out_fb: dict[str, float] = {}
+    for nm, n_fail in counts.items():
+        if eval_tasks > 1:
+            rate = max(0.0, min(1.0, float(eval_tasks - n_fail) / float(eval_tasks)))
+        elif overall_pr is not None and overall_pr < 1.0 - 1e-9:
+            rate = max(0.0, min(1.0, overall_pr))
+        else:
+            rate = 0.0
+        out_fb[nm] = round(rate, 4)
+    return dict(sorted(out_fb.items(), key=lambda kv: (kv[1], kv[0])))
 
 
 def _format_borderline_probe_warning(probe_agg: Mapping[str, Any] | None) -> str | None:
@@ -10562,25 +10785,56 @@ def _train_data_has_action_columns(train_data: Sequence[Mapping[str, Any]]) -> b
     return False
 
 
+def _train_data_has_policy_future_columns(train_data: Sequence[Mapping[str, Any]]) -> bool:
+    """True when any training task exposes known-future ``action`` or ``environment`` columns."""
+
+    for item in train_data:
+        fcols = [str(c) for c in (item.get("future_columns") or ())]
+        if not fcols or item.get("fit_future") is None:
+            continue
+        f_roles = _task_future_roles(item.get("spec") or {})
+        if any(_canonical_role_bucket(f_roles.get(fc)) in ("action", "environment") for fc in fcols):
+            return True
+    return False
+
+
 def _estimate_prefix_action_policy(
     train_data: Sequence[Mapping[str, Any]],
     *,
     min_samples: int = 16,
     min_abs_tstat: float = 2.0,
     neutral_abs_tstat: float = 1.0,
+    include_action: bool = True,
+    include_environment: bool = True,
+    env_min_abs_tstat: float | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Strictly causal, affine-invariant prefix estimator mapping ``(target, action_col)`` to
+    """Strictly causal, affine-invariant prefix estimator mapping ``(target, future_col)`` to
     ``'positive' | 'negative' | 'masked' | 'free'`` using ONLY ``calibration_fit_prefix`` data.
 
-    Pools per-task standardized ``(future_action, y_{t+h} - y_t)`` pairs strictly within contiguous
-    ``segment_id`` runs across all training tasks. Returns ``{}`` when no statistically significant
-    causal action sign (``|t_stat| >= min_abs_tstat``) is detected.
+    Covers BOTH ``role="action"`` and known-future ``role="environment"`` (including ``forecast``)
+    columns, matching ``tabular_features.resolve_action_mode``. Pools standardized
+    ``(future_col, y_{t+h} - y_t)`` pairs strictly within contiguous ``segment_id`` runs across
+    training tasks (with a globally affine-invariant cross-task fallback for treatment-constant
+    segments). Weak ``role="environment"`` columns (``|t| < env_min_abs_tstat``) are left
+    unconstrained (omitted -> ``'free'``) so nonlinear weather/environment forcings are never blinded.
+    Returns ``{}`` when no statistically significant causal sign is detected.
     """
+
+    allowed_buckets: set[str] = set()
+    if include_action:
+        allowed_buckets.add("action")
+    if include_environment:
+        allowed_buckets.add("environment")
+    if not allowed_buckets:
+        return {}
 
     pooled_u: dict[tuple[str, str], list[np.ndarray]] = {}
     pooled_dy: dict[tuple[str, str], list[np.ndarray]] = {}
+    raw_cross_u: dict[tuple[str, str], list[np.ndarray]] = {}
+    raw_cross_dy: dict[tuple[str, str], list[np.ndarray]] = {}
     all_targets: list[str] = []
-    all_actions: list[str] = []
+    all_cols: list[str] = []
+    col_role_bucket: dict[str, str] = {}
 
     for item in train_data:
         if item.get("stage") != MAX_STAGE_STANDALONE:
@@ -10605,12 +10859,12 @@ def _estimate_prefix_action_policy(
         if not fcols or len(fcols) != fut.shape[-1]:
             continue
         f_roles = _task_future_roles(spec)
-        action_pairs = [
-            (fc, j)
+        fut_pairs = [
+            (fc, j, bucket)
             for j, fc in enumerate(fcols)
-            if _canonical_role_bucket(f_roles.get(fc)) == "action"
+            if (bucket := _canonical_role_bucket(f_roles.get(fc))) in allowed_buckets
         ]
-        if not action_pairs:
+        if not fut_pairs:
             continue
         targets = [str(t) for t in (spec.get("targets") or ()) if str(t) in col_idx]
         if not targets:
@@ -10625,9 +10879,11 @@ def _estimate_prefix_action_policy(
         for t in targets:
             if t not in all_targets:
                 all_targets.append(t)
-        for fc, _ in action_pairs:
-            if fc not in all_actions:
-                all_actions.append(fc)
+        for fc, _, bucket in fut_pairs:
+            if fc not in all_cols:
+                all_cols.append(fc)
+            if col_role_bucket.get(fc) != "action":
+                col_role_bucket[fc] = bucket
 
         n_rows = vals.shape[0]
         seg_raw = item.get("segment_id")
@@ -10646,7 +10902,7 @@ def _estimate_prefix_action_policy(
 
         for t_name in targets:
             y_col = vals[:, col_idx[t_name]]
-            for a_name, a_idx in action_pairs:
+            for a_name, a_idx, _bucket in fut_pairs:
                 u_chunks: list[np.ndarray] = []
                 dy_chunks: list[np.ndarray] = []
                 for r_start, r_end in runs:
@@ -10671,6 +10927,8 @@ def _estimate_prefix_action_policy(
                     continue
                 u_all = np.concatenate(u_chunks)
                 dy_all = np.concatenate(dy_chunks)
+                raw_cross_u.setdefault((t_name, a_name), []).append(u_all)
+                raw_cross_dy.setdefault((t_name, a_name), []).append(dy_all)
                 u_std = float(np.std(u_all))
                 dy_std = float(np.std(dy_all))
                 if not (math.isfinite(u_std) and math.isfinite(dy_std) and u_std > 1e-12 and dy_std > 1e-12):
@@ -10678,11 +10936,22 @@ def _estimate_prefix_action_policy(
                 pooled_u.setdefault((t_name, a_name), []).append((u_all - float(np.mean(u_all))) / u_std)
                 pooled_dy.setdefault((t_name, a_name), []).append((dy_all - float(np.mean(dy_all))) / dy_std)
 
+    eff_env_min_t = float(min_abs_tstat) if env_min_abs_tstat is None else float(env_min_abs_tstat)
     tstats: dict[tuple[str, str], tuple[float, float]] = {}
     any_significant = False
-    for key, u_list in pooled_u.items():
-        u_cat = np.concatenate(u_list)
-        dy_cat = np.concatenate(pooled_dy[key])
+    all_keys = sorted(set(pooled_u) | set(raw_cross_u))
+    for key in all_keys:
+        if key in pooled_u:
+            u_cat = np.concatenate(pooled_u[key])
+            dy_cat = np.concatenate(pooled_dy[key])
+        else:
+            # Globally affine-invariant cross-task fallback when a forcing is constant within each task
+            # (e.g., per-task experimental treatment levels) yet varies across tasks.
+            u_parts = raw_cross_u.get(key) or []
+            if len(u_parts) < 2:
+                continue
+            u_cat = np.concatenate(u_parts)
+            dy_cat = np.concatenate(raw_cross_dy[key])
         n = int(u_cat.size)
         if n < max(4, int(min_samples)):
             continue
@@ -10694,7 +10963,8 @@ def _estimate_prefix_action_policy(
         r = max(-1.0, min(1.0, float(np.dot(u_c, dy_c)) / denom))
         t_val = r * math.sqrt(float(n - 2) / max(1e-12, 1.0 - r * r))
         tstats[key] = (r, t_val)
-        if abs(t_val) >= float(min_abs_tstat):
+        col_thresh = eff_env_min_t if col_role_bucket.get(key[1]) == "environment" else float(min_abs_tstat)
+        if abs(t_val) >= col_thresh:
             any_significant = True
 
     if not any_significant:
@@ -10703,12 +10973,16 @@ def _estimate_prefix_action_policy(
     policy: dict[str, dict[str, str]] = {}
     for t_name in all_targets:
         t_map: dict[str, str] = {}
-        for a_name in all_actions:
+        for a_name in all_cols:
             stat = tstats.get((t_name, a_name))
             if stat is None:
                 continue
             r_val, t_val = stat
-            if abs(t_val) >= float(min_abs_tstat):
+            is_env = col_role_bucket.get(a_name) == "environment"
+            if is_env:
+                if abs(t_val) >= eff_env_min_t:
+                    t_map[a_name] = "positive" if r_val > 0.0 else "negative"
+            elif abs(t_val) >= float(min_abs_tstat):
                 t_map[a_name] = "positive" if r_val > 0.0 else "negative"
             elif abs(t_val) < float(neutral_abs_tstat):
                 t_map[a_name] = "masked"
@@ -12548,14 +12822,18 @@ class EvolverTools:
         ref_reports: Mapping[str, Mapping[str, Any]] | None,
         cand_mean_score: float | None = None,
         task_groups: Mapping[str, str] | None = None,
+        deterministic_full_suite: bool = False,
     ) -> ProbeGateVerdict:
         """Evaluate probe gate for screening/check_candidate via ``evaluation.gates.evaluate_candidate_gates``.
 
-        V31 single-source-of-truth probe anchor:
+        Single-source-of-truth probe anchor:
         - Naive seed escape (``_incumbent_is_naive_template() == True``): protocol floor only (zero
           ephemeral episode-probe ratchet), with ``SCREEN_PROBE_JITTER_TOL = 0.10`` in screen mode;
-        - Non-naive incumbent: anchored strictly to static ``ref_probes`` (never inflated by episode
-          probe rate), with ``SCREEN_PROBE_JITTER_TOL = 0.10`` in screen mode;
+        - Non-naive incumbent, partial/fast-subset/unverified screen: anchored strictly to static
+          ``ref_probes`` with ``SCREEN_PROBE_JITTER_TOL = 0.10``;
+        - Non-naive incumbent, full-suite deterministic screen (``deterministic_full_suite=True``):
+          eliminates stochastic ``0.10`` jitter slack so local regressions below the outer probe target
+          (overall, active-control, or per-group floor) block before burning outer evaluation;
         - Bootstrap mode: enforces ``bootstrap_probe_floor`` with ``mode="bootstrap"``, ``screen_jitter_tol=0.0``;
         - Always enforces active-control floor (including single-group suites) and ``0.0%`` collapse guard.
         """
@@ -12637,8 +12915,63 @@ class EvolverTools:
             mode="screen",
             screen_jitter_tol=SCREEN_PROBE_JITTER_TOL,
             ac_screen_jitter_tol=SCREEN_ACTIVE_CONTROL_JITTER_TOL,
+            deterministic_full_suite=bool(deterministic_full_suite),
         )
         return _to_probe_verdict(cv)
+
+    @staticmethod
+    def _is_deterministic_full_suite_probe_check(
+        cand_task_probes: Mapping[str, Mapping[str, Any] | None],
+        *,
+        ref_probes: Mapping[str, Mapping[str, Any]] | None,
+        all_probe_task_ids: Collection[str] | None = None,
+        full_probe_verified: bool | None = None,
+        benches_by_id: Mapping[str, Bench] | None = None,
+        reports: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> bool:
+        """True iff every active probe-bearing training task has verified full-sample deterministic probes."""
+
+        if not cand_task_probes or full_probe_verified is False:
+            return False
+        if all_probe_task_ids is not None:
+            req_ids = [str(tid) for tid in all_probe_task_ids if str(tid)]
+            if not req_ids or any(tid not in cand_task_probes for tid in req_ids):
+                return False
+        saw_active_full = False
+        for tid, p_obj in cand_task_probes.items():
+            if not isinstance(p_obj, Mapping):
+                return False
+            st = str(p_obj.get("probe_status") or p_obj.get("status") or "").strip().lower()
+            if st in ("skipped_inactive", "not_declared"):
+                continue
+            if st in ("missing", "error", "skipped_early_exit", "skipped_low_budget", "skipped_unavailable"):
+                return False
+            scope_tag = str(p_obj.get("probe_scope") or "").strip().lower()
+            if scope_tag == "fast_subset":
+                return False
+            psz = _probe_sample_size_of(p_obj)
+            has_full_marker = scope_tag == "full"
+            if not has_full_marker:
+                if psz is None:
+                    return False
+                rep_b = reports.get(tid) if isinstance(reports, Mapping) else None
+                b_obj = benches_by_id.get(tid) if isinstance(benches_by_id, Mapping) else None
+                st_o = _report_stage_origins(rep_b, bench=b_obj)
+                exp_full = (
+                    min(FULL_PROBE_SAMPLE_SIZE, int(st_o))
+                    if (st_o is not None and st_o > 0)
+                    else FULL_PROBE_SAMPLE_SIZE
+                )
+                if psz < exp_full:
+                    return False
+            if isinstance(ref_probes, Mapping) and ref_probes:
+                ref_p = ref_probes.get(tid)
+                if not isinstance(ref_p, Mapping) or _is_transient_probe_summary(ref_p):
+                    return False
+                if str(ref_p.get("probe_scope") or "").strip().lower() == "fast_subset":
+                    return False
+            saw_active_full = True
+        return saw_active_full
 
     def _model_tools_enabled(self) -> bool:
         ctx = getattr(self, "model_context", None)
@@ -12671,11 +13004,39 @@ class EvolverTools:
             return None
 
     def _collect_inspect_timeout_seconds(self) -> float:
-        """Per-candidate post-session ``collect()`` inspection cap, scaled gently on low-vCPU hosts."""
+        """Per-candidate post-session ``collect()`` inspection cap (GPU cold-warmup & low-vCPU aware)."""
 
+        mt_enabled = self._model_tools_enabled()
+        gpu_enabled = False
+        gpu_capacity: int | None = None
+        observed_gpu_sec = 0.0
+        n_tasks: int | None = None
+        if mt_enabled:
+            n_tasks = len(self._all_benches())
+            cfg = getattr(self.model_context, "config", None)
+            cfg_dev = _normalize_device_used(getattr(cfg, "model_device", ""))
+            broker = getattr(self.model_context, "broker", None)
+            broker_dev = _normalize_device_used(getattr(broker, "effective_device", ""))
+            used_devs = getattr(self, "_model_devices_used", ())
+            observed_gpu_sec = float(getattr(self, "_gpu_tool_seconds_total", 0.0) or 0.0)
+            gpu_enabled = bool(
+                cfg_dev in ("cuda", "mps")
+                or broker_dev in ("cuda", "mps")
+                or any(d in ("cuda", "mps") for d in used_devs)
+                or observed_gpu_sec > 0.0
+            )
+            raw_gcap = getattr(broker, "gpu_capacity", None)
+            if raw_gcap is None:
+                raw_gcap = getattr(cfg, "model_max_gpu_jobs", None)
+            if isinstance(raw_gcap, int) and not isinstance(raw_gcap, bool) and raw_gcap > 0:
+                gpu_capacity = raw_gcap
         return resolve_collect_inspect_timeout_seconds(
-            model_tools_enabled=self._model_tools_enabled(),
+            model_tools_enabled=mt_enabled,
             observed_screen_seconds=float(getattr(self, "_max_screen_call_seconds", 0.0) or 0.0),
+            gpu_enabled=gpu_enabled,
+            n_tasks=n_tasks,
+            gpu_capacity=gpu_capacity,
+            observed_gpu_seconds=observed_gpu_sec,
         )
 
     def _model_tools_digest(self) -> str:
@@ -13060,9 +13421,10 @@ class EvolverTools:
                                 "config": {
                                     "type": "object",
                                     "description": (
-                                        "可选训练超参数字典；含控制探针套件推荐传入 `action_policy`，"
-                                        "也可传 `{'auto_action_monotonicity': True}`（严格仅基于训练前缀估计"
-                                        "控制变量因果符号并自动施加单调约束）或显式 `{'action_monotonicity': ...}`"
+                                        "可选训练超参数字典；含控制/环境探针套件推荐传入 `action_policy`，"
+                                        "也可传 `{'auto_action_monotonicity': True}`（严格仅基于训练前缀估计 "
+                                        "`role='action'` 及已知未来 `role='environment'` 列因果符号并施加单调约束）"
+                                        "或显式 `{'action_monotonicity': ...}`"
                                     ),
                                 },
                                 "eval_scope": {
@@ -13125,10 +13487,11 @@ class EvolverTools:
                                 "action_policy": {
                                     "type": "object",
                                     "description": (
-                                        "含控制探针套件**首选**：按目标声明的未来控制因果策略映射 "
-                                        "`{target: {action_col: 'positive'|'negative'|'free'|'masked'}}` "
-                                        "（支持 `'*'` 通配符；亦可配 `config={'auto_action_monotonicity': True}` "
-                                        "从训练前缀自动估计符号）。在保留未来控制预测能力的同时，对 `'masked'` 槽位"
+                                        "含探针套件**首选**：按目标声明的已知未来列因果策略映射 "
+                                        "`{target: {future_col: 'positive'|'negative'|'free'|'masked'}}` "
+                                        "（同时支持 `role='action'` 与已知未来 `role='environment'` 列及 `'*'` 通配符；"
+                                        "亦可配 `config={'auto_action_monotonicity': True}` "
+                                        "从训练前缀自动估计符号）。在保留未来预测能力的同时，对 `'masked'` 槽位"
                                         "在嵌入层之前硬清零（保证中性反事实雅可比 `∂ŷ/∂u ≡ 0`），"
                                         "对 `'positive'`/`'negative'` 施加结构单调约束。"
                                     ),
@@ -17595,6 +17958,14 @@ class EvolverTools:
                         if suite_ok_scores
                         else None
                     )
+                    is_det_full_probe = self._is_deterministic_full_suite_probe_check(
+                        cand_task_probes,
+                        ref_probes=ref_probes,
+                        all_probe_task_ids=[b.task.id for b in active_probe_benches],
+                        full_probe_verified=bool(smoke.get("full_probe_verified")),
+                        benches_by_id=probe_bench_by_id,
+                        reports=reports,
+                    )
                     probe_verdict = (
                         self._evaluate_screen_probe_gate(
                             cand_task_probes,
@@ -17602,6 +17973,7 @@ class EvolverTools:
                             ref_reports=reference,
                             cand_mean_score=cand_mean_for_probe,
                             task_groups=self._task_group_map(active_probe_benches),
+                            deterministic_full_suite=is_det_full_probe,
                         )
                         if cand_task_probes
                         else None
@@ -17616,6 +17988,7 @@ class EvolverTools:
                             if hasattr(probe_verdict, "to_dict")
                             else dict(probe_verdict)
                         )
+                        probe_gate_dict["deterministic_full_suite"] = bool(is_det_full_probe)
                         if actual_inc_tpl_r is not None:
                             probe_gate_dict["actual_incumbent_template_pass_rate"] = actual_inc_tpl_r
                         if actual_inc_ep_r is not None:
@@ -17632,10 +18005,20 @@ class EvolverTools:
                             actual_tpl_rate=actual_inc_tpl_r,
                             actual_ep_rate=actual_inc_ep_r,
                         )
+                        if is_det_full_probe:
+                            rate_bits.append("全套件确定性探针严格对齐外循环门槛")
                         rate_desc = f"（{'，'.join(rate_bits)}；模式 `{probe_verdict.mode}`）" if rate_bits else ""
+                        fpr_map = _extract_blend_failed_probes(probe_agg)
+                        fpr_clause = (
+                            "；单探针通过率明细："
+                            + ", ".join(f"{k}={v:.2%}" for k, v in list(fpr_map.items())[:8])
+                            if fpr_map
+                            else ""
+                        )
                         problems.append(
-                            f"反事实物理单调性探针门控未通过{rate_desc}：{bad_tasks or probe_verdict.reason}；"
-                            "已提前拦截以避免在终审白耗数十回合预算，请先修复已知未来控制变量响应方向后再提交。"
+                            f"反事实物理单调性探针门控未通过{rate_desc}：{bad_tasks or probe_verdict.reason}"
+                            f"{fpr_clause}；"
+                            "已提前拦截以避免在终审白耗数十回合预算，请先修复已知未来控制/环境响应方向后再提交。"
                         )
                     elif probe_verdict is not None:
                         inc_ep_rate = finite_float(getattr(self, "incumbent_episode_probe_rate", None))
@@ -20680,12 +21063,23 @@ class EvolverTools:
                         cand_p[tid_s] = t_entry.get("probes")
                 if not cand_p:
                     continue
+                is_det_full_screen = bool(
+                    scope_norm == "full"
+                    and self._is_deterministic_full_suite_probe_check(
+                        cand_p,
+                        ref_probes=ref_probes_screen,
+                        all_probe_task_ids=[b.task.id for b in target_probe_benches],
+                        benches_by_id={b.task.id: b for b in target_probe_benches},
+                        reports=t_map,
+                    )
+                )
                 verdict = self._evaluate_screen_probe_gate(
                     cand_p,
                     ref_probes=ref_probes_screen,
                     ref_reports=reference,
                     cand_mean_score=finite_float(item.get("mean")),
                     task_groups=task_groups,
+                    deterministic_full_suite=is_det_full_screen,
                 )
                 if not verdict.passed:
                     pr_c = verdict.candidate_pass_rate
@@ -27554,6 +27948,9 @@ class EvolverTools:
                                             res["blend_probe_pass_rate"] = round(b_pr, 4)
                                             if has_non_inc_blend_ref:
                                                 res["frontier_blend_probe_pass_rate"] = round(b_pr, 4)
+                                        base_bfp = _extract_blend_failed_probes(blend_probe_agg)
+                                        if base_bfp:
+                                            res["blend_failed_probes"] = base_bfp
                                         unconstrained_safe = bool(
                                             b_pr is not None
                                             and b_pr >= probe_bar - 1e-9
@@ -27666,6 +28063,8 @@ class EvolverTools:
                                                 res["unconstrained_blend_w"] = bw
                                                 if b_pr is not None:
                                                     res["unconstrained_blend_probe_pass_rate"] = round(b_pr, 4)
+                                                if base_bfp:
+                                                    res["unconstrained_blend_failed_probes"] = base_bfp
                                                 if "blend_pre_gain" in blend_info:
                                                     res["unconstrained_blend_pre_gain"] = blend_info["blend_pre_gain"]
                                                 if "blend_uq_gain" in blend_info:
@@ -27679,6 +28078,11 @@ class EvolverTools:
                                                 res["blend_w"] = w_safe
                                                 res["blend_probes"] = safe_probe_agg
                                                 res["blend_probe_pass_rate"] = round(safe_pr, 4)
+                                                safe_bfp = _extract_blend_failed_probes(safe_probe_agg)
+                                                if safe_bfp:
+                                                    res["blend_failed_probes"] = safe_bfp
+                                                else:
+                                                    res.pop("blend_failed_probes", None)
                                                 res["blend_probe_safe"] = True
                                                 if has_non_inc_blend_ref:
                                                     for bk, fk in _FRONTIER_BLEND_KEY_PAIRS:
@@ -30473,6 +30877,7 @@ class EvolverTools:
             )
             eff_ci = not auto_multi_ci
         has_action_cols = _train_data_has_action_columns(train_data)
+        has_policy_future_cols = has_action_cols or _train_data_has_policy_future_columns(train_data)
         # Explicit control_blind (param, config, or feature_schema) ALWAYS wins — never silently overridden
         # by BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS so decoupled f_obs + g_ctrl(Δu) residuals work cleanly.
         if control_blind is not None:
@@ -30497,19 +30902,23 @@ class EvolverTools:
             eff_control_blind = bool(eff_ci)
 
         # Auto-compile strictly causal prefix action_policy for built-in tabular trainers when the caller
-        # supplies config={'auto_action_monotonicity': True} (sequence trainers support it natively in worker_main).
+        # supplies config={'auto_action_monotonicity': True} (covering both role="action" and known-future
+        # role="environment" columns; when control_blind=True, covers environment-forcing columns only).
         auto_action_mono = bool(cfg_dict.get("auto_action_monotonicity"))
         if (
             auto_action_mono
             and is_builtin_trainer
             and not is_sequence
-            and not eff_control_blind
             and not eff_action_policy
             and not eff_control_mask
             and cfg_dict.get("action_monotonicity") is None
-            and has_action_cols
+            and has_policy_future_cols
         ):
-            inferred_auto_pol = _estimate_prefix_action_policy(train_data)
+            inferred_auto_pol = _estimate_prefix_action_policy(
+                train_data,
+                include_action=not eff_control_blind,
+                include_environment=True,
+            )
             if inferred_auto_pol:
                 eff_action_policy = inferred_auto_pol
                 f_schema["action_policy"] = eff_action_policy
@@ -30531,17 +30940,18 @@ class EvolverTools:
             and not has_auto_mono_supported
         ):
             auto_mono_note = (
-                " (`config={'auto_action_monotonicity': True}` found no statistically significant causal action "
+                " (`config={'auto_action_monotonicity': True}` found no statistically significant causal "
                 "sign on the training prefix; supply an explicit `action_policy` instead.)"
                 if (auto_action_mono and is_builtin_trainer and not is_sequence)
                 else ""
             )
             raise ToolError(
                 "probe-bearing suite requires a control-preserving constraint on train_standalone_model: "
-                "PREFER `action_policy` (e.g. {'<target>': {'<control_col>': 'positive'|'negative'|'masked'}}) "
+                "PREFER `action_policy` (e.g. {'<target>': {'<future_col>': 'positive'|'negative'|'masked'}} — "
+                "supports BOTH `role='action'` AND known-future `role='environment'` columns) "
                 "or `config={'auto_action_monotonicity': True}` (data-driven causal sign estimation strictly "
                 "from the training prefix), or explicit `config={'action_monotonicity': ...}` / `control_mask` "
-                "so the model preserves known-future control skill monotonically."
+                "so the model preserves known-future control & environment monotonicity."
                 f"{auto_mono_note} "
                 "WARNING: do NOT use `control_blind=True` as a shortcut — `control_blind=True` zeroes ALL "
                 "future action columns before fit/predict and collapses standalone skill on control-driven suites; "
@@ -31109,8 +31519,10 @@ class EvolverTools:
                             "blend_pre_starvation_guarded", "inc_pre_starvation_gap",
                             "blend_stepdown_reason",
                             "blend_probe_safe", "blend_probe_bar", "blend_probe_pass_rate",
+                            "blend_failed_probes",
                             "blend_diagnostic_violation_rate", "masked_blend_diagnostic_violation_rate",
                             "unconstrained_blend_w", "unconstrained_blend_probe_pass_rate",
+                            "unconstrained_blend_failed_probes",
                             "unconstrained_blend_pre_gain", "unconstrained_blend_uq_gain",
                             "blend_ref_version", "blend_ref_digest", "blend_ref_score",
                             "blend_ref_source", "blend_ref_is_naive", "blend_ref_warning",
@@ -31305,6 +31717,7 @@ class EvolverTools:
                     "blend_stepdown_reason",
                     "blend_probe_safe", "blend_probe_bar",
                     "unconstrained_blend_w", "unconstrained_blend_probe_pass_rate",
+                    "unconstrained_blend_failed_probes",
                     "unconstrained_blend_pre_gain", "unconstrained_blend_uq_gain",
                     "blend_ref_version", "blend_ref_digest", "blend_ref_score",
                     "blend_ref_source", "blend_ref_is_naive", "blend_ref_warning",
@@ -31357,6 +31770,17 @@ class EvolverTools:
             if blend_probe_pass_rate is not None:
                 blend_probe_pass_rate = round(blend_probe_pass_rate, 4)
                 eval_metrics["blend_probe_pass_rate"] = blend_probe_pass_rate
+            blend_failed_probes = _extract_blend_failed_probes(eval_result)
+            if blend_failed_probes:
+                eval_metrics["blend_failed_probes"] = dict(blend_failed_probes)
+                eval_result["blend_failed_probes"] = dict(blend_failed_probes)
+            unconstrained_blend_failed_probes = _extract_blend_failed_probes(
+                {"blend_failed_probes": eval_result.get("unconstrained_blend_failed_probes")}
+                if eval_result.get("unconstrained_blend_failed_probes")
+                else None
+            )
+            if unconstrained_blend_failed_probes:
+                eval_metrics["unconstrained_blend_failed_probes"] = dict(unconstrained_blend_failed_probes)
             blend_diagnostic_violation_rate = finite_float(eval_result.get("blend_diagnostic_violation_rate"))
             if blend_diagnostic_violation_rate is not None:
                 blend_diagnostic_violation_rate = round(blend_diagnostic_violation_rate, 6)
@@ -31988,6 +32412,14 @@ class EvolverTools:
                     meta_bits.append(f"frontier_blend_uq=`{f_blend_gain:+.4f}`")
                 if blend_probe_pass_rate is not None:
                     meta_bits.append(f"blend_probe_pass_rate=`{blend_probe_pass_rate:.4f}`")
+                if blend_failed_probes:
+                    bfp_md_txt = ", ".join(
+                        f"{k}={v:.2%}" for k, v in list(blend_failed_probes.items())[:8]
+                    )
+                    meta_bits.append(
+                        f"blend_failed_probes=`{bfp_md_txt}`"
+                        "（`action_policy` 支持按目标约束 `role='action'` 及已知未来 `role='environment'` 列）"
+                    )
                 if blend_diagnostic_violation_rate is not None:
                     meta_bits.append(f"blend_diagnostic_violation_rate=`{blend_diagnostic_violation_rate:.6f}`")
                 if masked_blend_diagnostic_violation_rate is not None:
@@ -32108,6 +32540,20 @@ class EvolverTools:
                 else {}
             ),
             "blend_probe_pass_rate": blend_probe_pass_rate,
+            **({"blend_failed_probes": dict(blend_failed_probes)} if blend_failed_probes else {}),
+            **(
+                {
+                    "blend_probe_repair_hint": (
+                        "融合反事实探针存在未通过项（见 blend_failed_probes）；"
+                        "可使用显式按目标 `action_policy`（同时支持 `role='action'` 与"
+                        "已知未来 `role='environment'` 列，"
+                        "如 `{'<target>': {'<future_col>': 'positive'|'negative'|'masked'}}`）"
+                        "或 `config={'auto_action_monotonicity': True}` 修复对应列单调方向后重训。"
+                    )
+                }
+                if blend_failed_probes
+                else {}
+            ),
             **(
                 {"unconstrained_blend_w": eval_result["unconstrained_blend_w"]}
                 if "unconstrained_blend_w" in eval_result
@@ -32116,6 +32562,11 @@ class EvolverTools:
             **(
                 {"unconstrained_blend_probe_pass_rate": eval_result["unconstrained_blend_probe_pass_rate"]}
                 if "unconstrained_blend_probe_pass_rate" in eval_result
+                else {}
+            ),
+            **(
+                {"unconstrained_blend_failed_probes": dict(unconstrained_blend_failed_probes)}
+                if unconstrained_blend_failed_probes
                 else {}
             ),
             **(
