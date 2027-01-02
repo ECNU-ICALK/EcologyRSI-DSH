@@ -91,6 +91,7 @@ from .judge import (
 )
 from .mcp import ToolError
 from .outcome import (
+    _INFRA_INVALID_STATUSES,
     PROVIDER_STARVED_COMBINED_LOSS_SHARE,
     classify_episode_outcome,
     combined_provider_loss,
@@ -99,6 +100,8 @@ from .outcome import (
 from .sandbox import discover_runtime, ecogym_home, scratch_root
 from .tools import (
     DEFAULT_LOCAL_SELECTION,
+    EPISODE_GPU_TOOL_EXTENSION_BUDGET_SHARE,
+    EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS,
     LADDER_FREE_EVALS,
     LOCAL_PROBE_MAX_SECONDS,
     LOCAL_PROBE_MAX_TOTAL_SECONDS,
@@ -452,19 +455,44 @@ def _episode_model_tool_telemetry(
     tools: Any | None = None,
     report: Mapping[str, Any] | None = None,
 ) -> dict[str, float]:
-    """Unified local + scored model-tool latency accounting surfaced on every ``episode_finished`` exit path."""
+    """Unified local + scored model-tool latency & bounded GPU extension accounting on every ``episode_finished``."""
 
     local_s = _extract_model_tool_seconds(tools)
     scored_s = _extract_model_tool_seconds(report)
     local_ww = _extract_model_tool_seconds(tools, key="warmup_wait_seconds")
     scored_ww = _extract_model_tool_seconds(report, key="warmup_wait_seconds")
     total_ww = round(local_ww + scored_ww, 3)
-    return {
+    out: dict[str, float] = {
         "model_tool_seconds": round(local_s + scored_s, 3),
         "local_model_tool_seconds": local_s,
         "scored_model_tool_seconds": scored_s,
         **({"warmup_wait_seconds": total_ww} if total_ww > 0.0 else {}),
     }
+    gpu_telem_fn = getattr(tools, "gpu_tool_telemetry", None) if tools is not None else None
+    if callable(gpu_telem_fn):
+        with contextlib.suppress(Exception):
+            raw_gpu = gpu_telem_fn()
+            if isinstance(raw_gpu, Mapping):
+                for gkey in (
+                    "gpu_tool_seconds",
+                    "gpu_tool_extended_seconds",
+                    "warmup_wait_extended_seconds",
+                    "gpu_tool_extension_cap_seconds",
+                ):
+                    gval = raw_gpu.get(gkey)
+                    if (
+                        isinstance(gval, (int, float))
+                        and not isinstance(gval, bool)
+                        and math.isfinite(float(gval))
+                        and float(gval) > 0.0
+                    ):
+                        out[gkey] = round(float(gval), 3)
+    elif tools is not None:
+        for gkey in ("gpu_tool_seconds", "gpu_tool_extended_seconds", "warmup_wait_extended_seconds"):
+            gval = _extract_model_tool_seconds(tools, key=gkey)
+            if gval > 0.0:
+                out[gkey] = gval
+    return out
 
 
 def _resolve_output_tokens(
@@ -1299,7 +1327,18 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
     last_best: list[float | None] = [None]  # best local score at previous continuation (diminishing-returns guard)
 
     def ask(n: int, reply: str) -> str | None:
-        current_dl = float(dl) if (deadline_fn is not None and (dl := deadline_fn()) is not None) else deadline
+        resolved_dl = deadline_fn() if deadline_fn is not None else None
+        if resolved_dl is not None:
+            current_dl = float(resolved_dl)
+        else:
+            tools_dl = getattr(tools, "deadline", None)
+            current_dl = (
+                float(tools_dl)
+                if isinstance(tools_dl, (int, float))
+                and not isinstance(tools_dl, bool)
+                and math.isfinite(float(tools_dl))
+                else deadline
+            )
         left = current_dl - clock.now()
         fresh = getattr(tools, "fresh_evaluations", tools.evaluations)
         work = fresh + len(tools.submissions)
@@ -2054,6 +2093,23 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             provision_start_backup(root / "work")
         max_ref_local = _max_local_reference_score(bench)
         deadline_fn = getattr(gateway, "effective_deadline", None)
+        gw_gpu_dl_lock = threading.Lock()
+
+        def _extend_gateway_deadline_for_gpu(delta_seconds: float) -> None:
+            nonlocal deadline
+            if not math.isfinite(delta_seconds) or delta_seconds <= 0.0:
+                return
+            with gw_gpu_dl_lock:
+                deadline = float(deadline) + float(delta_seconds)
+                cur_gw_dl = getattr(gateway, "deadline", None)
+                if cur_gw_dl is not None and math.isfinite(float(cur_gw_dl)):
+                    gateway.deadline = float(cur_gw_dl) + float(delta_seconds)
+
+        tools_gpu_extra: dict[str, Any] = (
+            {"gpu_tool_extension_cb": _extend_gateway_deadline_for_gpu}
+            if ep_model_ctx is not None
+            else {}
+        )
         tools = EpisodeTools(bench=bench, root=root, runtime=runtime, limits=config.limits, deadline=deadline,
                              usage=gateway.usage, event=events, start=start, programs=programs,
                              selection_policy=config.local_selection, start_cache=start_cache,
@@ -2064,12 +2120,13 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                              target_probe_bar=config.target_probe_bar,
                              max_ref_local=max_ref_local,
                              harness_modules_dir=harness_modules_dir,
-                             **model_extra)
+                             **model_extra,
+                             **tools_gpu_extra)
         gateway.budget_hint_callback = _make_budget_hint_callback(
             tools,
             base_budget=base_budget,
             deadline_fn=deadline_fn,
-            fallback_deadline=lambda: deadline,
+            fallback_deadline=lambda: tools.deadline,
             gateway=gateway,
             max_ref_local=max_ref_local,
         )
@@ -2087,10 +2144,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             nonlocal deadline
             # Refresh deadline right before DSH launches so shims/dsh_version/setup never eat the agent's budget.
             now_start = clock.now()
-            deadline = now_start + base_budget
-            gateway.deadline = deadline
-            gateway._started_at = now_start
-            tools.deadline = deadline
+            with gw_gpu_dl_lock:
+                ext_so_far = float(getattr(tools, "gpu_tool_extended_seconds", 0.0) or 0.0)
+                deadline = now_start + base_budget + ext_so_far
+                gateway.deadline = deadline
+                gateway._started_at = now_start
+                tools.deadline = deadline
             logged.append(True)
             body: dict[str, Any] = {
                 "task_id": bench.task.id, "label": config.label, "bench": bench.identity, "ecogym": __version__,
@@ -2453,6 +2512,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     else {}
                 ),
                 **({"stderr_tail": sess_stderr_tail} if sess_stderr_tail else {}),
+                **(
+                    {"malformed_response_recoveries": int(getattr(session, "malformed_response_recoveries", 0) or 0)}
+                    if int(getattr(session, "malformed_response_recoveries", 0) or 0) > 0
+                    else {}
+                ),
                 **({"output_tokens": gw_telem["output_tokens"]} if "output_tokens" in gw_telem else {}),
                 **(
                     {"streaming_tokens_per_sec": gw_telem["streaming_tokens_per_sec"]}
@@ -2477,18 +2541,21 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 mod_telem["predictor_modules_used"] = pred_used
                 return mod_telem
 
-            if status == "infra_failed":
+            if status in _INFRA_INVALID_STATUSES:
                 infra_dev, infra_devs = _collect_episode_model_devices(tools=tools)
                 infra_mtool = _episode_model_tool_telemetry(tools=tools, report=None)
                 infra_mod_telem = _build_module_telemetry(final)
-                if stalled_note is not None:
-                    infra_term = (
-                        "infra_degenerate_stream"
-                        if stalled_note.startswith("provider SSE repetition abort")
-                        else "infra_starved"
-                    )
+                if status == "infra_failed":
+                    if stalled_note is not None:
+                        infra_term = (
+                            "infra_degenerate_stream"
+                            if stalled_note.startswith("provider SSE repetition abort")
+                            else "infra_starved"
+                        )
+                    else:
+                        infra_term = session.termination_reason or "infra_starved"
                 else:
-                    infra_term = session.termination_reason or "infra_starved"
+                    infra_term = eff_term_reason or status
                 infra_stats = {
                     **stats_payload,
                     "termination_reason": infra_term,
@@ -2499,7 +2566,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     **infra_mtool,
                     **({"module_telemetry": infra_mod_telem} if infra_mod_telem is not None else {}),
                 }
-                # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
+                # Do not burn hidden-stage judge CPU/GPU slots on infra-invalid episodes (infra_failed,
+                # crashed, error, interrupted) that loop.py / outcome.py immediately discard and retry.
                 finished = {
                     **session.to_dict(),
                     **session_telemetry_dict(session),
@@ -2681,7 +2749,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
 
 __all__ = ["BUDGET_HINT_MIDPOINT_ZERO_EVAL_SHARE", "BUDGET_HINT_TOKEN_WARN_SHARE",
            "COMBINED_PROVIDER_LOSS_SHARE", "CRASHED_TRANSPORT_FAILED_CALLS",
-           "EARLY_SSE_DEGENERATE_BUDGET_SHARE", "EVENT_KINDS", "NO_SUBMISSION_HARD_STALL_SHARE",
+           "EARLY_SSE_DEGENERATE_BUDGET_SHARE", "EPISODE_GPU_TOOL_EXTENSION_BUDGET_SHARE",
+           "EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS", "EVENT_KINDS", "NO_SUBMISSION_HARD_STALL_SHARE",
            "NO_SUBMISSION_OUTAGE_FAILED_CALLS", "NO_SUBMISSION_OUTAGE_LOST_SHARE",
            "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
            "PREDICTIONS", "PROMPT", "SESSION_TELEMETRY_KEYS", "SLOW_STARVE_BUDGET_SHARE",

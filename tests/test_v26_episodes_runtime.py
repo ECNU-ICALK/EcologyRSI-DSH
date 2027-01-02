@@ -484,12 +484,14 @@ class TestV26SessionTelemetryAndStateMachine(unittest.TestCase):
             for k in SESSION_TELEMETRY_KEYS:
                 self.assertIn(k, r_keep)
 
-            # (b) Mid-session crash (OOM 137) -> NEVER ratchets!
+            # (b) Mid-session crash (OOM 137) -> NEVER ratchets and skips hidden judge_steady (V47-RC-10)!
             r_crash = _run_case(status="crashed", term_reason="crashed", exit_code=137, set_kept_start=False)
             self.assertEqual(r_crash["status"], "crashed")
             self.assertEqual(r_crash["termination_reason"], "crashed")
-            self.assertTrue(r_crash["scored"]["start"])
-            self.assertFalse(r_crash["scored"]["auto_ratchet"])
+            self.assertEqual(r_crash["scored"], {})
+            self.assertIsNone(r_crash["score"])
+            self.assertIsNone(r_crash["predictions"])
+            self.assertFalse(r_crash["scored_start"])
 
             # (c) Tool-loop abort -> NEVER ratchets, and tool_loop_reason persists!
             r_loop = _run_case(

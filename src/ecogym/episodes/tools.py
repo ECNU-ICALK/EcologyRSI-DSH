@@ -177,6 +177,8 @@ LOCAL_PROBE_MAX_FIT_SECONDS = 150.0  # fallback cap when standalone probe run is
 LOCAL_PROBE_MAX_TOTAL_SECONDS = 210.0
 SUBMIT_PROBE_RUNTIME_WARN_SHARE = 0.75  # warn in evaluate_local when extrapolated 24-sample submit probe > 75% budget
 MODE_B_RATCHET_UPGRADE_GRACE_SECONDS = 180.0
+EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS = 900.0  # bounded Mode B GPU/warmup deadline allowance (not LLM stall cap)
+EPISODE_GPU_TOOL_EXTENSION_BUDGET_SHARE = 0.40  # at most 40% of base episode budget extended for Mode B GPU/warmup time
 LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS = 15.0
 ERROR_ELIMINATION_SCORE_TOL = 1e-4  # non-inferiority tolerance for strict runtime error elimination tie-break
 ERROR_ELIMINATION_MAX_VIOLATION_RATE = 0.05  # diagnostic violation gate ceiling for error-elimination tie-break
@@ -4732,7 +4734,9 @@ class EpisodeTools:
                  target_probe_bar: float | None = None,
                  max_ref_local: float | None = None,
                  model_context: Any | None = None,
-                 harness_modules_dir: Path | None = None) -> None:
+                 harness_modules_dir: Path | None = None,
+                 gpu_tool_extension_cb: Callable[[float], None] | None = None,
+                 gpu_tool_extension_cap_seconds: float | None = None) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
         if selection_policy not in LOCAL_SELECTION_POLICIES:
@@ -4821,6 +4825,48 @@ class EpisodeTools:
         self._model_tool_devices_used: set[str] = set()
         self.model_tool_seconds: float = 0.0
         self.warmup_wait_seconds: float = 0.0
+        self._gpu_tool_seconds_total: float = 0.0
+        self._gpu_warmup_wait_total: float = 0.0
+        self._gpu_tool_extended_seconds: float = 0.0
+        self._warmup_wait_extended_seconds: float = 0.0
+        self._gpu_tool_extension_cb: Callable[[float], None] | None = gpu_tool_extension_cb
+        raw_gpu_ext_cap = (
+            float(gpu_tool_extension_cap_seconds)
+            if isinstance(gpu_tool_extension_cap_seconds, (int, float))
+            and not isinstance(gpu_tool_extension_cap_seconds, bool)
+            and math.isfinite(float(gpu_tool_extension_cap_seconds))
+            else None
+        )
+        if self.model_context is None:
+            self._gpu_tool_extension_cap: float = 0.0
+        elif raw_gpu_ext_cap is not None:
+            self._gpu_tool_extension_cap = max(0.0, raw_gpu_ext_cap)
+        elif (
+            isinstance(self.budget_minutes, (int, float))
+            and not isinstance(self.budget_minutes, bool)
+            and math.isfinite(float(self.budget_minutes))
+            and float(self.budget_minutes) > 0.0
+        ):
+            self._gpu_tool_extension_cap = min(
+                EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS,
+                EPISODE_GPU_TOOL_EXTENSION_BUDGET_SHARE * float(self.budget_minutes) * 60.0,
+            )
+        elif (
+            isinstance(deadline, (int, float))
+            and not isinstance(deadline, bool)
+            and math.isfinite(float(deadline))
+        ):
+            inferred_budget = max(0.0, float(deadline) - clock.now())
+            self._gpu_tool_extension_cap = (
+                min(
+                    EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS,
+                    EPISODE_GPU_TOOL_EXTENSION_BUDGET_SHARE * inferred_budget,
+                )
+                if inferred_budget > 0.0
+                else EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS
+            )
+        else:
+            self._gpu_tool_extension_cap = EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS
         self.last_se_uq_paired: float | None = None
         self.kept_start: dict[str, Any] | None = None
         self._start_pre_failures = 0
@@ -4967,32 +5013,169 @@ class EpisodeTools:
             self._counter += 1
             return self._counter
 
-    def _record_report_devices(self, report: Mapping[str, Any] | None) -> None:
+    @staticmethod
+    def _normalize_device_name(raw: Any) -> str:
+        txt = str(raw or "").strip().lower()
+        if txt.startswith("cuda") or txt == "gpu":
+            return "cuda"
+        if txt.startswith("mps"):
+            return "mps"
+        if txt == "cpu":
+            return "cpu"
+        return ""
+
+    @classmethod
+    def _extract_report_devices(cls, report: Mapping[str, Any] | None) -> list[str]:
         if not isinstance(report, Mapping):
-            return
+            return []
         found: list[str] = []
         raw_list = report.get("model_tool_devices_used")
         if isinstance(raw_list, (list, tuple, set)):
             for item in raw_list:
-                txt = str(item or "").strip().lower()
-                if txt.startswith("cuda") or txt == "gpu":
-                    found.append("cuda")
-                elif txt.startswith("mps"):
-                    found.append("mps")
-                elif txt == "cpu":
-                    found.append("cpu")
+                norm = cls._normalize_device_name(item)
+                if norm:
+                    found.append(norm)
         raw_single = report.get("model_tool_device_used")
         if raw_single:
-            txt = str(raw_single).strip().lower()
-            if txt.startswith("cuda") or txt == "gpu":
-                found.append("cuda")
-            elif txt.startswith("mps"):
-                found.append("mps")
-            elif txt == "cpu":
-                found.append("cpu")
+            norm = cls._normalize_device_name(raw_single)
+            if norm:
+                found.append(norm)
+        return found
+
+    def _record_report_devices(self, report: Mapping[str, Any] | None) -> None:
+        found = self._extract_report_devices(report)
         if found:
             with self._lock:
                 self._model_tool_devices_used.update(found)
+
+    def _is_gpu_compute_device_locked(
+        self,
+        *,
+        device: str = "",
+        devices: Sequence[str] = (),
+        report: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """True when active ``model_tool_seconds`` ran on a Mode B GPU/MPS accelerator (not pure CPU)."""
+
+        mctx = getattr(self, "model_context", None)
+        if mctx is None:
+            return False
+        explicit: list[str] = []
+        norm_single = self._normalize_device_name(device)
+        if norm_single:
+            explicit.append(norm_single)
+        for item in devices or ():
+            norm_item = self._normalize_device_name(item)
+            if norm_item:
+                explicit.append(norm_item)
+        if report is not None:
+            explicit.extend(self._extract_report_devices(report))
+        if explicit:
+            return any(d in ("cuda", "mps") for d in explicit)
+        broker = getattr(mctx, "broker", None)
+        broker_dev = self._normalize_device_name(getattr(broker, "effective_device", ""))
+        if broker_dev in ("cuda", "mps"):
+            return True
+        if broker_dev == "cpu":
+            return False
+        cfg_dev = self._normalize_device_name(getattr(getattr(mctx, "config", None), "model_device", ""))
+        if cfg_dev in ("cuda", "mps"):
+            return True
+        if cfg_dev == "cpu":
+            return False
+        seen = getattr(self, "_model_tool_devices_used", ())
+        return any(d in ("cuda", "mps") for d in seen)
+
+    def _apply_gpu_tool_extension_locked(
+        self,
+        *,
+        gpu_compute_delta: float = 0.0,
+        warmup_wait_delta: float = 0.0,
+    ) -> tuple[float, Callable[[float], None] | None]:
+        """Credit bounded Mode B GPU compute / warmup-wait seconds onto the episode deadline (under ``self._lock``)."""
+
+        if getattr(self, "model_context", None) is None:
+            return 0.0, None
+        closing = getattr(self, "closing", None)
+        if closing is not None and closing.is_set():
+            return 0.0, None
+        cap = float(getattr(self, "_gpu_tool_extension_cap", 0.0) or 0.0)
+        if not math.isfinite(cap) or cap <= 0.0:
+            return 0.0, None
+        gpu_add = float(gpu_compute_delta) if (math.isfinite(gpu_compute_delta) and gpu_compute_delta > 0.0) else 0.0
+        ww_add = float(warmup_wait_delta) if (math.isfinite(warmup_wait_delta) and warmup_wait_delta > 0.0) else 0.0
+        if gpu_add <= 0.0 and ww_add <= 0.0:
+            return 0.0, None
+        cur_gpu_tot = float(getattr(self, "_gpu_tool_seconds_total", 0.0) or 0.0) + gpu_add
+        cur_ww_tot = float(getattr(self, "_gpu_warmup_wait_total", 0.0) or 0.0) + ww_add
+        self._gpu_tool_seconds_total = cur_gpu_tot
+        self._gpu_warmup_wait_total = cur_ww_tot
+        prev_ext = float(getattr(self, "_gpu_tool_extended_seconds", 0.0) or 0.0)
+        target_ext = min(cur_gpu_tot + cur_ww_tot, cap)
+        ext_delta = max(0.0, target_ext - prev_ext)
+        if ext_delta <= 1e-6:
+            return 0.0, None
+        self._gpu_tool_extended_seconds = prev_ext + ext_delta
+        if ww_add > 0.0:
+            ww_credit = min(ext_delta, ww_add)
+            self._warmup_wait_extended_seconds = (
+                float(getattr(self, "_warmup_wait_extended_seconds", 0.0) or 0.0) + ww_credit
+            )
+        cur_dl = getattr(self, "deadline", None)
+        if isinstance(cur_dl, (int, float)) and not isinstance(cur_dl, bool) and math.isfinite(float(cur_dl)):
+            self.deadline = float(cur_dl) + ext_delta
+        ext_cb = getattr(self, "_gpu_tool_extension_cb", None)
+        return ext_delta, (ext_cb if callable(ext_cb) else None)
+
+    @property
+    def gpu_tool_seconds(self) -> float:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return round(float(getattr(self, "_gpu_tool_seconds_total", 0.0) or 0.0), 3)
+        return round(float(getattr(self, "_gpu_tool_seconds_total", 0.0) or 0.0), 3)
+
+    @property
+    def gpu_tool_extended_seconds(self) -> float:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return round(float(getattr(self, "_gpu_tool_extended_seconds", 0.0) or 0.0), 3)
+        return round(float(getattr(self, "_gpu_tool_extended_seconds", 0.0) or 0.0), 3)
+
+    @property
+    def warmup_wait_extended_seconds(self) -> float:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return round(float(getattr(self, "_warmup_wait_extended_seconds", 0.0) or 0.0), 3)
+        return round(float(getattr(self, "_warmup_wait_extended_seconds", 0.0) or 0.0), 3)
+
+    def gpu_tool_telemetry(self) -> dict[str, float]:
+        """Return bounded Mode B GPU compute & warmup-wait deadline extension telemetry."""
+
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                gpu_sec = round(float(getattr(self, "_gpu_tool_seconds_total", 0.0) or 0.0), 3)
+                gpu_ext = round(float(getattr(self, "_gpu_tool_extended_seconds", 0.0) or 0.0), 3)
+                ww_ext = round(float(getattr(self, "_warmup_wait_extended_seconds", 0.0) or 0.0), 3)
+                gpu_cap = round(float(getattr(self, "_gpu_tool_extension_cap", 0.0) or 0.0), 3)
+        else:
+            gpu_sec = round(float(getattr(self, "_gpu_tool_seconds_total", 0.0) or 0.0), 3)
+            gpu_ext = round(float(getattr(self, "_gpu_tool_extended_seconds", 0.0) or 0.0), 3)
+            ww_ext = round(float(getattr(self, "_warmup_wait_extended_seconds", 0.0) or 0.0), 3)
+            gpu_cap = round(float(getattr(self, "_gpu_tool_extension_cap", 0.0) or 0.0), 3)
+        out: dict[str, float] = {}
+        if gpu_sec > 0.0:
+            out["gpu_tool_seconds"] = gpu_sec
+        if gpu_ext > 0.0:
+            out["gpu_tool_extended_seconds"] = gpu_ext
+        if ww_ext > 0.0:
+            out["warmup_wait_extended_seconds"] = ww_ext
+        if gpu_cap > 0.0 and (gpu_sec > 0.0 or gpu_ext > 0.0 or ww_ext > 0.0):
+            out["gpu_tool_extension_cap_seconds"] = gpu_cap
+        return out
 
     def model_tool_devices_used(self) -> list[str]:
         """Sorted unique normalized compute devices observed across local model-tool checks."""
@@ -5028,19 +5211,41 @@ class EpisodeTools:
             self._local_probe_cache.pop(k, None)
         self._local_probe_cache[(digest, n)] = copy.deepcopy(dict(probe_res))
 
-    def _record_model_tool_seconds(self, seconds: Any) -> None:
+    def _record_model_tool_seconds(
+        self,
+        seconds: Any,
+        *,
+        device: str = "",
+        devices: Sequence[str] = (),
+        report: Mapping[str, Any] | None = None,
+    ) -> float:
+        ext_delta = 0.0
+        ext_cb: Callable[[float], None] | None = None
         if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
             val = float(seconds)
             if math.isfinite(val) and val > 0.0:
                 with self._lock:
                     self.model_tool_seconds += val
+                    if self._is_gpu_compute_device_locked(device=device, devices=devices, report=report):
+                        ext_delta, ext_cb = self._apply_gpu_tool_extension_locked(gpu_compute_delta=val)
+        if ext_delta > 1e-6 and ext_cb is not None:
+            with contextlib.suppress(Exception):
+                ext_cb(ext_delta)
+        return ext_delta
 
-    def _record_warmup_wait_seconds(self, seconds: Any) -> None:
+    def _record_warmup_wait_seconds(self, seconds: Any) -> float:
+        ext_delta = 0.0
+        ext_cb: Callable[[float], None] | None = None
         if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
             val = float(seconds)
             if math.isfinite(val) and val > 0.0:
                 with self._lock:
                     self.warmup_wait_seconds += val
+                    ext_delta, ext_cb = self._apply_gpu_tool_extension_locked(warmup_wait_delta=val)
+        if ext_delta > 1e-6 and ext_cb is not None:
+            with contextlib.suppress(Exception):
+                ext_cb(ext_delta)
+        return ext_delta
 
     def _wall_deadline(
         self,
@@ -5146,8 +5351,8 @@ class EpisodeTools:
             else:
                 report, evaluation = raw
             self._record_report_devices(report)
-            self._record_model_tool_seconds(report.get("model_tool_seconds"))
             self._record_warmup_wait_seconds(report.get("warmup_wait_seconds"))
+            self._record_model_tool_seconds(report.get("model_tool_seconds"), report=report)
             if stage == LOCAL_STAGE and report.get("status") == "ok":
                 rf, rfc, _rt = _extract_observed_fit_forecast_seconds(report)
                 if rf > 0.0 or rfc > 0.0:
@@ -5170,9 +5375,14 @@ class EpisodeTools:
                     else inline_runs
                 )
                 try:
+                    inline_wall_dl = self._wall_deadline(
+                        grace_seconds=grace_seconds, ignore_deadline=not check_open
+                    )
                     probe_opt = (
-                        _filter_optional_kwargs(run_local_counterfactual_probes, {"wall_deadline": wall_dl})
-                        if wall_dl is not None
+                        _filter_optional_kwargs(
+                            run_local_counterfactual_probes, {"wall_deadline": inline_wall_dl}
+                        )
+                        if inline_wall_dl is not None
                         else {}
                     )
                     probe_res = run_local_counterfactual_probes(
@@ -5204,8 +5414,8 @@ class EpisodeTools:
                         "failed_probes": [],
                     }
                 if probe_res is not None:
-                    self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
                     self._record_warmup_wait_seconds(probe_res.get("warmup_wait_seconds"))
+                    self._record_model_tool_seconds(probe_res.get("model_tool_seconds"), report=report)
                     res_n = _probe_summary_sample_size(probe_res, default=req_probe_n)
                     with self._lock:
                         # Always record the just-computed inline result (including status="error") in
@@ -5252,8 +5462,8 @@ class EpisodeTools:
                 )
                 report, evaluation = raw_pre[0], raw_pre[1]
             self._record_report_devices(report)
-            self._record_model_tool_seconds(report.get("model_tool_seconds"))
             self._record_warmup_wait_seconds(report.get("warmup_wait_seconds"))
+            self._record_model_tool_seconds(report.get("model_tool_seconds"), report=report)
             if not _healthy(report):
                 status = str(report.get("status") or "").strip().lower()
                 was_cancelled = status == "cancelled" or (stop_event is not None and stop_event.is_set())
@@ -5660,8 +5870,8 @@ class EpisodeTools:
                 "failed_probes": [],
             }
         if isinstance(probe_res, Mapping):
-            self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
             self._record_warmup_wait_seconds(probe_res.get("warmup_wait_seconds"))
+            self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
         if probe_res is not None and not _is_transient_local_probe(probe_res):
             res_n = _probe_summary_sample_size(probe_res, default=req_n)
             with self._lock:
@@ -6062,8 +6272,14 @@ class EpisodeTools:
                 check_runtime_diagnostics=False,
                 **sanity_opt,
             )
-            self._record_model_tool_seconds(getattr(sanity_run, "model_tool_seconds", 0.0))
+            sanity_devs = tuple(getattr(sanity_run, "model_tool_devices_used", ()) or ())
+            sanity_dev = str(getattr(sanity_run, "model_tool_device_used", "") or "")
             self._record_warmup_wait_seconds(getattr(sanity_run, "warmup_wait_seconds", 0.0))
+            self._record_model_tool_seconds(
+                getattr(sanity_run, "model_tool_seconds", 0.0),
+                device=sanity_dev,
+                devices=sanity_devs,
+            )
         except Cancelled:
             raise
         except SandboxUnavailable:
@@ -7761,6 +7977,7 @@ class EpisodeTools:
 
 
 __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL_SELECTION",
+           "EPISODE_GPU_TOOL_EXTENSION_BUDGET_SHARE", "EPISODE_GPU_TOOL_EXTENSION_MAX_SECONDS",
            "ERROR_ELIMINATION_MAX_VIOLATION_RATE", "ERROR_ELIMINATION_SCORE_TOL",
            "HEADROOM_MARGIN_SCALE", "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_ACTIVE_CONTROL_NONREG_TOL",

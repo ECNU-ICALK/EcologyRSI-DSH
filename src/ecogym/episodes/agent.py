@@ -55,6 +55,8 @@ ROUTE_KEY = "ECOGYM_ROUTE_API_KEY"  # the session's token for a provider route (
 OUTPUT_LIMIT = 8 << 20
 TAIL_BYTES = 64 << 10  # bytes read back from the end of the agent's stdout for its last reply
 STDERR_TAIL_LIMIT = 1024  # bounded scrubbed stderr tail captured onto Session on crash/error/timeout
+MAX_MALFORMED_RESPONSE_RECOVERIES = 2  # bounded in-place continuations for transient dsh MALFORMED_RESPONSE
+MALFORMED_RESPONSE_MIN_SECONDS_LEFT = 60.0  # minimum remaining awake seconds required to recover from malformed JSON
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +148,7 @@ class Session:
     quota_exhausted: bool = False  # True once upstream billing/quota 429/402 was observed on this gateway
     quota_exhausted_error: str = ""  # diagnostic detail of permanent billing/quota exhaustion when observed
     stderr_tail: str = ""  # bounded scrubbed tail of agent stderr on crash/error/non-zero exit
+    malformed_response_recoveries: int = 0  # bounded in-place continuations launched after dsh MALFORMED_RESPONSE
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -793,6 +796,58 @@ _KV_SECRET = re.compile(
     r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|access[_-]?token|secret|password|passwd)[A-Za-z0-9_.-]*)"
     r"(\s*[:=]\s*)(['\"]?)([^\s'\",;}{]{6,})\3"
 )
+_MALFORMED_RESPONSE_RE = re.compile(
+    r"(?:^|[\s:\[\(\"'])(?:dsh\s*:\s*)?MALFORMED_RESPONSE\b",
+    re.MULTILINE,
+)
+
+
+def _is_malformed_response_stderr(text: str) -> bool:
+    """True when attempt stderr reports a transient DSH ``MALFORMED_RESPONSE`` tool-call JSON truncation."""
+
+    return bool(text and _MALFORMED_RESPONSE_RE.search(text))
+
+
+def _malformed_response_summary(
+    text: str,
+    *,
+    root: Path | None = None,
+    trajectory: Path | None = None,
+    redact_tokens: Sequence[str] = (),
+) -> str:
+    """Extract and scrub the concise ``MALFORMED_RESPONSE`` diagnostic line from attempt stderr."""
+
+    for line in reversed(str(text or "").splitlines()):
+        if _MALFORMED_RESPONSE_RE.search(line):
+            return _scrub_stderr(
+                line,
+                root=root,
+                trajectory=trajectory,
+                redact_tokens=redact_tokens,
+                limit=200,
+                collapse_whitespace=True,
+            )
+    return ""
+
+
+def _malformed_response_recovery_prompt(
+    *,
+    recovery_index: int,
+    max_recoveries: int,
+    left_seconds: float,
+    error_summary: str,
+) -> str:
+    """Concise, session- and domain-agnostic recovery prompt after a transient DSH ``MALFORMED_RESPONSE`` exit."""
+
+    err_clause = f"（错误摘要：{error_summary}）" if error_summary else ""
+    return (
+        f"上一段会话因模型输出的工具调用 JSON 截断或格式异常而意外中断{err_clause}"
+        f"（自动恢复 {recovery_index}/{max_recoveries}，当前约剩 {max(0.0, left_seconds) / 60.0:.1f} 分钟）。\n"
+        "工作区文件、历史评估与已提交记录均完整保留，无需从头重做。\n"
+        "请严格遵守以下恢复要求：\n"
+        "1. 每次工具调用请保持 JSON 参数简短、合法且完整转义，避免单次输出超长文本导致截断；\n"
+        "2. 先快速核对当前工作区与剩余预算，重新完成刚才中断的步骤或尽快验证、锁定最佳成果并简明收尾。"
+    )
 
 
 def _scrub_stderr(
@@ -963,7 +1018,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         gateway.require_mcp_tools = True
     gateway.start()
     mcp = McpServer(tools, token=secrets.token_urlsafe(24), log=log_call).start()
-    exit_code, killed, continuations = None, False, 0
+    exit_code, killed, continuations, malformed_recoveries = None, False, 0, 0
     cancelled: Cancelled | None = None
     unsettled = 0
     stdout_path, stderr_path = trajectory / "agent_stdout.txt", trajectory / "agent_stderr.txt"
@@ -1011,6 +1066,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             while text is not None:
                 gateway.mark_stopping(False)
                 offset = stdout_path.stat().st_size  # this session's reply starts here
+                stderr_offset = stderr_path.stat().st_size  # this attempt's stderr starts here
                 argv = confine_agent(root, ports, runtime, root / "agent.sb",
                                      [str(runtime.dsh), "--profile", "headless", "--patch", str(patch), text],
                                      logs=(stdout_path, stderr_path))
@@ -1042,6 +1098,37 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                     stdout.flush()
                     reply = _tail(stdout_path, offset)  # this session's reply, at most its last TAIL_BYTES
                     text = follow_up(continuations + 1, reply[-3000:])
+                elif (
+                    not killed
+                    and exit_code is not None
+                    and 0 < exit_code < 128
+                    and gateway.answered
+                    and not getattr(gateway, "deadline_refused", False)
+                    and not getattr(gateway, "token_budget_refused", False)
+                    and not getattr(gateway, "tool_loop_aborted", False)
+                    and not getattr(gateway, "mcp_tools_missing", False)
+                    and not getattr(gateway, "quota_exhausted", False)
+                    and not getattr(gateway, "failing", False)
+                    and malformed_recoveries < MAX_MALFORMED_RESPONSE_RECOVERIES
+                ):
+                    left_awake = _effective_deadline() - clock.now()
+                    if left_awake >= MALFORMED_RESPONSE_MIN_SECONDS_LEFT:
+                        stderr.flush()
+                        attempt_stderr = _tail(stderr_path, stderr_offset, limit=8192)
+                        if _is_malformed_response_stderr(attempt_stderr):
+                            malformed_recoveries += 1
+                            err_summary = _malformed_response_summary(
+                                attempt_stderr,
+                                root=root,
+                                trajectory=trajectory,
+                                redact_tokens=(gateway.token,),
+                            )
+                            text = _malformed_response_recovery_prompt(
+                                recovery_index=malformed_recoveries,
+                                max_recoveries=MAX_MALFORMED_RESPONSE_RECOVERIES,
+                                left_seconds=left_awake,
+                                error_summary=err_summary,
+                            )
                 if text is not None:
                     continuations += 1
                     reset_breakers = getattr(gateway, "reset_tool_loop_breakers", None)
@@ -1242,7 +1329,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       qualifying_output_tokens=int(getattr(gateway, "qualifying_output_tokens", 0) or 0),
                       quota_exhausted=bool(getattr(gateway, "quota_exhausted", False)),
                       quota_exhausted_error=str(getattr(gateway, "quota_exhausted_error", "") or ""),
-                      stderr_tail=stderr_tail)
+                      stderr_tail=stderr_tail,
+                      malformed_response_recoveries=malformed_recoveries)
     if cancelled is not None:
         cancelled.session = session
         raise cancelled
@@ -1251,8 +1339,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     return session
 
 
-__all__ = ["DISABLE_WEB_SEARCH_ENV", "SEARCH_MODE_ENV", "SESSION_TELEMETRY_KEYS", "STDERR_TAIL_LIMIT",
+__all__ = ["DISABLE_WEB_SEARCH_ENV", "MALFORMED_RESPONSE_MIN_SECONDS_LEFT", "MAX_MALFORMED_RESPONSE_RECOVERIES",
+           "SEARCH_MODE_ENV", "SESSION_TELEMETRY_KEYS", "STDERR_TAIL_LIMIT",
            "AgentCrashed", "AgentSpec",
-           "Cancelled", "Session", "_read_stderr_tail", "_scrub_stderr", "dsh_patch", "dsh_version",
-           "install_shims", "make_gateway",
+           "Cancelled", "Session", "_is_malformed_response_stderr", "_read_stderr_tail", "_scrub_stderr",
+           "dsh_patch", "dsh_version", "install_shims", "make_gateway",
            "resolve_search_mode", "run_agent", "session_env", "session_telemetry_dict", "web_search_disabled"]
