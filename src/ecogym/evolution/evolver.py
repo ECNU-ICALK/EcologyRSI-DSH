@@ -39401,19 +39401,19 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             with contextlib.suppress(Exception):
                 tools.salvage_best_draft(session_status=session_status_str)
     except Cancelled as error:
-        if discovery_session is not None:
-            if error.session is not None:
-                include_discovery(error.session, discovery_session)
-            elif session is not None:
-                session.status = "interrupted"
-                include_discovery(session, discovery_session)
-                error.session = session
-        _attach_evolver_tool_telemetry(error.session if error.session is not None else session)
+        target_sess = error.session if error.session is not None else session
+        if target_sess is not None:
+            if error.session is None:
+                target_sess.status = "interrupted"
+                error.session = target_sess
+            _attach_evolver_tool_telemetry(target_sess)
+            if discovery_session is not None:
+                include_discovery(target_sess, discovery_session)
         raise
     except AgentCrashed as error:  # the loop reviews once more, then stops the run (``_run_evolver_session``)
+        _attach_evolver_tool_telemetry(error.session)
         if discovery_session is not None:
             include_discovery(error.session, discovery_session)
-        _attach_evolver_tool_telemetry(error.session)
         raise
     finally:
         ev_http_cancel.set()
@@ -39424,6 +39424,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     # the builder's own searches, counted before the discovery session's activity is merged into the round's record
     # (the merged count read as the builder searching while its search was off)
     builder_searches = (session.activity.get("tool_calls") or {}).get("web_search", 0)
+    _attach_evolver_tool_telemetry(session)
     if discovery_session is not None:
         include_discovery(session, discovery_session)
     session_dict = session.to_dict()
@@ -39436,17 +39437,39 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         tools.model_telemetry_summary() if callable(getattr(tools, "model_telemetry_summary", None)) else {}
     )
     model_tel: dict[str, Any] = dict(raw_model_tel) if isinstance(raw_model_tel, Mapping) else {}
-    tel_secs = finite_float(model_tel.get("model_tool_seconds")) or 0.0
-    gpu_tel_secs = finite_float(model_tel.get("gpu_tool_seconds")) or 0.0
-    gpu_tel_ext_secs = finite_float(model_tel.get("gpu_tool_extended_seconds")) or 0.0
+    act_merged = session_dict.get("activity") if isinstance(session_dict.get("activity"), Mapping) else {}
+    tel_secs = (
+        finite_float(act_merged.get("model_tool_seconds"))
+        if "model_tool_seconds" in act_merged
+        else finite_float(model_tel.get("model_tool_seconds"))
+    ) or 0.0
+    gpu_tel_secs = (
+        finite_float(act_merged.get("gpu_tool_seconds"))
+        if "gpu_tool_seconds" in act_merged
+        else finite_float(model_tel.get("gpu_tool_seconds"))
+    ) or 0.0
+    gpu_tel_ext_secs = (
+        finite_float(act_merged.get("gpu_tool_extended_seconds"))
+        if "gpu_tool_extended_seconds" in act_merged
+        else finite_float(model_tel.get("gpu_tool_extended_seconds"))
+    ) or 0.0
+    warmup_wait_secs = finite_float(act_merged.get("warmup_wait_seconds")) or 0.0
+    warmup_wait_ext_secs = finite_float(act_merged.get("warmup_wait_extended_seconds")) or 0.0
     screen_secs = (
         finite_float(tools.screen_seconds_total())
         if callable(getattr(tools, "screen_seconds_total", None))
         else 0.0
     ) or 0.0
-    tel_dev = str(model_tel.get("device_used") or "").strip() or None
+    tel_dev = str(model_tel.get("device_used") or act_merged.get("device_used") or "").strip() or None
     tel_devs = list(model_tel.get("devices_used") or []) if isinstance(model_tel.get("devices_used"), list) else []
-    has_model_tel = bool(mode_b or tel_secs > 0.0 or tel_dev)
+    has_model_tel = bool(
+        mode_b
+        or tel_secs > 0.0
+        or gpu_tel_secs > 0.0
+        or gpu_tel_ext_secs > 0.0
+        or warmup_wait_secs > 0.0
+        or tel_dev
+    )
     if screen_secs > 0.0:
         act_dict_sc = dict(session_dict.get("activity") or {})
         act_dict_sc["screen_seconds"] = round(float(screen_secs), 2)
@@ -39459,6 +39482,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             act_dict["gpu_tool_seconds"] = gpu_tel_secs
         if gpu_tel_ext_secs > 0.0:
             act_dict["gpu_tool_extended_seconds"] = gpu_tel_ext_secs
+        if warmup_wait_secs > 0.0:
+            act_dict["warmup_wait_seconds"] = warmup_wait_secs
+        if warmup_wait_ext_secs > 0.0:
+            act_dict["warmup_wait_extended_seconds"] = warmup_wait_ext_secs
         if tel_dev:
             act_dict["device_used"] = tel_dev
             act_dict["model_tool_device_used"] = tel_dev
@@ -39471,6 +39498,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             session_dict["gpu_tool_seconds"] = gpu_tel_secs
         if gpu_tel_ext_secs > 0.0:
             session_dict["gpu_tool_extended_seconds"] = gpu_tel_ext_secs
+        if warmup_wait_secs > 0.0:
+            session_dict["warmup_wait_seconds"] = warmup_wait_secs
+        if warmup_wait_ext_secs > 0.0:
+            session_dict["warmup_wait_extended_seconds"] = warmup_wait_ext_secs
         if tel_dev:
             session_dict["device_used"] = tel_dev
             session_dict["model_tool_device_used"] = tel_dev
@@ -39494,6 +39525,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 "model_tool_seconds": tel_secs,
                 **({"gpu_tool_seconds": gpu_tel_secs} if gpu_tel_secs > 0.0 else {}),
                 **({"gpu_tool_extended_seconds": gpu_tel_ext_secs} if gpu_tel_ext_secs > 0.0 else {}),
+                **({"warmup_wait_seconds": warmup_wait_secs} if warmup_wait_secs > 0.0 else {}),
+                **({"warmup_wait_extended_seconds": warmup_wait_ext_secs} if warmup_wait_ext_secs > 0.0 else {}),
                 **({"device_used": tel_dev, "model_tool_device_used": tel_dev} if tel_dev else {}),
                 **({"devices_used": tel_devs, "model_tool_devices_used": tel_devs} if tel_devs else {}),
             }

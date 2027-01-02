@@ -14451,8 +14451,11 @@ class ModelBroker:
                 status, body = broker._dispatch_http_rpc(req, sess)
                 self._send_json(status, body)
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        server.daemon_threads = True
+        class _BrokerHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 128
+
+        server = _BrokerHTTPServer(("127.0.0.1", 0), _Handler)
         self._http_server = server
         self._http_port = int(server.server_address[1])
         self._http_thread = threading.Thread(target=server.serve_forever, daemon=True, name="ecogym-model-broker-http")

@@ -3144,6 +3144,7 @@ class _QuietServer(ThreadingHTTPServer):
     """Dropped connections are normal when a session is torn down; don't dump their tracebacks."""
 
     daemon_threads = True
+    request_queue_size = 128
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):

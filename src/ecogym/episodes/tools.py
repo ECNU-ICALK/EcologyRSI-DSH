@@ -531,6 +531,7 @@ def run_local_counterfactual_probes(
     probe_exc_samples: list[str] = []
     probe_model_tool_seconds = 0.0
     probe_warmup_wait_seconds = 0.0
+    probe_model_devices: set[str] = set()
 
     base_predicted_by_pos: dict[int, np.ndarray] | None = None
     if (
@@ -621,6 +622,13 @@ def run_local_counterfactual_probes(
                         and float(_raw_ww) > 0.0
                     ):
                         batch_ww = max(batch_ww, float(_raw_ww))
+                    for _raw_d in (
+                        *(getattr(_run_item, "model_tool_devices_used", ()) or ()),
+                        getattr(_run_item, "model_tool_device_used", ""),
+                    ):
+                        _nd = EpisodeTools._normalize_device_name(_raw_d)
+                        if _nd:
+                            probe_model_devices.add(_nd)
                 probe_model_tool_seconds += batch_mtool
                 probe_warmup_wait_seconds += batch_ww
                 for (orig_idx, _sc), run in zip(pending, runs, strict=True):
@@ -661,9 +669,16 @@ def run_local_counterfactual_probes(
             "probe_exception_rate": round(float(probe_exc_count) / float(max(1, probe_exc_asked)), 4),
             **({"probe_exception_samples": list(probe_exc_samples)} if probe_exc_samples else {}),
         }
+    probe_devs_sorted = sorted(probe_model_devices)
+    probe_primary_dev = (
+        "cuda" if "cuda" in probe_devs_sorted
+        else ("mps" if "mps" in probe_devs_sorted else ("cpu" if "cpu" in probe_devs_sorted else ""))
+    )
     mtool_meta: dict[str, Any] = {
         **({"model_tool_seconds": round(probe_model_tool_seconds, 3)} if probe_model_tool_seconds > 0.0 else {}),
         **({"warmup_wait_seconds": round(probe_warmup_wait_seconds, 3)} if probe_warmup_wait_seconds > 0.0 else {}),
+        **({"model_tool_device_used": probe_primary_dev} if probe_primary_dev else {}),
+        **({"model_tool_devices_used": probe_devs_sorted} if probe_devs_sorted else {}),
     }
     if run_failures:
         err_tag = ",".join(sorted(set(run_failures)))
@@ -5414,8 +5429,10 @@ class EpisodeTools:
                         "failed_probes": [],
                     }
                 if probe_res is not None:
+                    self._record_report_devices(probe_res)
                     self._record_warmup_wait_seconds(probe_res.get("warmup_wait_seconds"))
-                    self._record_model_tool_seconds(probe_res.get("model_tool_seconds"), report=report)
+                    probe_dev_rep = probe_res if self._extract_report_devices(probe_res) else report
+                    self._record_model_tool_seconds(probe_res.get("model_tool_seconds"), report=probe_dev_rep)
                     res_n = _probe_summary_sample_size(probe_res, default=req_probe_n)
                     with self._lock:
                         # Always record the just-computed inline result (including status="error") in
@@ -5870,8 +5887,9 @@ class EpisodeTools:
                 "failed_probes": [],
             }
         if isinstance(probe_res, Mapping):
+            self._record_report_devices(probe_res)
             self._record_warmup_wait_seconds(probe_res.get("warmup_wait_seconds"))
-            self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
+            self._record_model_tool_seconds(probe_res.get("model_tool_seconds"), report=probe_res)
         if probe_res is not None and not _is_transient_local_probe(probe_res):
             res_n = _probe_summary_sample_size(probe_res, default=req_n)
             with self._lock:

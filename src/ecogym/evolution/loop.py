@@ -1986,6 +1986,9 @@ def _episode_health_fields(
         out["streaming_tokens_per_sec"] = round(float(stream_tps), 2)
     if baseline_tps is not None and baseline_tps > 0.0:
         out["baseline_stream_tps"] = round(float(baseline_tps), 2)
+    raw_tps_tier = source.get("throughput_concurrency_tier") or stats_map.get("throughput_concurrency_tier")
+    if isinstance(raw_tps_tier, str) and raw_tps_tier.strip():
+        out["throughput_concurrency_tier"] = raw_tps_tier.strip().lower()
     if asleep_s is not None and asleep_s > 0.0:
         out["asleep_seconds"] = round(float(asleep_s), 1)
 
@@ -3249,11 +3252,22 @@ def _extract_episode_model_tool_seconds(
     p_stats = p_map.get("stats") if isinstance(p_map.get("stats"), Mapping) else {}
     f_stats = f_map.get("stats") if isinstance(f_map.get("stats"), Mapping) else {}
 
+    _positive_only_keys = frozenset({
+        "warmup_wait_seconds",
+        "gpu_tool_seconds",
+        "gpu_tool_extended_seconds",
+        "warmup_wait_extended_seconds",
+        "gpu_tool_extension_cap_seconds",
+    })
     for key in (
         "model_tool_seconds",
         "local_model_tool_seconds",
         "scored_model_tool_seconds",
         "warmup_wait_seconds",
+        "gpu_tool_seconds",
+        "gpu_tool_extended_seconds",
+        "warmup_wait_extended_seconds",
+        "gpu_tool_extension_cap_seconds",
     ):
         val: float | None = None
         for src in (p_map, p_stats, f_map, f_stats):
@@ -3266,7 +3280,7 @@ def _extract_episode_model_tool_seconds(
             if sc_cand is not None and sc_cand >= 0.0:
                 val = sc_cand
         if val is not None:
-            if key == "warmup_wait_seconds" and val <= 0.0:
+            if key in _positive_only_keys and val <= 0.0:
                 continue
             out[key] = round(float(val), 3)
     return out
@@ -18902,6 +18916,10 @@ class Evolution:
                 "local_model_tool_seconds",
                 "scored_model_tool_seconds",
                 "warmup_wait_seconds",
+                "gpu_tool_seconds",
+                "gpu_tool_extended_seconds",
+                "warmup_wait_extended_seconds",
+                "gpu_tool_extension_cap_seconds",
             ):
                 if mt_k not in ep_mt_secs:
                     entry.pop(mt_k, None)
@@ -18943,7 +18961,7 @@ class Evolution:
                         outages += 1
                         continue
                     break
-                if result["status"] == "crashed":
+                if result["status"] in ("crashed", "error"):
                     if failures < self.config.retries:
                         failures += 1
                         continue

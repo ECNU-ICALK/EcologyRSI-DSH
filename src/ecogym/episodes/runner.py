@@ -639,6 +639,20 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         and float(raw_recent_tps) > 0.0
         else None
     )
+    raw_tps_tier = gw_dict.get("throughput_concurrency_tier")
+    if not (isinstance(raw_tps_tier, str) and raw_tps_tier.strip()):
+        for src in (gateway, session):
+            if src is None:
+                continue
+            cand_tier = getattr(src, "throughput_concurrency_tier", None)
+            if isinstance(cand_tier, str) and cand_tier.strip():
+                raw_tps_tier = cand_tier
+                break
+    throughput_concurrency_tier = (
+        raw_tps_tier.strip().lower()
+        if isinstance(raw_tps_tier, str) and raw_tps_tier.strip()
+        else None
+    )
     local_queue_timeouts = _int_metric("local_queue_timeouts")
     local_queue_timeout_seconds = _float_metric("local_queue_timeout_seconds")
     if local_queue_timeout_seconds <= 0.0 and gateway is not None:
@@ -698,6 +712,11 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         "local_queue_timeout_seconds": local_queue_timeout_seconds,
         **({"baseline_stream_tps": baseline_stream_tps} if baseline_stream_tps is not None else {}),
         **({"recent_stream_tps": recent_stream_tps} if recent_stream_tps is not None else {}),
+        **(
+            {"throughput_concurrency_tier": throughput_concurrency_tier}
+            if throughput_concurrency_tier is not None
+            else {}
+        ),
         **({"output_tokens": int(out_tokens)} if out_tokens is not None else {}),
         **({"streaming_tokens_per_sec": tok_per_sec} if tok_per_sec is not None else {}),
     }
@@ -2509,6 +2528,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 **(
                     {"recent_stream_tps": gw_telem["recent_stream_tps"]}
                     if "recent_stream_tps" in gw_telem
+                    else {}
+                ),
+                **(
+                    {"throughput_concurrency_tier": gw_telem["throughput_concurrency_tier"]}
+                    if "throughput_concurrency_tier" in gw_telem
                     else {}
                 ),
                 **({"stderr_tail": sess_stderr_tail} if sess_stderr_tail else {}),

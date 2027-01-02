@@ -693,7 +693,11 @@ class TestV47RC7GatewayConcurrencyTieredTpsTracking(unittest.TestCase):
                 self.wfile.write(chunk2)
                 self.wfile.flush()
 
-        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstream)
+        class _WaveUpstreamServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 64
+
+        upstream = _WaveUpstreamServer(("127.0.0.1", 0), _MockUpstream)
         uport = upstream.server_address[1]
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         try:

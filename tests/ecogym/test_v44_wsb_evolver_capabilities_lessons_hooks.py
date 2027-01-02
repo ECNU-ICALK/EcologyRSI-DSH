@@ -647,7 +647,7 @@ class TestV44WSBPF22ShortPanelHiddenSteeringOnlineAdaptAndNR7a(unittest.TestCase
                     pass
 
             with (
-                patch("ecogym.episodes.models.broker.ModelBroker", return_value=_FakeBroker()),
+                patch.object(ctx, "ensure_broker", return_value=_FakeBroker()),
                 patch.object(tools, "_evaluate_probe_template", side_effect=_fake_eval_probe),
                 patch("ecogym.evolution.evolver._evaluate_standalone_artifact_ood_gate", return_value=fake_ood_safe),
                 patch.object(arts, "verify", return_value={"manifest": dict(manifest_seq)}),
